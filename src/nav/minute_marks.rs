@@ -450,6 +450,20 @@ impl NavTimelineCache {
             alignment_ends: ends,
             alignment_marks_revision: None,
         };
+        if let Some(plan) = self.mark_plans.get(&plan_key) {
+            let key = TimelineCacheKey {
+                minute_marks_revision: Some(store.range_revision(&price_ranges(&plan.factual)?)),
+                alignment_marks_revision: (!plan_key.alignment_ends.is_empty())
+                    .then(|| {
+                        Ok::<_, anyhow::Error>(store.range_revision(&price_ranges(&plan.aligned)?))
+                    })
+                    .transpose()?,
+                ..plan_key.clone()
+            };
+            if let Some(report) = self.results.get(&key) {
+                return Ok(report);
+            }
+        }
         if self.needs_history(&request.selected_source_ids, request.start_ts_us) {
             let pending = {
                 let mut queries = self.pending_priced.lock().unwrap();
@@ -468,11 +482,16 @@ impl NavTimelineCache {
                     let sources = request.selected_source_ids.clone();
                     let restore_budget = budget.clone();
                     let end = request.end_ts_us;
+                    let cache_recent_result = request_cacheable(&plan_key);
                     let restored = tokio::task::spawn_blocking(move || {
                         let _budget = restore_budget;
                         let started = std::time::Instant::now();
-                        let restored =
+                        let mut restored =
                             cache.restore_window(&sources, Some(start), end, allocation)?;
+                        if cache_recent_result {
+                            restored.mark_plans = cache.mark_plans.clone();
+                            restored.results = cache.results.clone();
+                        }
                         tracing::info!(
                             source_count = restored.sources.len(),
                             fill_count = restored
@@ -507,20 +526,6 @@ impl NavTimelineCache {
         plan_key: TimelineCacheKey,
         replay_budget: Option<Arc<daily::ReplayGuard>>,
     ) -> Result<Arc<NavTimelineReport>> {
-        if let Some(plan) = self.mark_plans.get(&plan_key) {
-            let key = TimelineCacheKey {
-                minute_marks_revision: Some(store.range_revision(&price_ranges(&plan.factual)?)),
-                alignment_marks_revision: (!plan_key.alignment_ends.is_empty())
-                    .then(|| {
-                        Ok::<_, anyhow::Error>(store.range_revision(&price_ranges(&plan.aligned)?))
-                    })
-                    .transpose()?,
-                ..plan_key.clone()
-            };
-            if let Some(report) = self.results.get(&key) {
-                return Ok(report);
-            }
-        }
         let cache = self.clone();
         let plan_request = request.clone();
         let plan_budget = replay_budget.clone();
@@ -629,11 +634,16 @@ mod tests {
 
     #[tokio::test]
     async fn historical_marks_share_one_query_and_match_full_history() {
+        historical_marks_match(10).await;
+        historical_marks_match(6).await;
+    }
+
+    async fn historical_marks_match(days_ago: i64) {
         use super::super::tests::{app_config, source_at, strategy_event_at, write_events};
 
         let (dir, db, store) = fixture();
         let now = now_us();
-        let start = crate::funding_daily::day_start(now - 10 * crate::funding_daily::DAY_US);
+        let start = crate::funding_daily::day_start(now - days_ago * crate::funding_daily::DAY_US);
         let end = start + 60 * MINUTE_US;
         let exec = dir.path().join("exec");
         let mut source = source_at("trade01", &exec, -0.0002);
@@ -707,6 +717,11 @@ mod tests {
         );
         let first = first.unwrap();
         assert!(Arc::ptr_eq(&first, &duplicate.unwrap()));
+        let repeat = recent
+            .rebuild_priced(request.clone(), true, store.clone())
+            .await
+            .unwrap();
+        assert_eq!(Arc::ptr_eq(&first, &repeat), days_ago <= 7);
         let expected = full
             .rebuild_from_minute_reader(request.clone(), true, |_, _, open| {
                 Ok(Some(105.0 + ((open - start) / MINUTE_US + 1) as f64 / 10.0))

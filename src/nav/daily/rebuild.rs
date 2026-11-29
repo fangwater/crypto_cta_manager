@@ -248,6 +248,7 @@ fn append(
     old: &CachedTimelineSource,
     events: &[Arc<NavEvent>],
     through: Option<i64>,
+    checkpoint_floor: i64,
 ) -> Result<CachedTimelineSource> {
     let mut prepared = old.prepared.clone();
     let first = prepared.fill_events.len();
@@ -278,7 +279,7 @@ fn append(
         prepared
             .fill_events
             .front()
-            .map(|f| (f.fill_ts_us().div_euclid(CHECKPOINT_US) + 1) * CHECKPOINT_US)
+            .map(|f| next_checkpoint_after(f.fill_ts_us()))
     });
     let mut cached = CachedTimelineSource::replay(
         source,
@@ -289,14 +290,10 @@ fn append(
         old.checkpoints.clone(),
         old.symbols.clone(),
         old.strategies.clone(),
-        checkpoint,
+        checkpoint.map(|ts| ts.max(checkpoint_floor)),
         through,
     )?;
-    cached.report.first_fill_ts_us = old
-        .report
-        .first_fill_ts_us
-        .or(cached.report.first_fill_ts_us);
-    cached.report.last_fill_ts_us = cached.report.last_fill_ts_us.or(old.report.last_fill_ts_us);
+    cached.preserve_fill_range(old);
     Ok(cached)
 }
 
@@ -331,10 +328,7 @@ fn checkpoint(
         .funding_prefixes
         .insert(id.clone(), Arc::new(prefixes));
     daily.persist_with_cursors(cache, id, through, Some(cursors))?;
-    for mode in [false, true] {
-        Arc::make_mut(cache.sources.get_mut(&(id.clone(), mode)).unwrap()).retain_since(retain)?;
-    }
-    Ok(())
+    cache.retain_recent_fifo(id, retain, through)
 }
 
 fn stage(
@@ -392,6 +386,7 @@ pub(in crate::nav) fn build(
     now: i64,
 ) -> Result<(NavTimelineCache, IncrementalSourceHistory, Stats)> {
     let boundary = day_start(now - MEMORY_WINDOW_US);
+    let checkpoint_floor = oldest_checkpoint(now);
     let mut ordered = OrderedFills::open(&daily, source)?;
     let identity = std::fs::read(source.rocksdb_path.join("IDENTITY")).ok();
     let mut metadata = HistoryMetadata::default();
@@ -550,7 +545,7 @@ pub(in crate::nav) fn build(
                 );
             } else {
                 let current = &cache.sources[&(source.id.clone(), mode)];
-                let next = append(source, current, batch, Some(through))?;
+                let next = append(source, current, batch, Some(through), checkpoint_floor)?;
                 cache
                     .sources
                     .insert((source.id.clone(), mode), Arc::new(next));
@@ -606,6 +601,7 @@ pub(in crate::nav) fn build(
                 &cache.sources[&(source.id.clone(), mode)],
                 &[],
                 None,
+                checkpoint_floor,
             )?;
             cache
                 .sources

@@ -775,7 +775,7 @@ impl CachedTimelineSource {
         let anchor = prepared
             .snapshot_ts_us
             .or_else(|| prepared.fill_events.front().map(|fill| fill.fill_ts_us()));
-        let next_checkpoint = anchor.map(|ts| (ts.div_euclid(CHECKPOINT_US) + 1) * CHECKPOINT_US);
+        let next_checkpoint = anchor.map(next_checkpoint_after);
         Self::replay(
             source,
             prepared,
@@ -795,6 +795,8 @@ impl CachedTimelineSource {
         source: &SourceConfig,
         history: &NavSourceHistory,
         initial_position_count: usize,
+        checkpoint_floor: Option<i64>,
+        recovery: Option<Arc<FifoCheckpoint>>,
     ) -> Result<Option<Self>> {
         let Some(change) = &history.change else {
             return Ok(None);
@@ -865,7 +867,13 @@ impl CachedTimelineSource {
         {
             return Ok(None);
         }
-        let append_only = change.earliest_liquidity_fill_ts_us.is_none()
+        let mut checkpoints = self.checkpoints.clone();
+        let replay_from_disk = recovery.is_some() && first_changed_ts.is_some();
+        if let Some(cp) = recovery {
+            checkpoints.insert(0, cp);
+        }
+        let append_only = !replay_from_disk
+            && change.earliest_liquidity_fill_ts_us.is_none()
             && added.first().is_none_or(|first| {
                 prepared
                     .fill_events
@@ -876,12 +884,12 @@ impl CachedTimelineSource {
             for fill in added {
                 prepared.fill_events.push_back(fill);
             }
-            // Empty sources choose their first hour from the first actual fill.
+            // An initially empty source anchors the schedule at its first fill.
             let next_checkpoint = self.next_checkpoint.or_else(|| {
                 prepared
                     .fill_events
                     .front()
-                    .map(|fill| (fill.fill_ts_us().div_euclid(CHECKPOINT_US) + 1) * CHECKPOINT_US)
+                    .map(|fill| next_checkpoint_after(fill.fill_ts_us()))
             });
             return Self::replay(
                 source,
@@ -889,10 +897,10 @@ impl CachedTimelineSource {
                 initial_position_count,
                 old_len,
                 self.end_state.clone(),
-                self.checkpoints.clone(),
+                checkpoints,
                 self.symbols.clone(),
                 self.strategies.clone(),
-                next_checkpoint,
+                next_checkpoint.max(checkpoint_floor),
                 None,
             )
             .map(Some);
@@ -925,10 +933,7 @@ impl CachedTimelineSource {
         for fill in tail {
             prepared.fill_events.push_back(fill);
         }
-        let checkpoint_count = self
-            .checkpoints
-            .partition_point(|cp| cp.ts_us <= first_changed_ts);
-        let mut checkpoints = self.checkpoints[..checkpoint_count].to_vec();
+        checkpoints.truncate(checkpoints.partition_point(|cp| cp.ts_us <= first_changed_ts));
         if let Some(cp) = checkpoints.last().cloned() {
             let first_fill = cp.next_fill;
             let symbols = self
@@ -949,15 +954,17 @@ impl CachedTimelineSource {
                 initial_position_count,
                 first_fill,
                 cp.state.clone(),
-                std::mem::take(&mut checkpoints),
+                checkpoints,
                 symbols,
                 strategies,
-                Some(cp.ts_us.saturating_add(CHECKPOINT_US)),
+                Some(next_checkpoint_after(cp.ts_us)).max(checkpoint_floor),
                 None,
             )
             .map(Some)
-        } else {
+        } else if self.retained_from_us.is_none() {
             Self::build(source, prepared, initial_position_count).map(Some)
+        } else {
+            Ok(None)
         }
     }
 
@@ -1006,7 +1013,7 @@ impl CachedTimelineSource {
                 .and_modify(|ts| *ts = (*ts).min(fill.fill_ts_us()))
                 .or_insert(fill.fill_ts_us());
             if next_checkpoint.is_some_and(|ts| ts <= fill.fill_ts_us()) {
-                let ts = fill.fill_ts_us().div_euclid(CHECKPOINT_US) * CHECKPOINT_US;
+                let ts = checkpoint_start(fill.fill_ts_us());
                 state.activate_snapshot_at(ts);
                 checkpoints.push(Arc::new(FifoCheckpoint {
                     ts_us: ts,
@@ -1068,7 +1075,16 @@ impl CachedTimelineSource {
     }
 }
 
-const CHECKPOINT_US: i64 = 3_600_000_000;
+const CHECKPOINT_US: i64 = crate::funding_daily::DAY_US / 4;
+
+fn checkpoint_start(ts: i64) -> i64 {
+    let midnight = crate::funding_daily::day_start(ts);
+    midnight + (ts - midnight) / CHECKPOINT_US * CHECKPOINT_US
+}
+
+fn next_checkpoint_after(ts: i64) -> i64 {
+    checkpoint_start(ts).saturating_add(CHECKPOINT_US)
+}
 
 fn fill_order(left: &PreparedFill, right: &PreparedFill) -> Ordering {
     left.fill_ts_us()
@@ -1142,7 +1158,7 @@ impl NavTimelineCache {
             strategy_snapshots,
             histories,
             previous,
-            true,
+            None,
         )
     }
 
@@ -1152,7 +1168,7 @@ impl NavTimelineCache {
         strategy_snapshots: Arc<SourceStrategyPositionSnapshots>,
         histories: Arc<NavSourceHistories>,
         previous: Option<&Self>,
-        allow_full: bool,
+        recent: Option<daily::RecentCheckpoints<'_>>,
     ) -> Result<Self> {
         let mut work = Vec::new();
         for source in config.sources.iter().filter(|source| source.enabled) {
@@ -1199,9 +1215,16 @@ impl NavTimelineCache {
                         if history.change.as_ref().is_some_and(|change| {
                             change.previous_revision == old_history.revision
                                 && (old_history.revision != 0 || old_history.events.is_empty())
-                        }) && let Some(updated) =
-                            old.refresh(source, history, initial_position_count)?
-                        {
+                        }) && let Some(mut updated) = old.refresh(
+                            source,
+                            history,
+                            initial_position_count,
+                            recent.map(|r| r.oldest),
+                            recent
+                                .and_then(|r| r.recovery)
+                                .map(|entry| entry.checkpoint(old, *allocation)),
+                        )? {
+                            updated.preserve_fill_range(old);
                             info!(
                                 source_id = source.id,
                                 replayed_fills = updated.replayed_fills,
@@ -1213,7 +1236,7 @@ impl NavTimelineCache {
                     }
                     let complete;
                     let history = if history.retained_from_us.is_some() {
-                        if !allow_full {
+                        if recent.is_some() {
                             return Err(daily::FullHistoryRequired.into());
                         }
                         complete = daily::load_history_for(source, history, None, None)?;
@@ -7877,6 +7900,8 @@ mod tests {
 
     #[test]
     fn cached_fifo_checkpoints_match_full_replay_at_boundaries_and_with_strategy_residuals() {
+        const HOUR: i64 = 3_600_000_000;
+        let midnight = crate::funding_daily::day_start(1_790_000_000_000_000);
         let config = app_config(vec![
             source("trade01", Some(0.0002)),
             source("trade02", Some(-0.0001)),
@@ -7885,11 +7910,11 @@ mod tests {
         for (source_index, source) in config.sources.iter().enumerate() {
             let events = (0..320)
                 .map(|index| {
-                    let ts = 1 + index * 120_000_000;
+                    let ts = midnight + index * 300_000_000;
                     let symbol = ["BTCUSDT", "ETHUSDT", "SOLUSDT"][(index % 3) as usize];
                     let strategy = ["alpha", "beta", "system_position_close"][(index % 3) as usize];
                     strategy_event_at(
-                        100_000_000_000 - index,
+                        midnight + 100_000_000_000 - index,
                         ts,
                         symbol,
                         1,
@@ -7912,11 +7937,11 @@ mod tests {
         }
         let snapshots = Arc::new(BTreeMap::from([(
             "trade01".into(),
-            position_snapshot("trade01", 1, 2.0, Some(99.0)),
+            position_snapshot("trade01", midnight, 2.0, Some(99.0)),
         )]));
         let strategy_snapshots = Arc::new(BTreeMap::from([(
             "trade01".into(),
-            strategy_position_snapshot("trade01", 1, vec![("alpha", "BTCUSDT", 1.0, 99.0)]),
+            strategy_position_snapshot("trade01", midnight, vec![("alpha", "BTCUSDT", 1.0, 99.0)]),
         )]));
         let histories = Arc::new(histories);
         let cache = NavTimelineCache::build(
@@ -7939,16 +7964,19 @@ mod tests {
         );
         let no_strategy_snapshots = BTreeMap::new();
         for allocation in [false, true] {
-            for start in [
-                1,
-                3_600_000_000 - 1,
-                3_600_000_000,
-                3_600_000_001,
-                9_000_000_000,
+            for offset in [
+                0,
+                6 * HOUR - 1,
+                6 * HOUR,
+                6 * HOUR + 1,
+                12 * HOUR,
+                18 * HOUR,
+                24 * HOUR,
             ] {
+                let start = midnight + offset;
                 let request = timeline_request(
                     start,
-                    start + 3_600_000_000,
+                    start + HOUR,
                     vec!["trade01".into(), "trade02".into()],
                     Vec::new(),
                 );
@@ -7972,11 +8000,10 @@ mod tests {
                 ));
             }
         }
-        assert!(
-            !cache.sources[&("trade01".into(), true)]
-                .checkpoints
-                .is_empty()
-        );
+        for source in cache.sources.values() {
+            let times: Vec<_> = source.checkpoints.iter().map(|cp| cp.ts_us).collect();
+            assert_eq!(times, [6, 12, 18, 24].map(|hour| midnight + hour * HOUR));
+        }
     }
 
     #[test]
@@ -8339,8 +8366,8 @@ mod tests {
         let events = (0..360)
             .map(|index| {
                 strategy_event_at(
-                    2 + index * 120_000_000,
-                    2 + index * 120_000_000,
+                    2 + index * (CHECKPOINT_US / 30),
+                    2 + index * (CHECKPOINT_US / 30),
                     ["BTCUSDT", "ETHUSDT"][(index % 2) as usize],
                     1,
                     if index % 5 == 0 { 2 } else { 1 },
@@ -8852,6 +8879,9 @@ mod tests {
         // Reproduce the 202 ms inversion, then amend a completed recent day.
         // Neither update changes the immutable opening basis or allocations.
         for (receive, fill_ts) in [(now + 1, now - 202_174), (now + 2, start + 38 * day + 500)] {
+            let frozen_window =
+                timeline_request(start + 39 * day, now, vec!["trade01".into()], vec![]);
+            let before_repair = cache.rebuild(frozen_window.clone(), true).unwrap();
             write_events(
                 &exec,
                 &[strategy_event_at(
@@ -8872,6 +8902,11 @@ mod tests {
             // A full scan would reset this provenance epoch. Check the actual
             // cache path as well as the financial results, not just final size.
             assert_eq!(updated.histories["trade01"].checkpoint_epoch, epoch);
+            assert_eq!(cache.rebuild(frozen_window, true).unwrap(), before_repair);
+            assert!(Arc::ptr_eq(
+                &updated.sources[&("trade01".into(), false)],
+                &updated.sources[&("trade01".into(), true)]
+            ));
             assert!(updated.sources[&("trade01".into(), true)].replayed_fills < events.len());
             let full = NavTimelineCache::build(
                 config.clone(),
@@ -8913,6 +8948,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(next.histories["trade01"].checkpoint_epoch, epoch);
+        for source in next.sources.values() {
+            assert_eq!(source.checkpoints.len(), 1);
+            assert_eq!(
+                source.checkpoints[0].ts_us,
+                checkpoint_start(now + day) - 3 * CHECKPOINT_US
+            );
+        }
         let full = NavTimelineCache::build(
             config.clone(),
             snapshots,
@@ -9251,22 +9293,38 @@ mod tests {
                     ),
                 ]
             })
+            .chain((1..=4).map(|slot| {
+                let ts = start + 39 * day + slot * CHECKPOINT_US;
+                strategy_event_at(ts, ts, "BTCUSDT", 1, 2, 130.0, 0.1, "alpha")
+            }))
             .collect::<Vec<_>>();
         write_events(&exec, &events);
         // Receive keys and factual fill timestamps need not fall on the same
         // day; the persisted read cursor must include this earlier receive key.
         write_events(
             &exec,
-            &[strategy_event_at(
-                start + 19 * day + 3,
-                start + 20 * day + 9,
-                "BTCUSDT",
-                1,
-                2,
-                121.0,
-                0.2,
-                "alpha",
-            )],
+            &[
+                strategy_event_at(
+                    start + 19 * day + 3,
+                    start + 20 * day + 9,
+                    "BTCUSDT",
+                    1,
+                    2,
+                    121.0,
+                    0.2,
+                    "alpha",
+                ),
+                strategy_event_at(
+                    start + 20 * day - 1,
+                    start + 20 * day - 1,
+                    "BTCUSDT",
+                    1,
+                    1,
+                    120.0,
+                    0.125,
+                    "alpha",
+                ),
+            ],
         );
         let snapshots = Arc::new(BTreeMap::from([(
             "trade01".into(),
@@ -9330,6 +9388,16 @@ mod tests {
             );
         }
         let verify = |cache: &NavTimelineCache, cfg: &AppConfig| {
+            let slots = [3, 2, 1, 0].map(|n| checkpoint_start(now) - n * CHECKPOINT_US);
+            for view in cache.sources.values() {
+                assert_eq!(
+                    view.checkpoints
+                        .iter()
+                        .map(|cp| cp.ts_us)
+                        .collect::<Vec<_>>(),
+                    slots
+                );
+            }
             let full = NavTimelineCache::build(
                 cfg.clone(),
                 snapshots.clone(),
@@ -9345,6 +9413,11 @@ mod tests {
                     start + 20 * day + 13,
                     start + 33 * day,
                     start + 39 * day,
+                    now - 30 * day,
+                    now - 7 * day,
+                    slots[0] - 1,
+                    slots[0],
+                    slots[0] + 1,
                 ] {
                     let request = timeline_request(begin, now, vec!["trade01".into()], vec![]);
                     let actual = cache.rebuild(request.clone(), allocation).unwrap();
@@ -9407,7 +9480,7 @@ mod tests {
                 .estimate_funding_records(&endpoint, true, &rates)
                 .unwrap();
             assert_eq!(reference.records.len(), 1);
-            assert!(reference.records[0].boundary_fill_count >= 2);
+            assert_eq!(reference.records[0].boundary_fill_count, 4);
             assert_eq!(
                 serde_json::to_value(frozen.records).unwrap(),
                 serde_json::to_value(reference.records).unwrap()

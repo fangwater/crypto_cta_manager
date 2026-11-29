@@ -666,7 +666,7 @@ persist a second copy of this derived cache.
 
 NAV performance changes were deployed to jp-meta on 2026-10-06 as release
 `20261006T032703Z`, runtime `69133c3`, frontend `3a2e6c0`. Keep sorted factual
-fills and hourly FIFO checkpoints in one immutable dashboard generation, with
+fills and up to four recent six-hour FIFO checkpoints per distinct view in one immutable dashboard generation, with
 snapshots and actual/theoretical fee settings; atomically replace that generation
 on refresh. Manual and periodic builds share one refresh lock. Same-key queries
 coalesce in bounded disposable result caches. Use `dashboard.compute_threads`

@@ -147,24 +147,28 @@ NAV first with `includeTheoretical=false`, then loads a theory-only overlay
 without retransmitting the factual report. Funding coverage retries separately.
 See [NAV browser transport](docs/nav_browser_transport.md) for the schema and
 binding generation. Existing JSON clients and Arrow exports keep their contracts.
-Factual retries reuse a bounded shared result
+Factual retries for recent windows of up to seven days reuse a bounded result
 cache within the same dashboard generation. Background refreshes prepare sorted
-fills and hourly FIFO checkpoints, atomically publishing them with the snapshots
-and actual/theoretical fee settings. Queries replay from the checkpoint before
-their exact start; a fill at the start remains part of the selected window.
+fills and up to four FIFO checkpoints per distinct account or strategy view
+across the latest 24 hours, aligned to 00:00, 06:00, 12:00 and 18:00 Shanghai time, then
+publish them atomically with the snapshots and actual/theoretical fee settings.
+Queries replay from a checkpoint at or before their start. Earlier windows
+restore a Manager disk day boundary and reuse the available seven-day fill tail.
+A fill at the start remains part of the selected window.
 Late fills, liquidity corrections, fee changes and snapshot changes rebuild the
 generation before it replaces the previous one.
 Manual and periodic refreshes share one lock so a slower old build cannot
 overwrite a newer fee/snapshot generation.
 The dashboard summary reuses the same FIFO preparation instead of replaying
-history a second time. Completed theoretical queries can return their cached
-curve before rebuilding schedules or scanning candles again.
+history a second time. Theoretical curves for windows of up to seven days can
+be reused. A 30-day query releases its completed factual and theoretical results.
 
 `dashboard.compute_threads` controls the bounded analysis CPU pool (default:
 available CPUs capped at 16). Source preparation, minute reads and five-minute
 pricing run in parallel. Dense Kline ranges use one range scan, sparse missing
 keys use deduplicated batched MultiGet, and decoded candles and complete
-five-minute prices are reused in memory until the 30-day retention cutoff.
+five-minute prices are reused in memory for seven days plus a six-minute guard.
+Historical queries read older minutes from the Manager RocksDB candle cache.
 Missing minutes and incomplete curves are never retained as successful results.
 The target cache indexes cumulative quantities by account/symbol/venue so a NAV
 query can establish carried inventory without traversing every old target.

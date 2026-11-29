@@ -309,11 +309,12 @@ impl NavTimelineCache {
             if self.needs_history(&report.selected_source_ids, Some(earliest)) {
                 let _budget = daily::replay_lock();
                 return self
-                    .restore_window(
+                    .restore_window_with_lookback(
                         &report.selected_source_ids,
                         Some(earliest),
                         report.end_ts_us.saturating_add(BOUNDARY_US),
                         allocation,
+                        BOUNDARY_US,
                     )?
                     .estimate_funding_records(report, allocation, rates);
             }

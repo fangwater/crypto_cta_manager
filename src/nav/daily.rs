@@ -11,6 +11,16 @@ use crate::funding_daily::day_start;
 
 pub(super) mod rebuild;
 
+fn oldest_checkpoint(through: i64) -> i64 {
+    checkpoint_start(through) - (DAY_US - CHECKPOINT_US)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RecentCheckpoints<'a> {
+    pub oldest: i64,
+    pub recovery: Option<&'a DailyEntry>,
+}
+
 #[derive(Debug)]
 pub(super) struct FullHistoryRequired;
 impl std::fmt::Display for FullHistoryRequired {
@@ -65,13 +75,36 @@ impl std::fmt::Debug for DailyFifoStore {
     }
 }
 #[derive(Serialize, Deserialize)]
-struct DailyEntry {
+pub(super) struct DailyEntry {
     source_id: String,
     boundary_us: i64,
     input_fingerprint: String,
+    #[serde(default)]
+    history_revision: u64,
     uniform_scan_from: Option<Vec<u8>>,
     account: TimelineSourceState,
     strategy: TimelineSourceState,
+}
+
+impl DailyEntry {
+    pub(super) fn checkpoint(
+        &self,
+        source: &CachedTimelineSource,
+        allocation: bool,
+    ) -> Arc<FifoCheckpoint> {
+        Arc::new(FifoCheckpoint {
+            ts_us: self.boundary_us,
+            next_fill: fill_partition_point(&source.prepared.fill_events, |f| {
+                f.fill_ts_us() < self.boundary_us
+            }),
+            state: if allocation {
+                &self.strategy
+            } else {
+                &self.account
+            }
+            .clone(),
+        })
+    }
 }
 
 impl DailyFifoStore {
@@ -141,7 +174,11 @@ impl DailyFifoStore {
                 entry.source_id == id && Self::key(id, entry.boundary_us)? == key.as_ref(),
                 "daily FIFO identity mismatch"
             );
-            if entry.input_fingerprint == fingerprint {
+            // A reader can outlive the refresh which repaired a late fill.
+            // Fall back to an earlier opening if this one already includes it.
+            if entry.input_fingerprint == fingerprint
+                && entry.history_revision <= cache.histories[id].revision
+            {
                 return Ok(Some(entry));
             }
         }
@@ -205,6 +242,7 @@ impl DailyFifoStore {
                 source_id: id.to_owned(),
                 boundary_us: day,
                 input_fingerprint: fingerprint.clone(),
+                history_revision: cache.histories[id].revision,
                 uniform_scan_from: cursors
                     .and_then(|c| c.range(day..).next().map(|(_, key)| key.clone()))
                     .or_else(|| {
@@ -245,12 +283,23 @@ impl DailyFifoStore {
 }
 
 impl CachedTimelineSource {
+    pub(super) fn preserve_fill_range(&mut self, old: &Self) {
+        self.report.first_fill_ts_us = self
+            .report
+            .first_fill_ts_us
+            .into_iter()
+            .chain(old.report.first_fill_ts_us)
+            .min();
+        self.report.last_fill_ts_us = self.report.last_fill_ts_us.max(old.report.last_fill_ts_us);
+        self.retained_from_us = old.retained_from_us;
+    }
+
     fn state_before(&self, ts: i64) -> Result<TimelineSourceState> {
+        let cp = self.checkpoints.iter().rev().find(|cp| cp.ts_us <= ts);
         anyhow::ensure!(
-            self.retained_from_us.is_none_or(|bound| ts >= bound),
+            self.retained_from_us.is_none() || cp.is_some(),
             "FIFO state predates retained history"
         );
-        let cp = self.checkpoints.iter().rev().find(|cp| cp.ts_us <= ts);
         let mut state = cp
             .map(|cp| cp.state.clone())
             .unwrap_or_else(|| TimelineSourceState {
@@ -285,19 +334,23 @@ impl CachedTimelineSource {
         state.advance_allocations(ts, false)?;
         Ok(state)
     }
-    fn retain_since(&mut self, boundary: i64) -> Result<()> {
-        let state = self.state_before(boundary)?;
+    fn retain_since(&mut self, boundary: i64, through: i64) -> Result<()> {
+        let newest = checkpoint_start(through);
+        let oldest = oldest_checkpoint(through).max(boundary);
+        let state = self.state_before(oldest)?;
         let skip = fill_partition_point(&self.prepared.fill_events, |f| f.fill_ts_us() < boundary);
         self.prepared.fill_events = self.prepared.fill_events.skip(skip);
         self.checkpoints = std::iter::once(Arc::new(FifoCheckpoint {
-            ts_us: boundary,
-            next_fill: 0,
+            ts_us: oldest,
+            next_fill: fill_partition_point(&self.prepared.fill_events, |f| {
+                f.fill_ts_us() < oldest
+            }),
             state,
         }))
         .chain(
             self.checkpoints
                 .iter()
-                .filter(|cp| cp.ts_us > boundary)
+                .filter(|cp| cp.ts_us > oldest && cp.ts_us <= newest)
                 .map(|cp| {
                     Arc::new(FifoCheckpoint {
                         ts_us: cp.ts_us,
@@ -307,6 +360,9 @@ impl CachedTimelineSource {
                 }),
         )
         .collect();
+        self.next_checkpoint = self
+            .next_checkpoint
+            .max(Some(next_checkpoint_after(oldest)));
         self.retained_from_us = Some(boundary);
         Ok(())
     }
@@ -572,6 +628,21 @@ impl NavSourceHistory {
 }
 
 impl NavTimelineCache {
+    fn retain_recent_fifo(&mut self, id: &str, boundary: i64, through: i64) -> Result<()> {
+        let account = (id.to_owned(), false);
+        let strategy = (id.to_owned(), true);
+        let shared = Arc::ptr_eq(&self.sources[&account], &self.sources[&strategy]);
+        Arc::make_mut(self.sources.get_mut(&account).unwrap()).retain_since(boundary, through)?;
+        if shared {
+            self.sources
+                .insert(strategy, self.sources[&account].clone());
+        } else {
+            Arc::make_mut(self.sources.get_mut(&strategy).unwrap())
+                .retain_since(boundary, through)?;
+        }
+        Ok(())
+    }
+
     /// Build one account at a time, then discard its old event arrays before
     /// reading the next. Only immutable FIFO lots and the recent tail stay in RAM.
     pub fn refresh_daily(
@@ -617,7 +688,7 @@ impl NavTimelineCache {
                     .chain(c.earliest_liquidity_fill_ts_us)
                     .min()
             });
-            let needs_full = cold
+            let mut needs_full = cold
                 || state.full_rebuild_required
                 || old.is_none()
                 || !source.rocksdb_path.join("CURRENT").is_file()
@@ -661,6 +732,19 @@ impl NavTimelineCache {
                         })
                     })
                 });
+            // An amendment inside the hot fill tail may predate all four RAM
+            // checkpoints. Seed just this repair from its preceding disk day.
+            let mut recovery = None;
+            if !needs_full
+                && let (Some(previous), Some(old), Some(ts)) = (previous, old, changed_from)
+                && old.checkpoints.first().is_some_and(|cp| ts < cp.ts_us)
+            {
+                recovery = daily.load(previous, &source.id, ts)?.filter(|entry| {
+                    old.retained_from_us
+                        .is_some_and(|from| entry.boundary_us >= from)
+                });
+                needs_full = recovery.is_none();
+            }
             if needs_full && !present {
                 info!(source_id=%source.id, changed_from_us=?changed_from,
                     retained_from_us=?old.and_then(|s| s.retained_from_us),
@@ -685,7 +769,10 @@ impl NavTimelineCache {
                     strategies.clone(),
                     Arc::new(BTreeMap::from([(source.id.clone(), history)])),
                     if needs_full { None } else { previous },
-                    false,
+                    Some(RecentCheckpoints {
+                        oldest: oldest_checkpoint(now),
+                        recovery: recovery.as_ref(),
+                    }),
                 )
             };
             let mut built = match attempt {
@@ -711,22 +798,6 @@ impl NavTimelineCache {
                 }
                 Err(error) => return Err(error),
             };
-            // Keep original lifetime first-fill metadata when incremental tails
-            // no longer contain the first fill.
-            for mode in [false, true] {
-                if let Some(old) = previous.and_then(|p| p.sources.get(&(source.id.clone(), mode)))
-                {
-                    if !needs_full {
-                        let new = Arc::make_mut(
-                            built.sources.get_mut(&(source.id.clone(), mode)).unwrap(),
-                        );
-                        new.report.first_fill_ts_us =
-                            old.report.first_fill_ts_us.or(new.report.first_fill_ts_us);
-                        new.report.last_fill_ts_us =
-                            new.report.last_fill_ts_us.or(old.report.last_fill_ts_us);
-                    }
-                }
-            }
             // Daily funding fingerprints are small immutable metadata. Reuse
             // completed days; do not reload every old fill on each dashboard poll.
             let first = built.start_ts_us(&source.id, now, true);
@@ -750,10 +821,7 @@ impl NavTimelineCache {
             funding_fingerprints.insert(source.id.clone(), Arc::new(prefixes.fingerprints()));
             funding_prefixes.insert(source.id.clone(), Arc::new(prefixes));
             daily.persist(&built, &source.id, now)?;
-            for mode in [false, true] {
-                Arc::make_mut(built.sources.get_mut(&(source.id.clone(), mode)).unwrap())
-                    .retain_since(boundary)?;
-            }
+            built.retain_recent_fifo(&source.id, boundary, now)?;
             state.history.retain_since(boundary);
             state.legacy_fill_times = state
                 .legacy_fill_times
@@ -797,8 +865,9 @@ impl NavTimelineCache {
         self.daily.is_some()
             && self.sources.iter().any(|((id, _), s)| {
                 (ids.is_empty() || ids.contains(id))
-                    && s.retained_from_us
-                        .is_some_and(|bound| start.is_none_or(|ts| ts < bound))
+                    && s.checkpoints
+                        .first()
+                        .is_some_and(|cp| start.is_none_or(|ts| ts < cp.ts_us))
             })
     }
     /// A temporary prepared-only view. Reuse the frozen recent FIFO suffix across
@@ -809,6 +878,17 @@ impl NavTimelineCache {
         start: Option<i64>,
         end: i64,
         allocation: bool,
+    ) -> Result<Self> {
+        self.restore_window_with_lookback(ids, start, end, allocation, 0)
+    }
+
+    pub(super) fn restore_window_with_lookback(
+        &self,
+        ids: &[String],
+        start: Option<i64>,
+        end: i64,
+        allocation: bool,
+        lookback_us: i64,
     ) -> Result<Self> {
         let mut config = self.config.clone();
         config
@@ -827,18 +907,33 @@ impl NavTimelineCache {
                 "Exec database changed; wait for dashboard refresh"
             );
             let old = &self.sources[&(source.id.clone(), allocation)];
-            let begin = from.unwrap_or(i64::MIN);
+            // Funding counts nearby fills on both sides of midnight. Include
+            // them for diagnostics while keeping the exact FIFO opening state.
+            let opening = from.unwrap_or(i64::MIN);
+            let begin = opening.min(start.unwrap_or(opening).saturating_sub(lookback_us));
             let cold_end = old
                 .retained_from_us
                 .map_or(end, |boundary| end.min(boundary.saturating_sub(1)));
             // Filter on factual fill time after decoding. Receive keys can cross
             // either boundary; the secondary still verifies the frozen revision.
-            let cold = load_frozen_range(
-                source,
-                current,
-                begin..=cold_end,
-                entry.as_ref().and_then(|e| e.uniform_scan_from.clone()),
-            )?;
+            let cold = if begin <= cold_end
+                && old.report.first_fill_ts_us.is_some_and(|ts| ts <= cold_end)
+            {
+                let cursor = if begin < opening
+                    && let Some(store) = &self.daily
+                {
+                    store
+                        .load(self, &source.id, begin)?
+                        .and_then(|e| e.uniform_scan_from)
+                } else {
+                    entry.as_ref().and_then(|e| e.uniform_scan_from.clone())
+                };
+                load_frozen_range(source, current, begin..=cold_end, cursor)?
+            } else {
+                // The disk opening and immutable prepared fills both belong
+                // to this generation. No Exec rows are needed for this query.
+                NavSourceHistory::default()
+            };
             let mut prepared = old.prepared.clone();
             prepared.fill_events.clear();
             for event in cold
@@ -880,7 +975,9 @@ impl NavTimelineCache {
                 .map(|entry| {
                     vec![Arc::new(FifoCheckpoint {
                         ts_us: entry.boundary_us,
-                        next_fill: 0,
+                        next_fill: fill_partition_point(&prepared.fill_events, |f| {
+                            f.fill_ts_us() < entry.boundary_us
+                        }),
                         state: if allocation {
                             entry.strategy
                         } else {
@@ -890,7 +987,7 @@ impl NavTimelineCache {
                 })
                 .unwrap_or_default();
             // The query performs the replay itself. Do not eagerly replay
-            // and retain another complete set of historical hourly states.
+            // and retain another complete set of historical FIFO checkpoints.
             let built = CachedTimelineSource {
                 prepared,
                 checkpoints,
