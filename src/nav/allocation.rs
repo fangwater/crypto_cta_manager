@@ -328,7 +328,7 @@ fn apply_historical_original(
     original: &AllocationSnapshot,
 ) -> Result<()> {
     while *fill_index < prepared.fill_events.len()
-        && prepared.fill_events[*fill_index].fill_ts_us <= original.snapshot_ts_us
+        && prepared.fill_events[*fill_index].fill_ts_us() <= original.snapshot_ts_us
     {
         state.apply_fill(&prepared.fill_events[*fill_index])?;
         *fill_index += 1;
@@ -439,7 +439,7 @@ impl NavTimelineCache {
                 original_index += 1;
             }
             while index < prepared.fill_events.len()
-                && prepared.fill_events[index].fill_ts_us <= observation.snapshot_ts_us
+                && prepared.fill_events[index].fill_ts_us() <= observation.snapshot_ts_us
             {
                 state.apply_fill(&prepared.fill_events[index])?;
                 index += 1;
@@ -530,7 +530,7 @@ impl NavTimelineCache {
             .context("unknown source configuration")?;
         let mut state = initial_timeline_state(config, &source.prepared)?;
         for fill in &source.prepared.fill_events {
-            if fill.fill_ts_us > ts_us {
+            if fill.fill_ts_us() > ts_us {
                 break;
             }
             state.apply_fill(fill)?;
@@ -603,7 +603,7 @@ mod tests {
         config.sources[0].taker_fee_rate = Some(0.001);
         let event = |ts: i64, strategy: &str, side, price, qty| {
             Arc::new(NavEvent {
-                record_key: ts.to_string(),
+                record_key: ts.to_string().into(),
                 event_ts_us: ts,
                 create_ts_us: ts,
                 update_ts_us: ts,
@@ -611,12 +611,12 @@ mod tests {
                 symbol: "BTCUSDT".into(),
                 client_order_id: ts,
                 venue_code: 1,
-                venue: venue_name(1),
+                venue: venue_name(1).into(),
                 order_type_code: 1,
                 side_code: side,
                 price,
                 amount_update: qty,
-                from_key_text: format!("batch_exec:{strategy}"),
+                from_key_text: format!("batch_exec:{strategy}").into(),
                 fill_liquidity: None,
                 report_liquidity: None,
             })

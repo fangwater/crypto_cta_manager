@@ -264,7 +264,6 @@ fn append(
             let mut fill = PreparedFill {
                 event: event.clone(),
                 side,
-                fill_ts_us: fifo_ts_us(event),
                 liquidity: liquidity_role_for_event(event, &Default::default()),
                 initial_position_close: false,
             };
@@ -279,7 +278,7 @@ fn append(
         prepared
             .fill_events
             .front()
-            .map(|f| (f.fill_ts_us.div_euclid(CHECKPOINT_US) + 1) * CHECKPOINT_US)
+            .map(|f| (f.fill_ts_us().div_euclid(CHECKPOINT_US) + 1) * CHECKPOINT_US)
     });
     let mut cached = CachedTimelineSource::replay(
         source,
@@ -369,7 +368,7 @@ fn stage(
                 continue;
             }
             let entry = seeds
-                .entry((mode, event.symbol.clone(), event.venue_code))
+                .entry((mode, event.symbol.as_str().to_owned(), event.venue_code))
                 .or_insert_with(|| event.clone());
             if (fifo_ts_us(&event), event.event_ts_us, &event.record_key)
                 < (fifo_ts_us(entry), entry.event_ts_us, &entry.record_key)
@@ -562,11 +561,7 @@ pub(in crate::nav) fn build(
                 if event.fill_liquidity.is_none() {
                     state
                         .legacy_fill_times
-                        .entry((
-                            event.symbol.clone(),
-                            event.venue_code,
-                            event.client_order_id,
-                        ))
+                        .entry(event.liquidity_key())
                         .and_modify(|old| *old = (*old).min(fifo_ts_us(&event)))
                         .or_insert(fifo_ts_us(&event));
                 }

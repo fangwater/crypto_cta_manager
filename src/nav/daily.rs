@@ -20,8 +20,8 @@ impl std::fmt::Display for FullHistoryRequired {
 }
 impl std::error::Error for FullHistoryRequired {}
 
-// Historical replays and cold source builds share one memory budget. The guard
-// stays in the blocking worker, including when its HTTP caller disconnects.
+// Historical replays, cold source builds and theoretical NAV share one memory
+// budget. The guard stays in the blocking worker after HTTP cancellation.
 static REPLAY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 pub(crate) struct ReplayGuard {
     _permit: tokio::sync::SemaphorePermit<'static>,
@@ -46,7 +46,7 @@ pub(crate) fn replay_lock() -> ReplayGuard {
     futures_executor::block_on(replay_lock_async())
 }
 
-pub(super) async fn replay_lock_async() -> ReplayGuard {
+pub(crate) async fn replay_lock_async() -> ReplayGuard {
     ReplayGuard {
         _permit: REPLAY
             .acquire()
@@ -277,7 +277,7 @@ impl CachedTimelineSource {
             .fill_events
             .iter()
             .skip(cp.map_or(0, |c| c.next_fill))
-            .take_while(|f| f.fill_ts_us < ts)
+            .take_while(|f| f.fill_ts_us() < ts)
         {
             state.apply_fill(fill)?;
         }
@@ -287,7 +287,7 @@ impl CachedTimelineSource {
     }
     fn retain_since(&mut self, boundary: i64) -> Result<()> {
         let state = self.state_before(boundary)?;
-        let skip = fill_partition_point(&self.prepared.fill_events, |f| f.fill_ts_us < boundary);
+        let skip = fill_partition_point(&self.prepared.fill_events, |f| f.fill_ts_us() < boundary);
         self.prepared.fill_events = self.prepared.fill_events.skip(skip);
         self.checkpoints = std::iter::once(Arc::new(FifoCheckpoint {
             ts_us: boundary,
@@ -362,7 +362,14 @@ pub(super) fn load_history_window(
     from: Option<i64>,
     limits: Option<&BTreeMap<String, Option<Vec<u8>>>>,
 ) -> Result<NavSourceHistory> {
-    load_history_window_from(source, from, limits, None, None, None)
+    load_history_window_from(
+        source,
+        from.unwrap_or(i64::MIN)..=i64::MAX,
+        limits,
+        None,
+        None,
+        None,
+    )
 }
 
 pub(super) fn load_history_for(
@@ -371,9 +378,23 @@ pub(super) fn load_history_for(
     from: Option<i64>,
     uniform_start: Option<Vec<u8>>,
 ) -> Result<NavSourceHistory> {
+    load_frozen_range(
+        source,
+        history,
+        from.unwrap_or(i64::MIN)..=i64::MAX,
+        uniform_start,
+    )
+}
+
+fn load_frozen_range(
+    source: &SourceConfig,
+    history: &NavSourceHistory,
+    window: std::ops::RangeInclusive<i64>,
+    uniform_start: Option<Vec<u8>>,
+) -> Result<NavSourceHistory> {
     let loaded = load_history_window_from(
         source,
-        from,
+        window,
         Some(&history.read_limits),
         uniform_start,
         None,
@@ -390,12 +411,12 @@ pub(super) fn load_fill_history(
     source: &SourceConfig,
     symbols: &[String],
 ) -> Result<NavSourceHistory> {
-    load_history_window_from(source, None, None, None, Some(symbols), None)
+    load_history_window_from(source, i64::MIN..=i64::MAX, None, None, Some(symbols), None)
 }
 
 fn load_history_window_from(
     source: &SourceConfig,
-    from: Option<i64>,
+    window: std::ops::RangeInclusive<i64>,
     limits: Option<&BTreeMap<String, Option<Vec<u8>>>>,
     uniform_start: Option<Vec<u8>>,
     fill_symbols: Option<&[String]>,
@@ -441,15 +462,11 @@ fn load_history_window_from(
                                 event.venue_code,
                             ))
                     }))
-                    && from.is_none_or(|bound| fifo_ts_us(&event) >= bound)
+                    && window.contains(&fifo_ts_us(&event))
                 {
                     let legacy = event.fill_liquidity.is_none();
                     if legacy {
-                        wanted.insert((
-                            event.symbol.clone(),
-                            event.venue_code,
-                            event.client_order_id,
-                        ));
+                        wanted.insert(event.liquidity_key());
                     }
                     events.push_back(event);
                     return Ok(legacy);
@@ -457,7 +474,7 @@ fn load_history_window_from(
             } else {
                 let event = decode_trade_update(key, value)?;
                 let k = (
-                    crate::exec_routing::target_symbol(&event.symbol, event.venue_code),
+                    crate::exec_routing::target_symbol(&event.symbol, event.venue_code).into(),
                     event.venue_code,
                     event.client_order_id,
                 );
@@ -477,26 +494,11 @@ fn load_history_window_from(
         .into_iter()
         .map(|mut event| {
             if event.fill_liquidity.is_none() {
-                Arc::make_mut(&mut event).report_liquidity = roles
-                    .get(&(
-                        event.symbol.clone(),
-                        event.venue_code,
-                        event.client_order_id,
-                    ))
-                    .copied()
-                    .map(joined_role);
+                Arc::make_mut(&mut event).report_liquidity =
+                    roles.get(&event.liquidity_key()).copied().map(joined_role);
             }
             event
         })
-        .filter(|e| {
-            fill_symbols.is_none_or(|symbols| {
-                e.amount_update != 0.0
-                    && (symbols.is_empty()
-                        || symbols
-                            .contains(&crate::exec_routing::target_symbol(&e.symbol, e.venue_code)))
-            })
-        })
-        .filter(|e| from.is_none_or(|bound| fifo_ts_us(e) >= bound))
         .collect();
     let mut history = NavSourceHistory {
         events,
@@ -523,7 +525,7 @@ impl NavSourceHistory {
             BTreeMap::new();
         for e in self.symbol_index_events.iter().chain(self.events.iter()) {
             let slots = representatives
-                .entry((e.symbol.clone(), e.venue_code))
+                .entry((e.symbol.as_str().to_owned(), e.venue_code))
                 .or_default();
             if slots[0]
                 .as_ref()
@@ -556,7 +558,7 @@ impl NavSourceHistory {
         let keys = self
             .events
             .iter()
-            .map(|e| (e.symbol.clone(), e.venue_code, e.client_order_id))
+            .map(|e| e.liquidity_key())
             .collect::<BTreeSet<_>>();
         self.liquidity_by_order = self
             .liquidity_by_order
@@ -799,11 +801,13 @@ impl NavTimelineCache {
                         .is_some_and(|bound| start.is_none_or(|ts| ts < bound))
             })
     }
-    /// Caller owns the replay budget until the returned temporary cache is dropped.
+    /// A temporary prepared-only view. Reuse the frozen recent FIFO suffix across
+    /// both pricing passes. The caller owns the replay budget until the view drops.
     pub(super) fn restore_window(
         &self,
         ids: &[String],
         start: Option<i64>,
+        end: i64,
         allocation: bool,
     ) -> Result<Self> {
         let mut config = self.config.clone();
@@ -811,7 +815,6 @@ impl NavTimelineCache {
             .sources
             .retain(|s| s.enabled && (ids.is_empty() || ids.contains(&s.id)));
         let mut sources = BTreeMap::new();
-        let mut histories = BTreeMap::new();
         for source in &config.sources {
             let entry = match (&self.daily, start) {
                 (Some(store), Some(start)) => store.load(self, &source.id, start)?,
@@ -823,34 +826,37 @@ impl NavTimelineCache {
                 current.source_identity == std::fs::read(source.rocksdb_path.join("IDENTITY")).ok(),
                 "Exec database changed; wait for dashboard refresh"
             );
-            let mut history = load_history_for(
+            let old = &self.sources[&(source.id.clone(), allocation)];
+            let begin = from.unwrap_or(i64::MIN);
+            let cold_end = old
+                .retained_from_us
+                .map_or(end, |boundary| end.min(boundary.saturating_sub(1)));
+            // Filter on factual fill time after decoding. Receive keys can cross
+            // either boundary; the secondary still verifies the frozen revision.
+            let cold = load_frozen_range(
                 source,
                 current,
-                from,
+                begin..=cold_end,
                 entry.as_ref().and_then(|e| e.uniform_scan_from.clone()),
             )?;
-            history.allocations = current.allocations.clone();
-            history.events = history
-                .events
-                .into_iter()
-                .filter(|e| e.amount_update > 0.0)
-                .collect();
-            let old = &self.sources[&(source.id.clone(), allocation)];
             let mut prepared = old.prepared.clone();
             prepared.fill_events.clear();
-            for event in &history.events {
+            for event in cold
+                .events
+                .into_iter()
+                .filter(|event| event.amount_update > 0.0)
+            {
                 if prepared
                     .snapshot_ts_us
-                    .is_some_and(|ts| fifo_ts_us(event) <= ts)
+                    .is_some_and(|ts| fifo_ts_us(&event) <= ts)
                 {
                     continue;
                 }
-                if let Some(side) = validated_fill_side(source, event)? {
+                if let Some(side) = validated_fill_side(source, &event)? {
                     let mut fill = PreparedFill {
-                        event: event.clone(),
                         side,
-                        fill_ts_us: fifo_ts_us(event),
-                        liquidity: liquidity_role_for_event(event, &history.liquidity_by_order),
+                        liquidity: liquidity_role_for_event(&event, &cold.liquidity_by_order),
+                        event,
                         initial_position_close: false,
                     };
                     fill.attribute_initial_position(
@@ -861,16 +867,24 @@ impl NavTimelineCache {
                 }
             }
             prepared.fill_events.sort_by(fill_order);
+            if let Some(boundary) = old.retained_from_us {
+                let hot = &old.prepared.fill_events;
+                let first = fill_partition_point(hot, |f| f.fill_ts_us() < begin.max(boundary));
+                let last = fill_partition_point(hot, |f| f.fill_ts_us() <= end);
+                if first < last {
+                    // im::Vector shares interior chunks and the original events.
+                    prepared.fill_events.append(hot.take(last).skip(first));
+                }
+            }
             let checkpoints = entry
-                .as_ref()
                 .map(|entry| {
                     vec![Arc::new(FifoCheckpoint {
                         ts_us: entry.boundary_us,
                         next_fill: 0,
                         state: if allocation {
-                            entry.strategy.clone()
+                            entry.strategy
                         } else {
-                            entry.account.clone()
+                            entry.account
                         },
                     })]
                 })
@@ -889,13 +903,12 @@ impl NavTimelineCache {
                 retained_from_us: from,
             };
             sources.insert((source.id.clone(), allocation), Arc::new(built));
-            histories.insert(source.id.clone(), history);
         }
         Ok(Self {
             config,
             snapshots: self.snapshots.clone(),
             strategy_snapshots: self.strategy_snapshots.clone(),
-            histories: Arc::new(histories),
+            histories: Arc::default(),
             sources,
             inputs: self.inputs.clone(),
             results: Arc::new(crate::analysis::QueryCache::new(0)),

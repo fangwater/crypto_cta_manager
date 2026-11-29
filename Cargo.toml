@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1"
+compact_str = { version = "0.8.2", features = ["serde"] }
 flate2 = "1"
 futures-executor = "0.3"
 futures-util = "0.3"
@@ -42,6 +43,7 @@ tower-http = { version = "0.7", features = ["trace", "compression-gzip", "fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tempfile = "3"
+itertools = "0.13"
 im = { version = "15.1.0", features = ["serde"] }
 prost = "0.14"
 prost-types = "0.14"

@@ -5,6 +5,8 @@ use crate::funding_rates::{
 };
 use sha2::{Digest, Sha256};
 
+const BOUNDARY_US: i64 = 15_000_000;
+
 /// Resumable, disposable SHA state at completed daily cutoffs. A digest alone
 /// cannot resume a cumulative hash after recent history has been discarded.
 /// Keep only one small state per day; ownership inputs are hashed separately.
@@ -41,7 +43,7 @@ fn fingerprint_fill(hash: &mut Sha256, fill: &PreparedFill) {
         hash.update((text.len() as u64).to_be_bytes());
         hash.update(text.as_bytes());
     }
-    hash.update(fill.fill_ts_us.to_be_bytes());
+    hash.update(fill.fill_ts_us().to_be_bytes());
     hash.update(e.venue_code.to_be_bytes());
     hash.update(e.side_code.to_be_bytes());
     hash.update(e.order_type_code.to_be_bytes());
@@ -74,12 +76,14 @@ impl DailyPrefixes {
             {
                 hash = prefix.clone();
                 after = Some(end);
-                index = fill_partition_point(fills, |fill| fill.fill_ts_us <= end);
+                index = fill_partition_point(fills, |fill| fill.fill_ts_us() <= end);
             } else {
                 if let Some(after) = after {
-                    index = index.max(fill_partition_point(fills, |fill| fill.fill_ts_us <= after));
+                    index = index.max(fill_partition_point(fills, |fill| {
+                        fill.fill_ts_us() <= after
+                    }));
                 }
-                while index < fills.len() && fills[index].fill_ts_us <= end {
+                while index < fills.len() && fills[index].fill_ts_us() <= end {
                     fingerprint_fill(&mut hash, &fills[index]);
                     index += 1;
                 }
@@ -124,7 +128,12 @@ impl NavTimelineCache {
         if self.needs_history(&[source_id.to_owned()], None) {
             let _budget = daily::replay_lock();
             return self
-                .restore_window(&[source_id.to_owned()], None, true)?
+                .restore_window(
+                    &[source_id.to_owned()],
+                    None,
+                    cutoffs.iter().copied().max().unwrap_or(i64::MIN),
+                    true,
+                )?
                 .funding_daily_fingerprints(source_id, cutoffs);
         }
         let source = self
@@ -136,7 +145,7 @@ impl NavTimelineCache {
         let fills = &source.prepared.fill_events;
         let mut result = BTreeMap::new();
         for &end in cutoffs {
-            while index < fills.len() && fills[index].fill_ts_us <= end {
+            while index < fills.len() && fills[index].fill_ts_us() <= end {
                 let fill = &fills[index];
                 // Millions of fills share the dashboard CPU: hash unambiguous
                 // length-prefixed bytes without allocating JSON per fill.
@@ -200,14 +209,14 @@ impl NavTimelineCache {
             return Vec::new();
         };
         let fills = &source.prepared.fill_events;
-        let start = fill_partition_point(fills, |f| f.fill_ts_us < ts_us - 300_000_000);
-        let end = fill_partition_point(fills, |f| f.fill_ts_us <= ts_us + 300_000_000);
+        let start = fill_partition_point(fills, |f| f.fill_ts_us() < ts_us - 300_000_000);
+        let end = fill_partition_point(fills, |f| f.fill_ts_us() <= ts_us + 300_000_000);
         (start..end)
             .filter_map(|i| {
                 let fill = &fills[i];
                 let e = &fill.event;
                 (matches!(e.venue_code, 1 | 3) && e.symbol == symbol).then(|| serde_json::json!({
-                    "fill_ts_us": fill.fill_ts_us,
+                    "fill_ts_us": fill.fill_ts_us(),
                     "receive_ts_us": e.event_ts_us,
                     "signed_qty": if fill.side == Side::Buy { e.amount_update } else { -e.amount_update },
                     "price": e.price,
@@ -263,12 +272,15 @@ impl NavTimelineCache {
                 }
             }
             for fill in &source.prepared.fill_events {
-                if fill.fill_ts_us > report.end_ts_us {
+                if fill.fill_ts_us() > report.end_ts_us {
                     break;
                 }
                 if matches!(fill.event.venue_code, 1 | 3)
                     && supported_symbol(&fill.event.symbol)
-                    && report.selected_symbols.contains(&fill.event.symbol)
+                    && report
+                        .selected_symbols
+                        .iter()
+                        .any(|s| s == fill.event.symbol.as_str())
                 {
                     symbols.insert(
                         crate::market_data::cache_symbol(&fill.event.symbol, fill.event.venue_code)
@@ -293,10 +305,16 @@ impl NavTimelineCache {
             .filter(|ts| *ts >= report.start_ts_us && *ts <= report.end_ts_us)
             .min();
         if let Some(earliest) = earliest {
+            // Settlement diagnostics count fills on both sides of the boundary.
             if self.needs_history(&report.selected_source_ids, Some(earliest)) {
                 let _budget = daily::replay_lock();
                 return self
-                    .restore_window(&report.selected_source_ids, Some(earliest), allocation)?
+                    .restore_window(
+                        &report.selected_source_ids,
+                        Some(earliest),
+                        report.end_ts_us.saturating_add(BOUNDARY_US),
+                        allocation,
+                    )?
                     .estimate_funding_records(report, allocation, rates);
             }
         }
@@ -407,12 +425,12 @@ impl NavTimelineCache {
             for &(settlement_ts_us, rate) in &measurable {
                 // The operator-selected estimate uses the scheduled hour.
                 // At/after-boundary fills never move the estimated cutoff.
-                while index < fills.len() && fills[index].fill_ts_us < settlement_ts_us {
+                while index < fills.len() && fills[index].fill_ts_us() < settlement_ts_us {
                     let fill = &fills[index];
                     apply_funding_allocations(
                         allocations,
                         &mut allocation_index,
-                        fill.fill_ts_us,
+                        fill.fill_ts_us(),
                         venue,
                         &mut strategies,
                     );
@@ -421,13 +439,15 @@ impl NavTimelineCache {
                             Side::Buy => fill.event.amount_update,
                             Side::Sell => -fill.event.amount_update,
                         };
-                        *quantities.entry(fill.event.symbol.clone()).or_default() += signed;
+                        *quantities
+                            .entry(fill.event.symbol.as_str().to_owned())
+                            .or_default() += signed;
                         let strategy = fill.strategy();
                         if !(state.strategy_allocation_active
                             && is_system_position_close(&strategy))
                         {
                             *strategies
-                                .entry((strategy, fill.event.symbol.clone()))
+                                .entry((strategy, fill.event.symbol.as_str().to_owned()))
                                 .or_default() += signed;
                         }
                     }
@@ -465,10 +485,12 @@ impl NavTimelineCache {
                     *owners.entry(UNALLOCATED_STRATEGY.to_string()).or_default() +=
                         (quantity - allocated) * factor;
                 }
-                let near_start =
-                    fill_partition_point(fills, |f| f.fill_ts_us < settlement_ts_us - 15_000_000);
-                let near_end =
-                    fill_partition_point(fills, |f| f.fill_ts_us <= settlement_ts_us + 15_000_000);
+                let near_start = fill_partition_point(fills, |f| {
+                    f.fill_ts_us() < settlement_ts_us.saturating_sub(BOUNDARY_US)
+                });
+                let near_end = fill_partition_point(fills, |f| {
+                    f.fill_ts_us() <= settlement_ts_us.saturating_add(BOUNDARY_US)
+                });
                 let boundary_fill_count = (near_start..near_end)
                     .filter(|i| {
                         let event = &fills[*i].event;
@@ -617,7 +639,7 @@ mod tests {
         let event = |ts, side, qty, owner: &str, kind| {
             let ts = OFFSET + ts;
             Arc::new(NavEvent {
-                record_key: format!("{ts}-{owner}"),
+                record_key: format!("{ts}-{owner}").into(),
                 event_ts_us: ts,
                 create_ts_us: ts,
                 update_ts_us: ts,
@@ -625,12 +647,12 @@ mod tests {
                 symbol: "BTCUSDT".into(),
                 client_order_id: ts,
                 venue_code: perp_venue,
-                venue: crate::model::venue_name(perp_venue as u8),
+                venue: crate::model::venue_name(perp_venue as u8).into(),
                 order_type_code: kind,
                 side_code: side,
                 price: 100.0,
                 amount_update: qty,
-                from_key_text: format!("batch_exec:{owner}"),
+                from_key_text: format!("batch_exec:{owner}").into(),
                 fill_liquidity: None,
                 report_liquidity: None,
             })

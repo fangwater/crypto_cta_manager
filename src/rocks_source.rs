@@ -377,6 +377,8 @@ fn visit_from(
             let mut upper_bound = end.clone();
             upper_bound.push(0);
             options.set_iterate_upper_bound(upper_bound);
+            // Frozen history is a one-shot scan; preserve hot reader blocks.
+            options.fill_cache(false);
             options.set_readahead_size(256 * 1024);
         }
         let mut iterator = db.raw_iterator_cf_opt(cf, options);

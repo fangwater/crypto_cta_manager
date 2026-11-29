@@ -683,9 +683,9 @@ fn symbol_index_deltas<'a>(
             continue;
         }
         let entry = index
-            .entry((event.symbol.clone(), event.venue_code))
+            .entry((event.symbol.as_str().to_owned(), event.venue_code))
             .or_insert_with(|| SourceSymbolIndex {
-                venue: event.venue.clone(),
+                venue: event.venue.as_str().to_owned(),
                 first_event_ts_us: event.event_ts_us,
                 first_fill_ts_us: None,
                 last_fill_ts_us: None,

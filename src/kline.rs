@@ -16,10 +16,17 @@ use crate::config::KlineConfig;
 use crate::manager_db::ManagerDb;
 use crate::theoretical_execution::ExecutionModel;
 
+mod hot_candles;
+mod priced_window;
+use hot_candles::HotCandles;
+pub(crate) use priced_window::PricedWindow;
+
 pub const MINUTE_US: i64 = 60_000_000;
 pub const DAY_US: i64 = 86_400_000_000;
 pub const CANDLES_CF: &str = "klines_1m";
 pub const VALUE_BYTES: usize = 56;
+// Include the baseline candle and a five-minute execution crossing the 7D boundary.
+const MEMORY_SPAN_US: i64 = 7 * DAY_US + 6 * MINUTE_US;
 const PAGE_LIMIT: usize = 499;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -56,17 +63,14 @@ impl MinutePrices {
 
 #[derive(Default)]
 struct MinuteCache {
-    candles: BTreeMap<i64, Kline>,
-    prices: BTreeMap<(i64, ExecutionModel), MinutePrices>,
+    cutoff: i64,
+    candles: HotCandles,
+    prices: BTreeMap<(i64, ExecutionModel), Arc<PricedWindow>>,
 }
 
 impl MinuteCache {
     fn insert(&mut self, candle: Kline) {
-        if self
-            .candles
-            .get(&candle.open_ts_us)
-            .is_some_and(|old| *old != candle)
-        {
+        if self.candles.insert(candle).is_some_and(|old| old != candle) {
             for index in 0..5 {
                 for model in [
                     ExecutionModel::Twap5m,
@@ -79,11 +83,20 @@ impl MinuteCache {
                 }
             }
         }
-        self.candles.insert(candle.open_ts_us, candle);
     }
     fn prune(&mut self, cutoff: i64) {
-        self.candles = self.candles.split_off(&cutoff);
-        self.prices = self.prices.split_off(&(cutoff, ExecutionModel::Twap5m));
+        if self.cutoff >= cutoff {
+            return;
+        }
+        self.cutoff = cutoff;
+        self.candles.prune_before(cutoff);
+        while self
+            .prices
+            .first_key_value()
+            .is_some_and(|((ts, _), _)| *ts < cutoff)
+        {
+            self.prices.pop_first();
+        }
     }
 }
 
@@ -381,7 +394,7 @@ pub(crate) async fn warm_ranges(
             // A complete query must bypass a worker for another time range.
             let (start, end) = store.closed_range(&symbol, range.0, range.1)?;
             if start >= end
-                || store.scan_async(&symbol, start, end).await?.len()
+                || store.count_minutes(&symbol, start, end).await?
                     == ((end - start) / MINUTE_US) as usize
             {
                 store.inner.status.lock().unwrap().cache_hits += 1;
@@ -496,6 +509,9 @@ impl KlineStore {
     pub fn cutoff_us(&self, now: i64) -> i64 {
         now.saturating_sub(i64::from(self.inner.config.retain_days) * DAY_US)
     }
+    fn memory_cutoff(&self, now: i64) -> i64 {
+        first_complete_open(self.cutoff_us(now).max(now - MEMORY_SPAN_US))
+    }
     pub fn status(&self) -> CacheStatus {
         self.inner.status.lock().unwrap().clone()
     }
@@ -590,9 +606,20 @@ impl KlineStore {
     pub fn read_minutes(&self, symbol: &str, opens: &[i64]) -> Result<Vec<Option<Kline>>> {
         prefix(symbol)?;
         let now = now_us();
-        let cutoff = self.cutoff_us(now);
         let cache = self.minute_cache(symbol);
         let mut cache = cache.lock().unwrap();
+        cache.prune(self.memory_cutoff(now));
+        self.read_minutes_locked(symbol, opens, now, &mut cache)
+    }
+
+    fn read_minutes_locked(
+        &self,
+        symbol: &str,
+        opens: &[i64],
+        now: i64,
+        cache: &mut MinuteCache,
+    ) -> Result<Vec<Option<Kline>>> {
+        let cutoff = self.cutoff_us(now);
         let wanted = opens
             .iter()
             .copied()
@@ -600,11 +627,12 @@ impl KlineStore {
             .collect::<std::collections::BTreeSet<_>>();
         let missing = wanted
             .iter()
-            .filter(|open| !cache.candles.contains_key(open))
+            .filter(|open| !cache.candles.contains(**open))
             .copied()
             .collect::<Vec<_>>();
         self.inner.status.lock().unwrap().memory_candle_hits +=
             (wanted.len() - missing.len()) as u64;
+        let mut cold = BTreeMap::new();
         if !missing.is_empty() {
             let handle = self
                 .inner
@@ -617,15 +645,22 @@ impl KlineStore {
                     .iter()
                     .map(|open| key(symbol, *open))
                     .collect::<Result<Vec<_>>>()?;
+                let mut options = ReadOptions::default();
+                options.fill_cache(chunk[0] >= cache.cutoff);
                 let values = self
                     .inner
                     .db
                     .db()
-                    .batched_multi_get_cf(&handle, &keys, true);
+                    .batched_multi_get_cf_opt(&handle, &keys, true, &options);
                 self.inner.status.lock().unwrap().disk_batch_reads += 1;
                 for (open, value) in chunk.iter().zip(values) {
                     if let Some(value) = value? {
-                        cache.insert(Kline::decode(*open, &value)?);
+                        let candle = Kline::decode(*open, &value)?;
+                        if *open >= cache.cutoff {
+                            cache.insert(candle);
+                        } else {
+                            cold.insert(*open, candle);
+                        }
                     }
                 }
             }
@@ -634,7 +669,7 @@ impl KlineStore {
             .iter()
             .map(|open| {
                 (*open >= cutoff && *open + MINUTE_US <= now)
-                    .then(|| cache.candles.get(open).copied())
+                    .then(|| cache.candles.get(*open).or_else(|| cold.get(open).copied()))
                     .flatten()
             })
             .collect())
@@ -647,164 +682,117 @@ impl KlineStore {
         open: i64,
         model: ExecutionModel,
     ) -> Result<Option<MinutePrices>> {
+        Ok(self
+            .shared_window_prices(symbol, open, model)?
+            .map(|p| p.to_minute_prices()))
+    }
+
+    pub(crate) fn shared_window_prices(
+        &self,
+        symbol: &str,
+        open: i64,
+        model: ExecutionModel,
+    ) -> Result<Option<Arc<PricedWindow>>> {
         let count = model.sample_count();
-        if open < self.cutoff_us(now_us()) || open + count as i64 * MINUTE_US > now_us() {
+        let now = now_us();
+        if open < self.cutoff_us(now) || open + count as i64 * MINUTE_US > now {
             return Ok(None);
         }
         let cache = self.minute_cache(symbol);
-        if let Some(priced) = cache.lock().unwrap().prices.get(&(open, model)).cloned() {
+        let mut cache = cache.lock().unwrap();
+        cache.prune(self.memory_cutoff(now));
+        if let Some(priced) = cache.prices.get(&(open, model)).cloned() {
             self.inner.status.lock().unwrap().pricing_cache_hits += 1;
             return Ok(Some(priced));
         }
-        let opens: Vec<_> = (0..count)
-            .map(|index| open + index as i64 * MINUTE_US)
-            .collect();
-        self.read_minutes(symbol, &opens)?;
-        let mut cache = cache.lock().unwrap();
-        if model == ExecutionModel::InstantTaker {
-            let Some(candle) = cache.candles.get(&open) else {
-                return Ok(None);
-            };
-            let priced = MinutePrices {
-                prices: vec![Some(candle.open)],
-                quantity_weights: vec![1.0],
-                execution_model: model,
-                average_price: Some(candle.open),
-                zero_volume_skipped_sample_count: 0,
-                zero_volume_fallback_sample_count: 0,
-            };
-            cache.prices.insert((open, model), priced.clone());
-            return Ok(Some(priced));
+        let mut opens = [open; 5];
+        for (index, ts) in opens[..count].iter_mut().enumerate() {
+            *ts = open + index as i64 * MINUTE_US;
         }
-        let mut prices = vec![None; count];
-        let mut closes = vec![0.0; count];
-        let mut volumes = vec![0.0; count];
-        let mut quote_volume = 0.0;
-        let mut skipped = 0;
-        for (index, ts) in opens.iter().enumerate() {
-            let Some(candle) = cache.candles.get(ts) else {
-                return Ok(None);
-            };
-            closes[index] = candle.close;
-            if candle.base_volume == 0.0 && candle.quote_volume == 0.0 {
-                skipped += 1;
-            } else {
-                let Some(price) = candle.vwap() else {
-                    return Ok(None);
-                };
-                prices[index] = Some(price);
-                volumes[index] = candle.base_volume;
-                quote_volume += candle.quote_volume;
-            }
-        }
-        let all_empty_fallback = skipped == count;
-        let mut fallback_count = 0;
-        if all_empty_fallback {
-            prices = closes.iter().copied().map(Some).collect();
-            fallback_count = count;
-            skipped = 0;
-        } else if model == ExecutionModel::Twap3m {
-            for (price, close) in prices.iter_mut().zip(&closes) {
-                if price.is_none() {
-                    *price = Some(*close);
-                    fallback_count += 1;
-                }
-            }
-            skipped = 0;
-        }
-        let priced_count = prices.iter().flatten().count();
-        let total_volume: f64 = volumes.iter().sum();
-        let (average_price, quantity_weights) = match model {
-            ExecutionModel::InstantTaker => unreachable!("minute-open pricing handled above"),
-            ExecutionModel::Twap3m => (
-                (priced_count == 3).then(|| prices.iter().flatten().sum::<f64>() / 3.0),
-                vec![1.0 / 3.0; 3],
-            ),
-            ExecutionModel::Twap5m => (
-                Some(prices.iter().flatten().sum::<f64>() / priced_count as f64),
-                prices
-                    .iter()
-                    .map(|price| {
-                        if price.is_some() {
-                            1.0 / priced_count as f64
-                        } else {
-                            0.0
-                        }
-                    })
-                    .collect(),
-            ),
-            ExecutionModel::Vwap3m => (
-                Some(if total_volume > 0.0 {
-                    quote_volume / total_volume
-                } else {
-                    closes.iter().sum::<f64>() / count as f64
-                }),
-                volumes
-                    .iter()
-                    .map(|volume| {
-                        if total_volume > 0.0 {
-                            volume / total_volume
-                        } else {
-                            1.0 / count as f64
-                        }
-                    })
-                    .collect(),
-            ),
+        let candles = self.read_minutes_locked(symbol, &opens[..count], now, &mut cache)?;
+        let Some(window) = PricedWindow::from_candles(model, &candles)? else {
+            return Ok(None);
         };
-        ensure!(
-            average_price.is_none_or(|price| price.is_finite() && price > 0.0),
-            "invalid theoretical window VWAP"
-        );
-        let priced = MinutePrices {
-            prices,
-            quantity_weights,
-            execution_model: model,
-            average_price,
-            zero_volume_skipped_sample_count: skipped,
-            zero_volume_fallback_sample_count: fallback_count,
-        };
-        // Only complete, positive schedules enter the derived cache.
-        if priced.average().is_some() {
+        let priced = Arc::new(window);
+        if open >= cache.cutoff {
             cache.prices.insert((open, model), priced.clone());
         }
         Ok(Some(priced))
     }
     pub fn scan(&self, symbol: &str, start: i64, end: i64) -> Result<Vec<Kline>> {
-        let start = first_complete_open(start.max(self.cutoff_us(now_us())));
-        let end = end.min(now_us().div_euclid(MINUTE_US) * MINUTE_US);
+        let mut bars = Vec::new();
+        self.visit_minutes(symbol, start, end, |bar| bars.push(bar))?;
+        Ok(bars)
+    }
+
+    /// Visit closed candles in key order. Stream the older prefix directly from
+    /// disk and reuse only the recent suffix across queries.
+    pub(crate) fn visit_minutes(
+        &self,
+        symbol: &str,
+        start: i64,
+        end: i64,
+        mut visit: impl FnMut(Kline),
+    ) -> Result<()> {
+        let now = now_us();
+        let start = first_complete_open(start.max(self.cutoff_us(now)));
+        let end = first_complete_open(end).min(now.div_euclid(MINUTE_US) * MINUTE_US);
         if start >= end {
-            return Ok(Vec::new());
+            return Ok(());
         }
         prefix(symbol)?;
+        let cutoff = self.memory_cutoff(now);
+        if start < cutoff {
+            self.scan_disk(symbol, start, end.min(cutoff), &mut visit)?;
+        }
+        let mut start = start.max(cutoff);
+        if start >= end {
+            return Ok(());
+        }
+
         let cache = self.minute_cache(symbol);
         let mut cache = cache.lock().unwrap();
-        let present = cache
-            .candles
-            .range(start..end)
-            .map(|(_, bar)| *bar)
-            .collect::<Vec<_>>();
-        self.inner.status.lock().unwrap().memory_candle_hits += present.len() as u64;
-        if present.len() == ((end - start) / MINUTE_US) as usize {
-            return Ok(present);
+        cache.prune(cutoff);
+        // Another reader may have advanced the memory boundary during the disk scan.
+        if start < cache.cutoff {
+            self.scan_disk(symbol, start, end.min(cache.cutoff), &mut visit)?;
+            start = cache.cutoff;
+            if start >= end {
+                return Ok(());
+            }
         }
-        let missing = (start..end)
-            .step_by(MINUTE_US as usize)
-            .filter(|open| !cache.candles.contains_key(open))
-            .collect::<Vec<_>>();
-        if missing.len() <= 64 {
-            drop(cache);
-            self.read_minutes(symbol, &missing)?;
-            return Ok(self
-                .minute_cache(symbol)
-                .lock()
-                .unwrap()
-                .candles
-                .range(start..end)
-                .map(|(_, bar)| *bar)
-                .collect());
+        let present = cache.candles.count(start..end);
+        self.inner.status.lock().unwrap().memory_candle_hits += present as u64;
+        let expected = ((end - start) / MINUTE_US) as usize;
+        if present < expected {
+            let mut missing = (0..expected)
+                .map(|index| start + index as i64 * MINUTE_US)
+                .filter(|ts| !cache.candles.contains(*ts));
+            if let Some(first) = missing.next() {
+                if expected - present <= 64 {
+                    let opens = std::iter::once(first).chain(missing).collect::<Vec<_>>();
+                    self.read_minutes_locked(symbol, &opens, now, &mut cache)?;
+                } else {
+                    let last = missing.next_back().unwrap_or(first);
+                    self.scan_disk(symbol, first, last + MINUTE_US, |bar| cache.insert(bar))?;
+                }
+            }
         }
-        let start_key = key(symbol, missing[0])?;
-        let end_key = key(symbol, missing.last().unwrap() + MINUTE_US)?;
+        for bar in cache.candles.range(start..end) {
+            visit(bar);
+        }
+        Ok(())
+    }
+
+    fn scan_disk(
+        &self,
+        symbol: &str,
+        start: i64,
+        end: i64,
+        mut visit: impl FnMut(Kline),
+    ) -> Result<()> {
+        let start_key = key(symbol, start)?;
+        let end_key = key(symbol, end)?;
         let handle = self
             .inner
             .db
@@ -812,7 +800,8 @@ impl KlineStore {
             .cf_handle(CANDLES_CF)
             .context("minute cache disappeared")?;
         let mut options = ReadOptions::default();
-        options.set_iterate_upper_bound(end_key.clone());
+        options.set_iterate_upper_bound(end_key);
+        options.fill_cache(false);
         options.set_readahead_size(256 * 1024);
         self.inner.status.lock().unwrap().disk_range_reads += 1;
         for item in self.inner.db.db().iterator_cf_opt(
@@ -824,13 +813,9 @@ impl KlineStore {
             let prefix_len = symbol.len() + 1;
             ensure!(key.len() == prefix_len + 8, "invalid minute cache key");
             let ts = i64::from_be_bytes(key[prefix_len..].try_into().unwrap());
-            cache.insert(Kline::decode(ts, &value)?);
+            visit(Kline::decode(ts, &value)?);
         }
-        Ok(cache
-            .candles
-            .range(start..end)
-            .map(|(_, bar)| *bar)
-            .collect())
+        Ok(())
     }
     async fn client(&self) -> Result<&Client> {
         self.inner
@@ -940,11 +925,15 @@ impl KlineStore {
     }
     /// Missing requested data backfills backwards in 24h blocks. A market mutex
     /// serializes overlapping misses; cached minutes are never requested again.
-    async fn scan_async(&self, symbol: &str, start: i64, end: i64) -> Result<Vec<Kline>> {
+    async fn count_minutes(&self, symbol: &str, start: i64, end: i64) -> Result<usize> {
         let store = self.clone();
         let symbol = symbol.to_owned();
         tokio::task::spawn_blocking(move || {
-            crate::analysis::run(|| store.scan(&symbol, start, end))
+            crate::analysis::run(|| {
+                let mut count = 0;
+                store.visit_minutes(&symbol, start, end, |_| count += 1)?;
+                Ok(count)
+            })
         })
         .await
         .context("minute cache read task failed")?
@@ -977,8 +966,7 @@ impl KlineStore {
             return Ok(false);
         }
         // Cached queries must not wait behind a larger historical backfill.
-        if self.scan_async(symbol, start, end).await?.len() == ((end - start) / MINUTE_US) as usize
-        {
+        if self.count_minutes(symbol, start, end).await? == ((end - start) / MINUTE_US) as usize {
             self.inner.status.lock().unwrap().cache_hits += 1;
             return Ok(false);
         }
@@ -994,8 +982,7 @@ impl KlineStore {
         self.inner.status.lock().unwrap().active_backfills += 1;
         let _progress = BackfillGuard(self.clone());
         // Check the requested range first: a hit must not trigger a 24h expansion.
-        if self.scan_async(symbol, start, end).await?.len() == ((end - start) / MINUTE_US) as usize
-        {
+        if self.count_minutes(symbol, start, end).await? == ((end - start) / MINUTE_US) as usize {
             self.inner.status.lock().unwrap().cache_hits += 1;
             return Ok(false);
         }
@@ -1010,12 +997,18 @@ impl KlineStore {
         Ok(confirmation_pending)
     }
     async fn fill_missing(&self, symbol: &str, start: i64, end: i64) -> Result<bool> {
-        let existing = self
-            .scan_async(symbol, start, end)
-            .await?
-            .into_iter()
-            .map(|bar| bar.open_ts_us)
-            .collect::<std::collections::BTreeSet<_>>();
+        let store = self.clone();
+        let market = symbol.to_owned();
+        let existing = tokio::task::spawn_blocking(move || {
+            crate::analysis::run(|| {
+                let mut opens = std::collections::BTreeSet::new();
+                store.visit_minutes(&market, start, end, |bar| {
+                    opens.insert(bar.open_ts_us);
+                })?;
+                anyhow::Ok(opens)
+            })
+        })
+        .await??;
         // Complete the latest requested marks before older holes, including
         // within each 24-hour block. This also makes a resumed warm job useful
         // immediately to live NAV while its historical range is still loading.
@@ -1204,7 +1197,8 @@ impl KlineStore {
             .db()
             .cf_handle(CANDLES_CF)
             .context("minute cache disappeared")?;
-        let cutoff = self.cutoff_us(now_us());
+        let now = now_us();
+        let cutoff = self.cutoff_us(now);
         let mut batch = WriteBatch::default();
         for candle in candles {
             candle.validate()?;
@@ -1222,6 +1216,9 @@ impl KlineStore {
         self.inner.db.db().write(batch)?;
         let cache = self.minute_cache(symbol);
         let mut cache = cache.lock().unwrap();
+        let memory_cutoff = self.memory_cutoff(now);
+        cache.prune(memory_cutoff);
+        let cutoff = cache.cutoff;
         for candle in candles.iter().filter(|bar| bar.open_ts_us >= cutoff) {
             cache.insert(*candle);
         }
@@ -1266,7 +1263,7 @@ impl KlineStore {
             .db()
             .compact_range_cf(&handle, None::<&[u8]>, None::<&[u8]>);
         for cache in self.inner.minutes.lock().unwrap().values() {
-            cache.lock().unwrap().prune(cutoff);
+            cache.lock().unwrap().prune(self.memory_cutoff(now_us()));
         }
         if removed > 0 {
             let mut changes = self.inner.candle_changes.lock().unwrap();
@@ -1956,6 +1953,159 @@ mod tests {
             .unwrap();
         assert_eq!(changed.zero_volume_skipped_sample_count, 1);
         assert_ne!(changed, first);
+    }
+
+    #[test]
+    fn packed_candles_match_ordered_map_across_gaps_corrections_and_pruning() {
+        let mut packed = HotCandles::default();
+        let mut reference = BTreeMap::new();
+        // A dense block, sparse blocks, and both ends of each 64-minute block.
+        for index in (0..257).map(|n| (n * 79) % 257) {
+            let minute = 64 + index;
+            if minute >= 128 && minute % 7 != 0 && !matches!(minute % 64, 0 | 63) {
+                continue;
+            }
+            let ts = minute * MINUTE_US;
+            let mut bar = candle(ts);
+            bar.trades = (1_u64 << 54) + minute as u64;
+            bar.quote_volume += minute as f64 / 17.0;
+            assert_eq!(packed.insert(bar), reference.insert(ts, bar));
+            if minute % 5 == 0 {
+                bar.base_volume += 0.000000123456789;
+                assert_eq!(packed.insert(bar), reference.insert(ts, bar));
+            }
+        }
+        for cutoff in [
+            0,
+            64 * MINUTE_US,
+            77 * MINUTE_US + 1,
+            190 * MINUTE_US,
+            321 * MINUTE_US,
+        ] {
+            packed.prune_before(cutoff);
+            reference.retain(|&ts, _| ts >= cutoff);
+            for minute in 63..=321 {
+                let start = minute * MINUTE_US;
+                assert_eq!(packed.get(start), reference.get(&start).copied());
+                assert_eq!(packed.get(start + 1), None);
+                for range in [
+                    start..start,
+                    start + 1..start + 1 + 65 * MINUTE_US,
+                    start..start + MINUTE_US,
+                ] {
+                    let expected = reference
+                        .range(range.clone())
+                        .map(|(_, &bar)| bar)
+                        .collect::<Vec<_>>();
+                    assert_eq!(packed.count(range.clone()), expected.len());
+                    assert_eq!(packed.range(range).collect::<Vec<_>>(), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "one million hot candles and derived schedules; run alone on Linux"]
+    fn resident_kline_week_benchmark() {
+        let dir = TempDir::new().unwrap();
+        let store =
+            KlineStore::from_db(ManagerDb::open(dir.path()).unwrap(), Default::default()).unwrap();
+        let end = now_us().div_euclid(MINUTE_US) * MINUTE_US;
+        let start = end - 7 * DAY_US;
+        let markets = (0..100)
+            .map(|i| format!("ASSET{i}USDT"))
+            .collect::<Vec<_>>();
+        let before = crate::analysis::test_anon_kib();
+        for symbol in &markets {
+            let cache = store.minute_cache(symbol);
+            let mut cache = cache.lock().unwrap();
+            for open in (start..end).step_by(MINUTE_US as usize) {
+                cache.insert(candle(open));
+            }
+        }
+        let candles = crate::analysis::test_anon_kib() - before;
+        for symbol in &markets {
+            for open in (start..end - 4 * MINUTE_US).step_by(10 * MINUTE_US as usize) {
+                assert_eq!(
+                    store
+                        .shared_window_prices(symbol, open, ExecutionModel::Twap5m)
+                        .unwrap()
+                        .unwrap()
+                        .average(),
+                    101.0
+                );
+            }
+        }
+        let total = crate::analysis::test_anon_kib() - before;
+        let began = std::time::Instant::now();
+        let mut seen = 0_u64;
+        for symbol in &markets {
+            store
+                .visit_minutes(symbol, start, end, |bar| {
+                    seen += 1;
+                    assert_eq!(bar, candle(bar.open_ts_us));
+                })
+                .unwrap();
+        }
+        assert_eq!(seen, 1_008_000);
+        assert_eq!(store.status().disk_range_reads, 0);
+        println!(
+            "candles={seen} schedules=100800 candle_growth_kib={candles} combined_growth_kib={total} scan_ms={}",
+            began.elapsed().as_millis()
+        );
+    }
+
+    #[test]
+    fn historical_minutes_and_cross_boundary_schedules_remain_disk_only() {
+        let dir = TempDir::new().unwrap();
+        let store =
+            KlineStore::from_db(ManagerDb::open(dir.path()).unwrap(), Default::default()).unwrap();
+        let cutoff = store.memory_cutoff(now_us());
+        let start = cutoff - 3 * MINUTE_US;
+        let rows = (0..10)
+            .map(|i| candle(start + i * MINUTE_US))
+            .collect::<Vec<_>>();
+        let symbol = "BTCUSDT";
+        let end = rows.last().unwrap().end_ts_us();
+        store.save_page(symbol, start, end, &rows).unwrap();
+        let cold = rows[0];
+        let hot = rows[8];
+        assert_eq!(store.scan(symbol, start, end - 1).unwrap(), rows);
+        assert_eq!(
+            store
+                .read_minutes(symbol, &[hot.open_ts_us, start, start, start - MINUTE_US])
+                .unwrap(),
+            [Some(hot), Some(cold), Some(cold), None]
+        );
+        let price = |ts| {
+            store
+                .shared_window_prices(symbol, ts, ExecutionModel::Twap5m)
+                .unwrap()
+                .unwrap()
+        };
+        let crossing = price(start);
+        let recent = price(rows[5].open_ts_us);
+        assert!(Arc::ptr_eq(&recent, &price(rows[5].open_ts_us)));
+
+        let mut corrected = cold;
+        corrected.quote_volume += 5.0;
+        store
+            .save_page(symbol, start, cold.end_ts_us(), &[corrected])
+            .unwrap();
+        assert_ne!(price(start).average(), crossing.average());
+        assert_eq!(
+            store.scan(symbol, start, cold.end_ts_us()).unwrap(),
+            [corrected]
+        );
+        let cache = store.minute_cache(symbol);
+        let cache = cache.lock().unwrap();
+        assert_eq!(cache.candles.count(i64::MIN..cutoff), 0);
+        assert_eq!(cache.prices.len(), 1);
+        assert!(
+            cache
+                .prices
+                .contains_key(&(rows[5].open_ts_us, ExecutionModel::Twap5m))
+        );
     }
 
     #[test]

@@ -124,6 +124,91 @@ fn reference_curve(
 }
 
 #[test]
+fn month_curve_matches_full_scan_after_day_boundary_mark_is_repaired() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = KlineStore::from_db(
+        crate::manager_db::ManagerDb::open(dir.path()).unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    let first = now_us().div_euclid(15 * MINUTE_US) * 15 * MINUTE_US - 29 * DAY_US;
+    let end = first + 29 * DAY_US - 2 * MINUTE_US + 123;
+    let gap = first + DAY_US - MINUTE_US;
+    let bar = |ts: i64| {
+        let close = 100.0 + ts.div_euclid(MINUTE_US).rem_euclid(43) as f64 / 8.0;
+        Kline {
+            open_ts_us: ts,
+            open: close,
+            high: close,
+            low: close,
+            close,
+            base_volume: 1.0,
+            quote_volume: close,
+            trades: 1,
+        }
+    };
+    let key = "BTCUSDT";
+    for page in (first - MINUTE_US..end).step_by(DAY_US as usize) {
+        let limit = (page + DAY_US).min(end.div_euclid(MINUTE_US) * MINUTE_US);
+        let bars = (page..limit)
+            .step_by(MINUTE_US as usize)
+            .filter(|&ts| ts != gap)
+            .map(bar)
+            .collect::<Vec<_>>();
+        store.save_page(key, page, limit, &bars).unwrap();
+    }
+    let deltas = [VirtualDelta {
+        execution_model: ExecutionModel::InstantTaker,
+        source_id: "bench".into(),
+        symbol: key.into(),
+        venue: "binance-futures".into(),
+        binding_name: "a".into(),
+        strategy_name: "a".into(),
+        received_at_us: first + DAY_US,
+        seq: 0,
+        delta_qty: -0.25,
+        fee_rate: 0.0,
+        archived_taker_fee_rate: Some(0.0),
+        legacy_fee: false,
+        target_signal: 0,
+    }];
+    let carry =
+        CarriedInventory::from([(("bench".into(), key.into(), "binance-futures".into()), 2.0)]);
+    let fills = vec![(first + DAY_US, 0, 0)];
+    let curve = || {
+        let mut result = TheoreticalNavTimeline::default();
+        rebuild_timeline(
+            &deltas,
+            carry.clone(),
+            fills.clone(),
+            &store,
+            first,
+            end,
+            1442,
+            &mut result,
+        )
+        .unwrap();
+        result
+    };
+    let missing = curve();
+    assert!(missing.points.is_empty());
+    assert_eq!(missing.missing_price_count, 1);
+    store
+        .save_page(key, gap, gap + MINUTE_US, &[bar(gap)])
+        .unwrap();
+    let symbols = [key.to_owned()];
+    let mut window = close_marks::CloseMarks::new(&store, &symbols, first, end).unwrap();
+    let bytes = 1440 * std::mem::size_of::<f64>();
+    assert_eq!(window.buffer_bytes(), bytes);
+    window.load(end.div_euclid(MINUTE_US)).unwrap();
+    assert_eq!(window.buffer_bytes(), bytes);
+    let repaired = curve();
+    let reference = reference_curve(&deltas, carry, &fills, &store, first, end);
+    assert_eq!(repaired.points, downsample_points(reference, 1442));
+    assert_eq!(repaired.missing_price_count, 0);
+}
+
+#[test]
 #[ignore = "release-mode seven-day FIFO benchmark"]
 fn seven_day_curve_benchmark() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -287,4 +372,62 @@ fn seven_day_curve_benchmark() {
             fingerprint
         );
     }
+}
+
+#[test]
+#[ignore = "one million retained theoretical deltas; run alone to measure Linux RssAnon"]
+fn resident_target_index_benchmark() {
+    let config: AppConfig =
+        toml::from_str(include_str!("../../config/cta-manager.example.toml")).unwrap();
+    let source = &config.sources[0].id;
+    let mut messages = ["alpha", "beta"].map(|name| {
+        let strategy = crate::strategy_catalog::PositionStrategy {
+            strategy_name: name.into(),
+            targets: (0..20)
+                .map(|i| {
+                    (
+                        format!("ASSET{i}USDT"),
+                        crate::order_config::TargetPosition {
+                            qty: 1.0,
+                            signal: -1,
+                            clear: false,
+                        },
+                    )
+                })
+                .collect(),
+            symbol_order_strategy_overrides: BTreeMap::new(),
+            updated_at_us: 1,
+        };
+        let mut account =
+            crate::position_archive::published_account(source, format!("{name}-binding"), 1.0);
+        account.theoretical_fee_rate = Some(-0.00001);
+        account.taker_fee_rate = Some(0.0003);
+        PositionUpdateMsg::from_strategy(1, 0, strategy, vec![], vec![account])
+    });
+    let before = crate::analysis::test_anon_kib();
+    let mut state = TargetCacheState::default();
+    let started = std::time::Instant::now();
+    for i in 0..50_000 {
+        let message = &mut messages[i % 2];
+        message.received_at_us = i as i64 + 1;
+        for target in message.strategy.targets.values_mut() {
+            target.qty = if i % 4 < 2 { 1.0 } else { -2.0 };
+        }
+        ingest_target(&config, &mut state, message).unwrap();
+    }
+    let elapsed = started.elapsed();
+    assert_eq!(state.deltas.len(), 1_000_000);
+    assert_eq!(state.markets.len(), 20);
+    for market in state.markets.values() {
+        assert_eq!(market.positions.len(), 50_000);
+        assert_eq!(market.cumulative_quantity.back(), Some(&-4.0));
+    }
+    let after = crate::analysis::test_anon_kib();
+    println!(
+        "deltas={} row_bytes={} rss_anon_before_kib={before} rss_anon_after_kib={after} growth_kib={} ingest_ms={}",
+        state.deltas.len(),
+        std::mem::size_of_val(&state.deltas[0]),
+        after - before,
+        elapsed.as_millis()
+    );
 }

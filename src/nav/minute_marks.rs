@@ -335,7 +335,7 @@ impl NavTimelineCache {
             .await
     }
 
-    fn strategy_with_prices(
+    pub(super) fn strategy_with_prices(
         &self,
         request: StrategyPnlRequest,
         prices: Option<&MinuteMarks>,
@@ -346,17 +346,16 @@ impl NavTimelineCache {
         if self.needs_history(&ids, None) {
             let _budget = daily::replay_lock();
             return self
-                .restore_window(&ids, None, true)?
+                .restore_window(&ids, None, request.end_ts_us, true)?
                 .strategy_with_prices(request, prices);
         }
-        rebuild_strategy_pnl_with_prices(
-            &self.config,
-            request,
-            &self.snapshots,
-            &self.strategy_snapshots,
-            &self.histories,
-            prices,
-        )
+        replay_strategy_pnl(&self.config, request, prices, |source| {
+            let cached = self
+                .sources
+                .get(&(source.id.clone(), true))
+                .with_context(|| format!("NAV history is missing selected source {}", source.id))?;
+            Ok(std::borrow::Cow::Borrowed(&cached.prepared))
+        })
     }
 
     pub async fn rebuild_strategy_pnl_priced(
@@ -468,16 +467,18 @@ impl NavTimelineCache {
                     let cache = self.clone();
                     let sources = request.selected_source_ids.clone();
                     let restore_budget = budget.clone();
+                    let end = request.end_ts_us;
                     let restored = tokio::task::spawn_blocking(move || {
                         let _budget = restore_budget;
                         let started = std::time::Instant::now();
-                        let restored = cache.restore_window(&sources, Some(start), allocation)?;
+                        let restored =
+                            cache.restore_window(&sources, Some(start), end, allocation)?;
                         tracing::info!(
-                            source_count = restored.histories.len(),
+                            source_count = restored.sources.len(),
                             fill_count = restored
-                                .histories
+                                .sources
                                 .values()
-                                .map(|h| h.events.len())
+                                .map(|s| s.prepared.fill_events.len())
                                 .sum::<usize>(),
                             start_ts_us = start,
                             duration_ms = started.elapsed().as_millis(),

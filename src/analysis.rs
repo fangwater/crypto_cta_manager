@@ -56,7 +56,7 @@ pub fn default_threads() -> usize {
         .min(16)
 }
 
-type CachedResult<V> = Arc<OnceLock<std::result::Result<Arc<V>, String>>>;
+type CachedResult<V> = Arc<OnceLock<std::result::Result<(Arc<V>, bool), String>>>;
 
 /// Same-key callers share work. Different keys can run concurrently. Only
 /// finished entries are evicted so an in-flight computation is never duplicated.
@@ -83,7 +83,10 @@ impl<K: Ord + Clone, V> QueryCache<K, V> {
     pub fn get(&self, key: &K) -> Option<Arc<V>> {
         let mut entries = self.entries.lock().unwrap();
         let entry = entries.get_mut(key)?;
-        let value = entry.1.get()?.as_ref().ok()?.clone();
+        let (value, true) = entry.1.get()?.as_ref().ok()? else {
+            return None;
+        };
+        let value = Arc::clone(value);
         let mut clock = self.clock.lock().unwrap();
         *clock += 1;
         entry.0 = *clock;
@@ -100,43 +103,47 @@ impl<K: Ord + Clone, V> QueryCache<K, V> {
             let mut entries = self.entries.lock().unwrap();
             let mut clock = self.clock.lock().unwrap();
             *clock += 1;
-            if !entries.contains_key(&key) && entries.len() >= self.capacity {
-                let oldest = entries
-                    .iter()
-                    .filter(|(_, (_, cell))| cell.get().is_some())
-                    .min_by_key(|(_, (used, _))| *used)
-                    .map(|(key, _)| key.clone());
-                if let Some(oldest) = oldest {
-                    entries.remove(&oldest);
-                }
-            }
             let entry = entries
                 .entry(key.clone())
                 .or_insert_with(|| (*clock, Arc::new(OnceLock::new())));
             entry.0 = *clock;
             Arc::clone(&entry.1)
         };
-        let result =
-            cell.get_or_init(|| compute().map(Arc::new).map_err(|error| error.to_string()));
+        let result = cell.get_or_init(|| {
+            compute()
+                .map(|value| {
+                    let keep = retain(&value);
+                    (Arc::new(value), keep)
+                })
+                .map_err(|error| error.to_string())
+        });
         match result {
-            Ok(value) => {
+            Ok((value, keep)) => {
                 let mut entries = self.entries.lock().unwrap();
-                if !retain(value) {
+                if !keep {
                     if entries
                         .get(&key)
                         .is_some_and(|(_, entry)| Arc::ptr_eq(entry, &cell))
                     {
                         entries.remove(&key);
                     }
-                }
-                while entries.len() > self.capacity {
-                    let oldest = entries
-                        .iter()
-                        .filter(|(_, (_, cell))| cell.get().is_some())
-                        .min_by_key(|(_, (used, _))| *used)
-                        .map(|(key, _)| key.clone());
-                    let Some(oldest) = oldest else { break };
-                    entries.remove(&oldest);
+                } else if entries.len() > self.capacity {
+                    // Only retained results compete for space. A transient 30D
+                    // replay or an in-flight miss must not evict a warm 7D query.
+                    loop {
+                        let retained = entries
+                            .iter()
+                            .filter(|(_, (_, entry))| matches!(entry.get(), Some(Ok((_, true)))));
+                        if retained.clone().count() <= self.capacity {
+                            break;
+                        }
+                        let oldest = retained
+                            .min_by_key(|(_, (used, _))| *used)
+                            .unwrap()
+                            .0
+                            .clone();
+                        entries.remove(&oldest);
+                    }
                 }
                 Ok(Arc::clone(value))
             }
@@ -152,6 +159,20 @@ impl<K: Ord + Clone, V> QueryCache<K, V> {
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_anon_kib() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("RssAnon:"))
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
 }
 
 #[cfg(test)]
@@ -249,6 +270,16 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn transient_queries_and_failures_preserve_retained_entries() {
+        let cache = QueryCache::new(1);
+        let recent = cache.get_or_compute(7, || Ok(7)).unwrap();
+        cache.get_or_compute_if(30, || Ok(30), |_| false).unwrap();
+        assert!(cache.get_or_compute(31, || Err(anyhow!("retry"))).is_err());
+        assert!(cache.get(&30).is_none());
+        assert!(Arc::ptr_eq(&recent, &cache.get(&7).unwrap()));
     }
 
     #[test]

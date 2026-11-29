@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use compact_str::CompactString;
+use itertools::Itertools;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tracing::info;
@@ -33,22 +35,22 @@ pub type SourceStrategyPositionSnapshots = BTreeMap<String, StrategyPositionSnap
 /// BBO payloads, status strings and unused timestamps need not stay in RAM.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct NavEvent {
-    pub record_key: String,
+    pub record_key: CompactString,
     pub event_ts_us: i64,
     pub create_ts_us: i64,
     pub update_ts_us: i64,
     pub signal_ts_us: i64,
-    pub symbol: String,
+    pub symbol: CompactString,
     pub client_order_id: i64,
     pub venue_code: i16,
-    pub venue: String,
+    pub venue: CompactString,
     pub order_type_code: i16,
     pub side_code: i16,
     #[serde(with = "event_float_bits")]
     pub price: f64,
     #[serde(with = "event_float_bits")]
     pub amount_update: f64,
-    pub from_key_text: String,
+    pub from_key_text: CompactString,
     pub fill_liquidity: Option<crate::model::FillLiquidity>,
     /// Joined role for a legacy fill; the complete exchange report is discarded.
     pub report_liquidity: Option<crate::model::FillLiquidity>,
@@ -65,23 +67,29 @@ mod event_float_bits {
     }
 }
 
+impl NavEvent {
+    fn liquidity_key(&self) -> LiquidityOrderKey {
+        (self.symbol.clone(), self.venue_code, self.client_order_id)
+    }
+}
+
 impl From<UniformOrderEvent> for NavEvent {
     fn from(event: UniformOrderEvent) -> Self {
         Self {
-            record_key: event.record_key,
+            record_key: event.record_key.into(),
             event_ts_us: event.event_ts_us,
             create_ts_us: event.create_ts_us,
             update_ts_us: event.update_ts_us,
             signal_ts_us: event.signal_ts_us,
-            symbol: crate::exec_routing::target_symbol(&event.symbol, event.venue_code),
+            symbol: crate::exec_routing::target_symbol(&event.symbol, event.venue_code).into(),
             client_order_id: event.client_order_id,
             venue_code: event.venue_code,
-            venue: event.venue,
+            venue: event.venue.into(),
             order_type_code: event.order_type_code,
             side_code: event.side_code,
             price: event.price,
             amount_update: event.amount_update,
-            from_key_text: event.from_key_text,
+            from_key_text: event.from_key_text.into(),
             fill_liquidity: event.fill_liquidity,
             report_liquidity: None,
         }
@@ -138,14 +146,14 @@ impl HistoryMetadata {
                 .find(|ts| *ts > 0)
             {
                 self.funding_starts
-                    .entry(e.symbol.clone())
+                    .entry(e.symbol.as_str().to_owned())
                     .and_modify(|old| *old = (*old).min(ts))
                     .or_insert(ts);
             }
         }
         let slots = self
             .representatives
-            .entry((e.symbol.clone(), e.venue_code))
+            .entry((e.symbol.as_str().to_owned(), e.venue_code))
             .or_default();
         if slots[0]
             .as_ref()
@@ -225,7 +233,7 @@ impl NavSourceHistory {
                     continue;
                 };
                 symbols
-                    .entry(event.symbol.clone())
+                    .entry(event.symbol.as_str().to_owned())
                     .and_modify(|ts| *ts = (*ts).min(start))
                     .or_insert(start);
             }
@@ -552,19 +560,22 @@ enum LiquidityRole {
     InternalCross,
 }
 
-type LiquidityOrderKey = (String, i16, i64);
+type LiquidityOrderKey = (CompactString, i16, i64);
 type LiquidityByOrder = im::OrdMap<LiquidityOrderKey, LiquidityRole>;
 
 #[derive(Clone, Debug)]
 struct PreparedFill {
     event: Arc<NavEvent>,
     side: Side,
-    fill_ts_us: i64,
     liquidity: LiquidityRole,
     initial_position_close: bool,
 }
 
 impl PreparedFill {
+    fn fill_ts_us(&self) -> i64 {
+        fifo_ts_us(&self.event)
+    }
+
     fn attribute_initial_position(
         &mut self,
         strategy_allocation_active: bool,
@@ -574,7 +585,8 @@ impl PreparedFill {
         // ledger. Keep that ownership stable after it reaches zero, including
         // reversals, without ever consuming a named strategy's lots.
         self.initial_position_close = !strategy_allocation_active
-            && initial_states.contains_key(&(self.event.symbol.clone(), self.event.venue_code))
+            && initial_states
+                .contains_key(&(self.event.symbol.as_str().to_owned(), self.event.venue_code))
             && is_system_position_close(&strategy_from_from_key(&self.event.from_key_text));
     }
 
@@ -617,6 +629,30 @@ fn fill_partition_point(
     low
 }
 
+struct TimelineSourceEvents<'a> {
+    id: &'a str,
+    snapshot: Option<i64>,
+    fills: im::Vector<PreparedFill>,
+}
+
+impl TimelineSourceEvents<'_> {
+    fn events(&self, source_index: usize) -> impl Iterator<Item = TimelineEvent<'_>> {
+        // Prepared fills are strictly after the snapshot and already FIFO-ordered.
+        let snapshot = self.snapshot.map(|ts_us| TimelineEvent::Snapshot {
+            source_index,
+            source_id: self.id,
+            ts_us,
+        });
+        snapshot
+            .into_iter()
+            .chain(self.fills.iter().map(move |fill| TimelineEvent::Fill {
+                source_index,
+                source_id: self.id,
+                fill,
+            }))
+    }
+}
+
 #[derive(Clone, Debug)]
 enum TimelineEvent<'a> {
     Snapshot {
@@ -627,7 +663,7 @@ enum TimelineEvent<'a> {
     Fill {
         source_index: usize,
         source_id: &'a str,
-        fill: PreparedFill,
+        fill: &'a PreparedFill,
     },
 }
 
@@ -635,7 +671,7 @@ impl TimelineEvent<'_> {
     fn ts_us(&self) -> i64 {
         match self {
             Self::Snapshot { ts_us, .. } => *ts_us,
-            Self::Fill { fill, .. } => fill.fill_ts_us,
+            Self::Fill { fill, .. } => fill.fill_ts_us(),
         }
     }
 
@@ -658,10 +694,10 @@ impl TimelineEvent<'_> {
         }
     }
 
-    fn record_tie_breaker(&self) -> (&str, i64) {
+    fn record_tie_breaker(&self) -> (i64, &str) {
         match self {
-            Self::Snapshot { .. } => ("", i64::MIN),
-            Self::Fill { fill, .. } => (&fill.event.record_key, fill.event.event_ts_us),
+            Self::Snapshot { .. } => (i64::MIN, ""),
+            Self::Fill { fill, .. } => (fill.event.event_ts_us, &fill.event.record_key),
         }
     }
 }
@@ -738,7 +774,7 @@ impl CachedTimelineSource {
         let state = initial_timeline_state(source, &prepared)?;
         let anchor = prepared
             .snapshot_ts_us
-            .or_else(|| prepared.fill_events.front().map(|fill| fill.fill_ts_us));
+            .or_else(|| prepared.fill_events.front().map(|fill| fill.fill_ts_us()));
         let next_checkpoint = anchor.map(|ts| (ts.div_euclid(CHECKPOINT_US) + 1) * CHECKPOINT_US);
         Self::replay(
             source,
@@ -784,7 +820,6 @@ impl CachedTimelineSource {
                 let mut fill = PreparedFill {
                     event: event.clone(),
                     side,
-                    fill_ts_us: fifo_ts_us(event),
                     liquidity: liquidity_role_for_event(event, &history.liquidity_by_order),
                     initial_position_close: false,
                 };
@@ -799,16 +834,16 @@ impl CachedTimelineSource {
         }
         added.sort_by(fill_order);
         let old_len = prepared.fill_events.len();
-        let earliest_added = added.first().map(|fill| fill.fill_ts_us);
+        let earliest_added = added.first().map(|fill| fill.fill_ts_us());
         // A newly discovered first reference fill can change the immutable
         // snapshot's valuation basis. Rebuild that source rather than reuse it.
         if added.iter().any(|fill| {
             prepared
                 .initial_reference_fills
-                .get(&(fill.event.symbol.clone(), fill.event.venue_code))
+                .get(&(fill.event.symbol.as_str().to_owned(), fill.event.venue_code))
                 .is_some_and(|reference| {
                     (
-                        fill.fill_ts_us,
+                        fill.fill_ts_us(),
                         fill.event.event_ts_us,
                         &fill.event.record_key,
                     ) < (
@@ -846,7 +881,7 @@ impl CachedTimelineSource {
                 prepared
                     .fill_events
                     .front()
-                    .map(|fill| (fill.fill_ts_us.div_euclid(CHECKPOINT_US) + 1) * CHECKPOINT_US)
+                    .map(|fill| (fill.fill_ts_us().div_euclid(CHECKPOINT_US) + 1) * CHECKPOINT_US)
             });
             return Self::replay(
                 source,
@@ -866,7 +901,7 @@ impl CachedTimelineSource {
             return Ok(None);
         };
         let prefix_len = fill_partition_point(&prepared.fill_events, |fill| {
-            fill.fill_ts_us < first_changed_ts
+            fill.fill_ts_us() < first_changed_ts
         });
         let mut tail = prepared
             .fill_events
@@ -877,11 +912,7 @@ impl CachedTimelineSource {
         if change.earliest_liquidity_fill_ts_us.is_some() {
             for fill in &mut tail {
                 if fill.event.fill_liquidity.is_none()
-                    && let Some(role) = change.liquidity_changes.get(&(
-                        fill.event.symbol.clone(),
-                        fill.event.venue_code,
-                        fill.event.client_order_id,
-                    ))
+                    && let Some(role) = change.liquidity_changes.get(&fill.event.liquidity_key())
                 {
                     Arc::make_mut(&mut fill.event).report_liquidity = Some(joined_role(*role));
                 }
@@ -958,11 +989,11 @@ impl CachedTimelineSource {
         let replayed_fills = prepared.fill_events.len() - first_fill;
         for (index, fill) in prepared.fill_events.iter().enumerate().skip(first_fill) {
             symbols
-                .entry(fill.event.symbol.clone())
+                .entry(fill.event.symbol.as_str().to_owned())
                 // Corrections are indexed before fills. An older fill must
                 // still establish historical visibility before that repair.
-                .and_modify(|ts| *ts = (*ts).min(fill.fill_ts_us))
-                .or_insert(fill.fill_ts_us);
+                .and_modify(|ts| *ts = (*ts).min(fill.fill_ts_us()))
+                .or_insert(fill.fill_ts_us());
             let strategy = fill.strategy();
             strategies
                 .entry(
@@ -972,10 +1003,10 @@ impl CachedTimelineSource {
                         strategy
                     },
                 )
-                .and_modify(|ts| *ts = (*ts).min(fill.fill_ts_us))
-                .or_insert(fill.fill_ts_us);
-            if next_checkpoint.is_some_and(|ts| ts <= fill.fill_ts_us) {
-                let ts = fill.fill_ts_us.div_euclid(CHECKPOINT_US) * CHECKPOINT_US;
+                .and_modify(|ts| *ts = (*ts).min(fill.fill_ts_us()))
+                .or_insert(fill.fill_ts_us());
+            if next_checkpoint.is_some_and(|ts| ts <= fill.fill_ts_us()) {
+                let ts = fill.fill_ts_us().div_euclid(CHECKPOINT_US) * CHECKPOINT_US;
                 state.activate_snapshot_at(ts);
                 checkpoints.push(Arc::new(FifoCheckpoint {
                     ts_us: ts,
@@ -1017,8 +1048,8 @@ impl CachedTimelineSource {
             ignored_at_or_before_snapshot_event_count: prepared
                 .ignored_at_or_before_snapshot_event_count,
             ignored_non_fill_event_count: prepared.ignored_non_fill_event_count,
-            first_fill_ts_us: prepared.fill_events.front().map(|fill| fill.fill_ts_us),
-            last_fill_ts_us: prepared.fill_events.last().map(|fill| fill.fill_ts_us),
+            first_fill_ts_us: prepared.fill_events.front().map(|fill| fill.fill_ts_us()),
+            last_fill_ts_us: prepared.fill_events.last().map(|fill| fill.fill_ts_us()),
             totals: totals.cleaned(),
             symbols: report_symbols,
             execution_sources: Vec::new(),
@@ -1040,8 +1071,8 @@ impl CachedTimelineSource {
 const CHECKPOINT_US: i64 = 3_600_000_000;
 
 fn fill_order(left: &PreparedFill, right: &PreparedFill) -> Ordering {
-    left.fill_ts_us
-        .cmp(&right.fill_ts_us)
+    left.fill_ts_us()
+        .cmp(&right.fill_ts_us())
         .then_with(|| left.event.event_ts_us.cmp(&right.event.event_ts_us))
         .then_with(|| left.event.record_key.cmp(&right.event.record_key))
 }
@@ -1281,22 +1312,7 @@ impl NavTimelineCache {
     /// Strategy exports use the same resolved fees, anchors and fills as this
     /// dashboard generation, including catalog-only fee settings.
     pub fn rebuild_strategy_pnl(&self, request: StrategyPnlRequest) -> Result<StrategyPnlReport> {
-        let ids =
-            crate::managed_accounts::expand(&self.config, std::slice::from_ref(&request.source_id))
-                .map_err(anyhow::Error::msg)?;
-        if self.needs_history(&ids, None) {
-            let _budget = daily::replay_lock();
-            return self
-                .restore_window(&ids, None, true)?
-                .rebuild_strategy_pnl(request);
-        }
-        rebuild_strategy_pnl_from_histories_with_strategy_snapshots(
-            &self.config,
-            request,
-            &self.snapshots,
-            &self.strategy_snapshots,
-            &self.histories,
-        )
+        self.strategy_with_prices(request, None)
     }
 
     /// Use the same source-specific anchor and allocation mode as the requested NAV.
@@ -1380,6 +1396,7 @@ impl NavTimelineCache {
                     .restore_window(
                         &request.selected_source_ids,
                         request.start_ts_us,
+                        request.end_ts_us,
                         strategy_allocation,
                     )?
                     .compute_timeline(request, strategy_allocation, prices, false, alignment);
@@ -1483,21 +1500,16 @@ impl TimelineSourceState {
     }
 
     fn apply_fill(&mut self, fill: &PreparedFill) -> Result<()> {
-        self.advance_allocations(fill.fill_ts_us, false)?;
-        self.activate_snapshot_at(fill.fill_ts_us);
-        let key = (fill.event.symbol.clone(), fill.event.venue_code);
+        let ts = fill.fill_ts_us();
+        self.advance_allocations(ts, false)?;
+        self.activate_snapshot_at(ts);
+        let key = (fill.event.symbol.as_str().to_owned(), fill.event.venue_code);
         let state = self
             .states
             .entry(key.clone())
             .or_insert_with(|| VenueState::new(&fill.event));
         state
-            .apply_fill(
-                &fill.event,
-                fill.side,
-                &self.fee_rates,
-                fill.liquidity,
-                fill.fill_ts_us,
-            )
+            .apply_fill(&fill.event, fill.side, &self.fee_rates, fill.liquidity, ts)
             .with_context(|| {
                 format!(
                     "failed to apply source {} record {}",
@@ -1507,19 +1519,17 @@ impl TimelineSourceState {
 
         let strategy = fill.strategy();
         if !(self.strategy_allocation_active && is_system_position_close(&strategy)) {
-            let strategy_key = (strategy, fill.event.symbol.clone(), fill.event.venue_code);
+            let strategy_key = (
+                strategy,
+                fill.event.symbol.as_str().to_owned(),
+                fill.event.venue_code,
+            );
             let strategy_state = self
                 .strategy_states
                 .entry(strategy_key)
                 .or_insert_with(|| VenueState::new(&fill.event));
             strategy_state
-                .apply_fill(
-                    &fill.event,
-                    fill.side,
-                    &self.fee_rates,
-                    fill.liquidity,
-                    fill.fill_ts_us,
-                )
+                .apply_fill(&fill.event, fill.side, &self.fee_rates, fill.liquidity, ts)
                 .with_context(|| {
                     format!(
                         "failed to apply strategy attribution for source {} record {}",
@@ -1630,7 +1640,7 @@ impl VenueState {
     fn new(event: &NavEvent) -> Self {
         Self {
             venue_code: event.venue_code,
-            venue: event.venue.clone(),
+            venue: event.venue.as_str().to_owned(),
             fifo: QuantityFifo {
                 inverse: matches!(event.venue_code, 14 | 15),
                 ..Default::default()
@@ -2029,19 +2039,17 @@ fn prepare_source_events<E: Into<Arc<NavEvent>>>(
                 .context("ignored event count overflowed u64")?;
             continue;
         };
-        let fill_ts_us = fifo_ts_us(&event);
         let liquidity = liquidity_role_for_event(&event, liquidity_by_order);
         first_fill_references
-            .entry((event.symbol.clone(), event.venue_code))
+            .entry((event.symbol.as_str().to_owned(), event.venue_code))
             .or_insert_with(|| FirstFillReference {
                 price: event.price,
-                venue: event.venue.clone(),
+                venue: event.venue.as_str().to_owned(),
                 event: event.clone(),
             });
         fill_events.push(PreparedFill {
             event,
             side,
-            fill_ts_us,
             liquidity,
             initial_position_close: false,
         });
@@ -2229,11 +2237,7 @@ fn liquidity_role_for_event(
             crate::model::FillLiquidity::Unknown => LiquidityRole::Unknown,
         };
     }
-    let key = (
-        event.symbol.clone(),
-        event.venue_code,
-        event.client_order_id,
-    );
+    let key = event.liquidity_key();
     liquidity_by_order
         .get(&key)
         .copied()
@@ -2253,7 +2257,7 @@ fn merge_liquidity_event(
         return;
     }
     let key = (
-        crate::exec_routing::target_symbol(&event.symbol, event.venue_code),
+        crate::exec_routing::target_symbol(&event.symbol, event.venue_code).into(),
         event.venue_code,
         event.client_order_id,
     );
@@ -2445,7 +2449,7 @@ impl IncrementalSourceHistory {
                 && let Some(role) = e.report_liquidity
             {
                 roles.insert(
-                    (e.symbol.clone(), e.venue_code, e.client_order_id),
+                    e.liquidity_key(),
                     match role {
                         crate::model::FillLiquidity::Maker => LiquidityRole::Maker,
                         crate::model::FillLiquidity::Taker => LiquidityRole::Taker,
@@ -2501,11 +2505,7 @@ impl IncrementalSourceHistory {
                     let legacy = event.amount_update != 0.0 && event.fill_liquidity.is_none();
                     if event.amount_update != 0.0 {
                         if legacy {
-                            wanted.insert((
-                                event.symbol.clone(),
-                                event.venue_code,
-                                event.client_order_id,
-                            ));
+                            wanted.insert(event.liquidity_key());
                         }
                         new_events.push(event);
                     }
@@ -2517,7 +2517,7 @@ impl IncrementalSourceHistory {
                         .retained_from_us
                         .is_some_and(|bound| event.trade_ts_us <= 0 || event.trade_ts_us < bound);
                     let relevant = wanted.contains(&(
-                        crate::exec_routing::target_symbol(&event.symbol, event.venue_code),
+                        crate::exec_routing::target_symbol(&event.symbol, event.venue_code).into(),
                         event.venue_code,
                         event.client_order_id,
                     ));
@@ -2553,7 +2553,7 @@ impl IncrementalSourceHistory {
                     && e.amount_update > 0.0
                     && e.create_ts_us > 0
                     && e.create_ts_us < bound
-                    && changed_roles.contains(&(e.symbol.clone(), e.venue_code, e.client_order_id))
+                    && changed_roles.contains(&e.liquidity_key())
             })
         });
         if unretained_role || historical_role && !changed_roles.is_empty() {
@@ -2572,11 +2572,7 @@ impl IncrementalSourceHistory {
         new_events.sort_unstable_by(|a, b| a.record_key.cmp(&b.record_key));
         for event in &mut new_events {
             if event.fill_liquidity.is_none()
-                && let Some(role) = roles.get(&(
-                    event.symbol.clone(),
-                    event.venue_code,
-                    event.client_order_id,
-                ))
+                && let Some(role) = roles.get(&event.liquidity_key())
             {
                 Arc::make_mut(event).report_liquidity = Some(joined_role(*role));
             }
@@ -2588,21 +2584,11 @@ impl IncrementalSourceHistory {
                 .iter()
                 .map(|event| {
                     if event.fill_liquidity.is_none()
-                        && changed_roles.contains(&(
-                            event.symbol.clone(),
-                            event.venue_code,
-                            event.client_order_id,
-                        ))
+                        && changed_roles.contains(&event.liquidity_key())
                     {
                         let mut event = event.clone();
-                        Arc::make_mut(&mut event).report_liquidity = roles
-                            .get(&(
-                                event.symbol.clone(),
-                                event.venue_code,
-                                event.client_order_id,
-                            ))
-                            .copied()
-                            .map(joined_role);
+                        Arc::make_mut(&mut event).report_liquidity =
+                            roles.get(&event.liquidity_key()).copied().map(joined_role);
                         event
                     } else {
                         event.clone()
@@ -2645,11 +2631,7 @@ impl IncrementalSourceHistory {
             if event.fill_liquidity.is_none() && event.amount_update > 0.0 {
                 let ts = fifo_ts_us(&event);
                 self.legacy_fill_times
-                    .entry((
-                        event.symbol.clone(),
-                        event.venue_code,
-                        event.client_order_id,
-                    ))
+                    .entry(event.liquidity_key())
                     .and_modify(|old| *old = (*old).min(ts))
                     .or_insert(ts);
             }
@@ -2746,7 +2728,7 @@ fn estimate_source_events_with_snapshot_and_liquidity<E: Into<Arc<NavEvent>>>(
     let mut first_fill_ts_us = None;
     let mut last_fill_ts_us = None;
     for fill in fill_events {
-        let key = (fill.event.symbol.clone(), fill.event.venue_code);
+        let key = (fill.event.symbol.as_str().to_owned(), fill.event.venue_code);
         let state = states
             .entry(key)
             .or_insert_with(|| VenueState::new(&fill.event));
@@ -2756,7 +2738,7 @@ fn estimate_source_events_with_snapshot_and_liquidity<E: Into<Arc<NavEvent>>>(
                 fill.side,
                 &fee_rates,
                 fill.liquidity,
-                fill.fill_ts_us,
+                fill.fill_ts_us(),
             )
             .with_context(|| {
                 format!(
@@ -2764,8 +2746,8 @@ fn estimate_source_events_with_snapshot_and_liquidity<E: Into<Arc<NavEvent>>>(
                     source.id, fill.event.record_key
                 )
             })?;
-        first_fill_ts_us.get_or_insert(fill.fill_ts_us);
-        last_fill_ts_us = Some(fill.fill_ts_us);
+        first_fill_ts_us.get_or_insert(fill.fill_ts_us());
+        last_fill_ts_us = Some(fill.fill_ts_us());
     }
 
     for key in mark_overrides.keys() {
@@ -2997,7 +2979,7 @@ fn rebuild_nav_timeline_with_cache(
     }
 
     let mut runtimes = Vec::<TimelineSourceState>::with_capacity(selected.len());
-    let mut timeline_events = Vec::<TimelineEvent>::new();
+    let mut source_events = Vec::with_capacity(selected.len());
     let mut available_symbols = BTreeSet::<String>::new();
     let mut available_strategies = BTreeSet::<String>::new();
     let mut source_anchors = Vec::<i64>::new();
@@ -3008,15 +2990,15 @@ fn rebuild_nav_timeline_with_cache(
 
     for source in selected {
         let fee_rates = source.nav_fee_rates()?;
-        let history = histories
-            .get(&source.id)
-            .with_context(|| format!("NAV history is missing selected source {}", source.id))?;
         let cached_source = cached
             .and_then(|(cache, allocation)| cache.sources.get(&(source.id.clone(), allocation)));
         let uncached_prepared;
         let prepared = if let Some(cached) = cached_source {
             &cached.prepared
         } else {
+            let history = histories
+                .get(&source.id)
+                .with_context(|| format!("NAV history is missing selected source {}", source.id))?;
             uncached_prepared = prepare_source_events(
                 source,
                 history.events.clone(),
@@ -3033,7 +3015,7 @@ fn rebuild_nav_timeline_with_cache(
         // that lifetime anchor even when its first fill is no longer in RAM.
         let first_fill_ts_us = cached_source
             .and_then(|cached| cached.report.first_fill_ts_us)
-            .or_else(|| prepared.fill_events.front().map(|fill| fill.fill_ts_us))
+            .or_else(|| prepared.fill_events.front().map(|fill| fill.fill_ts_us()))
             .filter(|ts| *ts <= request.end_ts_us);
         let snapshot_ts_us = prepared
             .snapshot_ts_us
@@ -3042,7 +3024,6 @@ fn rebuild_nav_timeline_with_cache(
             source_anchors.push(anchor);
         }
 
-        let source_index = runtimes.len();
         let initial_symbols = prepared
             .initial_states
             .keys()
@@ -3056,7 +3037,7 @@ fn rebuild_nav_timeline_with_cache(
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        if let Some(snapshot_ts_us) = snapshot_ts_us {
+        if snapshot_ts_us.is_some() {
             available_symbols.extend(initial_symbols.iter().cloned());
             available_strategies.extend(
                 prepared
@@ -3064,11 +3045,6 @@ fn rebuild_nav_timeline_with_cache(
                     .keys()
                     .map(|(strategy, _, _)| strategy.clone()),
             );
-            timeline_events.push(TimelineEvent::Snapshot {
-                source_index,
-                source_id: &source.id,
-                ts_us: snapshot_ts_us,
-            });
         }
         for a in prepared
             .allocations
@@ -3112,29 +3088,28 @@ fn rebuild_nav_timeline_with_cache(
         }
         let first_fill = checkpoint.map_or(0, |cp| cp.next_fill);
         let last_fill = fill_partition_point(&prepared.fill_events, |fill| {
-            fill.fill_ts_us <= request.end_ts_us
+            fill.fill_ts_us() <= request.end_ts_us
         });
-        for fill in prepared
+        let fills = prepared
             .fill_events
-            .iter()
-            .skip(first_fill.min(last_fill))
-            .take(last_fill.saturating_sub(first_fill))
-        {
-            if fill.fill_ts_us <= request.end_ts_us {
-                available_symbols.insert(fill.event.symbol.clone());
+            .take(last_fill)
+            .skip(first_fill.min(last_fill));
+        if cached_source.is_none() {
+            for fill in &fills {
+                available_symbols.insert(fill.event.symbol.as_str().to_owned());
                 let strategy = fill.strategy();
                 available_strategies.insert(
                     (strategy_allocation_active && is_system_position_close(&strategy))
-                        .then_some(UNALLOCATED_STRATEGY.to_string())
+                        .then(|| UNALLOCATED_STRATEGY.to_owned())
                         .unwrap_or(strategy),
                 );
-                timeline_events.push(TimelineEvent::Fill {
-                    source_index,
-                    source_id: &source.id,
-                    fill: fill.clone(),
-                });
             }
         }
+        source_events.push(TimelineSourceEvents {
+            id: &source.id,
+            snapshot: snapshot_ts_us,
+            fills,
+        });
         let _ = fee_rates;
         runtimes.push(match checkpoint {
             Some(cp) => cp.state.clone(),
@@ -3155,23 +3130,30 @@ fn rebuild_nav_timeline_with_cache(
         select_timeline_symbols(&available_symbols, request.selected_symbols.into_iter())?;
     let selected_symbol_set = selected_symbols.iter().cloned().collect::<BTreeSet<_>>();
 
-    timeline_events.sort_by(|left, right| {
-        let left_tie_breaker = left.record_tie_breaker();
-        let right_tie_breaker = right.record_tie_breaker();
-        left.ts_us()
-            .cmp(&right.ts_us())
-            .then_with(|| left.rank().cmp(&right.rank()))
-            .then_with(|| left.source_id().cmp(right.source_id()))
-            .then_with(|| left_tie_breaker.1.cmp(&right_tie_breaker.1))
-            .then_with(|| left_tie_breaker.0.cmp(right_tie_breaker.0))
-    });
+    let streams = source_events
+        .iter()
+        .enumerate()
+        .map(|(index, source)| source.events(index));
+    // Merge only stream heads. The common single-account path just walks its slice.
+    let mut timeline_events = if source_events.len() == 1 {
+        itertools::Either::Left(source_events[0].events(0))
+    } else {
+        itertools::Either::Right(streams.kmerge_by(|left, right| {
+            left.ts_us()
+                .cmp(&right.ts_us())
+                .then_with(|| left.rank().cmp(&right.rank()))
+                .then_with(|| left.source_id().cmp(right.source_id()))
+                .then_with(|| left.record_tie_breaker().cmp(&right.record_tie_breaker()))
+                .is_lt()
+        }))
+    }
+    .peekable();
 
     for runtime in &mut runtimes {
         runtime.activate_snapshot_at(start_ts_us);
     }
-    let split = timeline_events.partition_point(|event| event.ts_us() < start_ts_us);
-    for event in &timeline_events[..split] {
-        apply_timeline_event(&mut runtimes, event)?;
+    while let Some(event) = timeline_events.next_if(|event| event.ts_us() < start_ts_us) {
+        apply_timeline_event(&mut runtimes, &event)?;
     }
 
     for runtime in &mut runtimes {
@@ -3287,9 +3269,7 @@ fn rebuild_nav_timeline_with_cache(
     let tick_interval_us = request.tick_interval_us.unwrap_or(NAV_TICK_INTERVAL_US);
     anyhow::ensure!(tick_interval_us > 0, "invalid timeline tick interval");
     let mut next_tick_ts_us = next_timeline_tick(start_ts_us, tick_interval_us);
-    let mut event_index = split;
-    while event_index < timeline_events.len() {
-        let event_ts_us = timeline_events[event_index].ts_us();
+    while let Some(event_ts_us) = timeline_events.peek().map(TimelineEvent::ts_us) {
         if event_ts_us > request.end_ts_us {
             break;
         }
@@ -3317,11 +3297,8 @@ fn rebuild_nav_timeline_with_cache(
         }
 
         capture_before(event_ts_us, &runtimes);
-        while event_index < timeline_events.len()
-            && timeline_events[event_index].ts_us() == event_ts_us
-        {
-            apply_timeline_event(&mut runtimes, &timeline_events[event_index])?;
-            event_index += 1;
+        while let Some(event) = timeline_events.next_if(|event| event.ts_us() == event_ts_us) {
+            apply_timeline_event(&mut runtimes, &event)?;
         }
         if next_tick_ts_us == event_ts_us && next_tick_ts_us <= request.end_ts_us {
             push_timeline_sample(
@@ -3541,6 +3518,29 @@ fn rebuild_strategy_pnl_with_prices(
     histories: &NavSourceHistories,
     prices: Option<&MinuteMarks>,
 ) -> Result<StrategyPnlReport> {
+    replay_strategy_pnl(config, request, prices, |source| {
+        let history = histories
+            .get(&source.id)
+            .with_context(|| format!("NAV history is missing selected source {}", source.id))?;
+        prepare_source_events(
+            source,
+            history.events.clone(),
+            snapshots.get(&source.id),
+            strategy_snapshots.get(&source.id),
+            &history.liquidity_by_order,
+            &history.allocations,
+        )
+        .map(std::borrow::Cow::Owned)
+        .with_context(|| format!("failed to prepare source {} strategy PnL", source.id))
+    })
+}
+
+fn replay_strategy_pnl<'a>(
+    config: &AppConfig,
+    request: StrategyPnlRequest,
+    prices: Option<&MinuteMarks>,
+    prepared_for: impl Fn(&SourceConfig) -> Result<std::borrow::Cow<'a, PreparedSourceEvents>>,
+) -> Result<StrategyPnlReport> {
     if request.start_ts_us < 0 {
         bail!("start timestamp must not be negative");
     }
@@ -3562,18 +3562,7 @@ fn rebuild_strategy_pnl_with_prices(
     let mut fills = Vec::new();
     let mut symbols = BTreeSet::new();
     for source in &selected {
-        let history = histories
-            .get(&source.id)
-            .with_context(|| format!("NAV history is missing selected source {}", source.id))?;
-        let prepared = prepare_source_events(
-            source,
-            history.events.clone(),
-            snapshots.get(&source.id),
-            strategy_snapshots.get(&source.id),
-            &history.liquidity_by_order,
-            &history.allocations,
-        )
-        .with_context(|| format!("failed to prepare source {} strategy PnL", source.id))?;
+        let prepared = prepared_for(source)?;
         symbols.extend(prepared.initial_states.keys().map(|(s, _)| s.clone()));
         symbols.extend(
             prepared
@@ -3581,28 +3570,19 @@ fn rebuild_strategy_pnl_with_prices(
                 .keys()
                 .map(|(_, s, _)| s.clone()),
         );
-        symbols.extend(prepared.fill_events.iter().map(|f| f.event.symbol.clone()));
-        let mut runtime = TimelineSourceState {
-            allocations: prepared.allocations.clone(),
-            next_allocation: 0,
-            source_id: source.id.clone(),
-            fee_rates: source.nav_fee_rates()?,
-            snapshot_ts_us: prepared.snapshot_ts_us,
-            pending_initial_states: prepared.snapshot_ts_us.map(|_| prepared.initial_states),
-            pending_initial_strategy_states: prepared
-                .snapshot_ts_us
-                .map(|_| prepared.initial_strategy_states),
-            states: im::OrdMap::new(),
-            strategy_states: im::OrdMap::new(),
-            latest_marks: im::OrdMap::new(),
-            strategy_allocation_active: prepared.strategy_allocation_active,
-        };
+        symbols.extend(
+            prepared
+                .fill_events
+                .iter()
+                .map(|f| f.event.symbol.as_str().to_owned()),
+        );
+        let mut runtime = initial_timeline_state(source, &prepared)?;
         runtime.activate_snapshot_at(request.start_ts_us);
         let window_start = fill_partition_point(&prepared.fill_events, |fill| {
-            fill.fill_ts_us < request.start_ts_us
+            fill.fill_ts_us() < request.start_ts_us
         });
         let window_end = fill_partition_point(&prepared.fill_events, |fill| {
-            fill.fill_ts_us <= request.end_ts_us
+            fill.fill_ts_us() <= request.end_ts_us
         });
         for fill in prepared.fill_events.iter().take(window_start) {
             runtime.apply_fill(fill)?;
@@ -3639,8 +3619,8 @@ fn rebuild_strategy_pnl_with_prices(
         totals: NavTotals::default(),
     }];
     fills.sort_by(|(a, x), (b, y)| {
-        x.fill_ts_us
-            .cmp(&y.fill_ts_us)
+        x.fill_ts_us()
+            .cmp(&y.fill_ts_us())
             .then_with(|| selected[*a].id.cmp(&selected[*b].id))
             .then_with(|| x.event.record_key.cmp(&y.event.record_key))
     });
@@ -3652,14 +3632,14 @@ fn rebuild_strategy_pnl_with_prices(
                 && is_system_position_close(&fill_strategy));
         runtimes[index].apply_fill(&fill)?;
         if is_strategy_fill {
-            minute_marks::apply(prices, &mut runtimes, &symbols, fill.fill_ts_us)?;
+            minute_marks::apply(prices, &mut runtimes, &symbols, fill.fill_ts_us())?;
             rows.push(StrategyPnlRow {
                 execution_source_id: Some(selected[index].id.clone()),
                 row_kind: StrategyPnlRowKind::Fill,
-                ts_us: fill.fill_ts_us,
-                record_key: Some(fill.event.record_key.clone()),
-                symbol: Some(fill.event.symbol.clone()),
-                venue: Some(fill.event.venue.clone()),
+                ts_us: fill.fill_ts_us(),
+                record_key: Some(fill.event.record_key.as_str().to_owned()),
+                symbol: Some(fill.event.symbol.as_str().to_owned()),
+                venue: Some(fill.event.venue.as_str().to_owned()),
                 totals: total(&runtimes).difference(baseline),
             });
         }
@@ -5094,8 +5074,8 @@ mod tests {
             event(2, "BTCUSDT", 1, 2, 110.0, 1.0),
         ];
         let liquidity: LiquidityByOrder = [
-            (("BTCUSDT".to_string(), 1, 1), LiquidityRole::Maker),
-            (("BTCUSDT".to_string(), 1, 2), LiquidityRole::Taker),
+            ((CompactString::from("BTCUSDT"), 1, 1), LiquidityRole::Maker),
+            ((CompactString::from("BTCUSDT"), 1, 2), LiquidityRole::Taker),
         ]
         .into_iter()
         .collect();
@@ -5128,9 +5108,12 @@ mod tests {
         let mut taker = event(2, "BTCUSDT", 1, 1, 110.0, 1.0);
         taker.client_order_id = 42;
         taker.fill_liquidity = Some(FillLiquidity::Taker);
-        let conflicting_index = [(("BTCUSDT".to_string(), 1, 42), LiquidityRole::Unknown)]
-            .into_iter()
-            .collect();
+        let conflicting_index = [(
+            (CompactString::from("BTCUSDT"), 1, 42),
+            LiquidityRole::Unknown,
+        )]
+        .into_iter()
+        .collect();
         let report = estimate_source_events_with_snapshot_and_liquidity(
             &source,
             vec![maker, taker],
@@ -5231,7 +5214,7 @@ mod tests {
         assert_close(report.totals.estimated_trading_fee_quote, 0.004);
         assert_close(report.symbols[0].venues[0].net_quantity, 2.0);
 
-        let guessed_maker = [(("BTCUSDT".to_string(), 1, 1), LiquidityRole::Maker)]
+        let guessed_maker = [((CompactString::from("BTCUSDT"), 1, 1), LiquidityRole::Maker)]
             .into_iter()
             .collect();
         assert_eq!(
@@ -8060,6 +8043,197 @@ mod tests {
     }
 
     #[test]
+    fn compact_event_preserves_scratch_bytes_and_fifo_ties() {
+        let mut order = strategy_event_at(
+            123,
+            0,
+            "BTCUSDT",
+            1,
+            2,
+            87.12345678901234,
+            0.000000123456789,
+            "跨市场策略_very_long_strategy_name",
+        );
+        order.record_key = "成交来源记录_长标识_1234567890".into();
+        let event = NavEvent::from(order.clone());
+        let legacy = (
+            &order.record_key,
+            order.event_ts_us,
+            order.create_ts_us,
+            order.update_ts_us,
+            order.signal_ts_us,
+            &order.symbol,
+            order.client_order_id,
+            order.venue_code,
+            &order.venue,
+            order.order_type_code,
+            order.side_code,
+            order.price.to_bits(),
+            order.amount_update.to_bits(),
+            &order.from_key_text,
+            order.fill_liquidity,
+            Option::<crate::model::FillLiquidity>::None,
+        );
+        let bytes = rmp_serde::to_vec(&legacy).unwrap();
+        assert_eq!(rmp_serde::to_vec(&event).unwrap(), bytes);
+        assert_eq!(rmp_serde::from_slice::<NavEvent>(&bytes).unwrap(), event);
+        let scratch = serde_json::to_vec(&event).unwrap();
+        assert_eq!(serde_json::from_slice::<NavEvent>(&scratch).unwrap(), event);
+        let fill = PreparedFill {
+            event: Arc::new(event),
+            side: Side::Sell,
+            liquidity: LiquidityRole::Maker,
+            initial_position_close: false,
+        };
+        assert_eq!(fill.fill_ts_us(), order.event_ts_us);
+        let mut later = fill.clone();
+        Arc::make_mut(&mut later.event).record_key.push('a');
+        assert_eq!(fill_order(&fill, &later), Ordering::Less);
+        Arc::make_mut(&mut later.event).update_ts_us = 42;
+        assert_eq!(later.fill_ts_us(), 42);
+        assert_eq!(fill_order(&fill, &later), Ordering::Greater);
+    }
+
+    #[test]
+    #[ignore = "resident FIFO history and a seven-day query; run alone on Linux"]
+    fn resident_fifo_week_benchmark() {
+        use sha2::{Digest, Sha256};
+        let anon_before = crate::analysis::test_anon_kib();
+        let start = 1_790_000_000_000_000;
+        let span = 7 * crate::kline::DAY_US;
+        let symbols = (0..16).map(|i| format!("ASSET{i}USDT")).collect::<Vec<_>>();
+        let events = (0..200_000_i64)
+            .map(|i| {
+                let ts = start + i * (span / 200_000);
+                let symbol = &symbols[(i / 2 % 16) as usize];
+                let strategy = if i / 32 % 2 == 0 {
+                    "alpha"
+                } else {
+                    "long_strategy_name_abcdef"
+                };
+                Arc::<NavEvent>::from(strategy_event_at(
+                    ts,
+                    ts,
+                    symbol,
+                    1,
+                    if i % 2 == 0 { 1 } else { 2 },
+                    100.0 + (i % 13) as f64,
+                    0.125,
+                    strategy,
+                ))
+            })
+            .collect();
+        let config = app_config(vec![source("trade01", Some(0.0002))]);
+        let histories = Arc::new(BTreeMap::from([(
+            "trade01".into(),
+            NavSourceHistory {
+                events,
+                ..Default::default()
+            },
+        )]));
+        let cache =
+            NavTimelineCache::build(config, Arc::default(), Arc::default(), histories).unwrap();
+        let resident = crate::analysis::test_anon_kib() - anon_before;
+        let mut request = timeline_request(start, start + span, vec!["trade01".into()], vec![]);
+        request.tick_interval_us = Some(30 * crate::kline::MINUTE_US);
+        let query = Instant::now();
+        let report = cache.rebuild(request, true).unwrap();
+        let elapsed = query.elapsed();
+        assert_eq!(report.summary.fill_count, 200_000);
+        let digest = Sha256::digest(serde_json::to_vec(report.as_ref()).unwrap());
+        assert_eq!(
+            format!("{digest:x}"),
+            "d0a381ceabfca41184f27fcbbcfa75949a4b168f7e275cd68e93174aeaea6ec0"
+        );
+        println!(
+            "fills=200000 rss_anon_growth_kib={resident} prepared_row_bytes={} query_ms={} report_sha256={digest:x}",
+            std::mem::size_of::<PreparedFill>(),
+            elapsed.as_millis()
+        );
+    }
+
+    #[test]
+    #[ignore = "thirty-day historical FIFO query; run alone on Linux"]
+    fn thirty_day_query_memory_benchmark() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::TempDir::new().unwrap();
+        let exec = dir.path().join("exec");
+        let config = app_config(vec![source_at("trade01", &exec, 0.0002)]);
+        let day = crate::kline::DAY_US;
+        let start = crate::funding_daily::day_start(1_790_000_000_000_000);
+        let end = start + 33 * day;
+        let db = open_uniform_orders_db(&exec);
+        let cf = db.cf_handle(UNIFORM_ORDERS_CF).unwrap();
+        for d in 0..33 {
+            let mut batch = rocksdb::WriteBatch::default();
+            for n in 0..6000 {
+                let ts = start + d * day + n * (day / 6000) + 1;
+                let mut event = strategy_event_at(
+                    ts,
+                    ts,
+                    &format!("S{}USDT", n / 2 % 16),
+                    1,
+                    if n % 2 == 0 { 1 } else { 2 },
+                    100.0 + (n % 17) as f64,
+                    0.125,
+                    if n / 32 % 2 == 0 { "alpha" } else { "beta" },
+                );
+                event.fill_liquidity = Some(crate::model::FillLiquidity::Maker);
+                batch.put_cf(cf, event.record_key.as_bytes(), encode_event(&event));
+            }
+            db.write(batch).unwrap();
+        }
+        drop(db);
+        let manager = crate::manager_db::ManagerDb::open(&dir.path().join("manager")).unwrap();
+        let cache = NavTimelineCache::refresh_daily(
+            config,
+            Arc::default(),
+            Arc::default(),
+            &BTreeMap::new(),
+            &mut NavHistoryStore::default(),
+            None,
+            Arc::new(daily::DailyFifoStore::open(manager).unwrap()),
+            end,
+        )
+        .unwrap();
+        let mut request = timeline_request(end - 30 * day, end, vec!["trade01".into()], vec![]);
+        request.tick_interval_us = Some(60 * crate::kline::MINUTE_US);
+        assert!(cache.needs_history(&request.selected_source_ids, request.start_ts_us));
+        let before = crate::analysis::test_anon_kib();
+        let began = Instant::now();
+        let (report, peak) = std::thread::scope(|s| {
+            use std::sync::mpsc::{RecvTimeoutError, channel};
+            let (finish, done) = channel::<()>();
+            let sampler = s.spawn(move || {
+                let mut peak = before;
+                loop {
+                    peak = peak.max(crate::analysis::test_anon_kib());
+                    if done.recv_timeout(std::time::Duration::from_millis(2))
+                        != Err(RecvTimeoutError::Timeout)
+                    {
+                        return peak;
+                    }
+                }
+            });
+            let report = cache.rebuild(request, true);
+            drop(finish);
+            (report.unwrap(), sampler.join().unwrap())
+        });
+        let elapsed = began.elapsed();
+        assert_eq!(report.summary.fill_count, 180_000);
+        let digest = Sha256::digest(serde_json::to_vec(report.as_ref()).unwrap());
+        assert_eq!(
+            format!("{digest:x}"),
+            "08aca45293d8ea7f75de3c382c679c69e66f49dd525656ace460cc6e3415b6cb"
+        );
+        println!(
+            "fills=180000 before_anon_kib={before} query_peak_anon_kib={peak} query_growth_kib={} elapsed_ms={} report_sha256={digest:x}",
+            peak - before,
+            elapsed.as_millis()
+        );
+    }
+
+    #[test]
     #[ignore = "opt-in memory and refresh benchmark"]
     fn nav_cache_refresh_benchmark() {
         let config = app_config(vec![source("trade01", Some(0.0002))]);
@@ -9039,7 +9213,9 @@ mod tests {
         let day = crate::funding_daily::DAY_US;
         let start = crate::funding_daily::day_start(1_790_000_000_000_000);
         let now = start + 40 * day + 123;
-        let config = app_config(vec![source_at("trade01", &exec, -0.0002)]);
+        let mut source = source_at("trade01", &exec, -0.0002);
+        source.venue = "binance-futures".into();
+        let config = app_config(vec![source]);
         let events = (0..40)
             .flat_map(|d| {
                 [
@@ -9120,6 +9296,39 @@ mod tests {
                 .len()
                 < events.len() / 4
         );
+        // A query spanning the seam includes both endpoints. The hot rows must
+        // reference the same frozen events, even when other requests still own them.
+        let boundary = first.sources[&("trade01".into(), true)]
+            .retained_from_us
+            .unwrap();
+        let end = boundary + day;
+        {
+            let _permit = daily::replay_lock();
+            let restored = first
+                .restore_window(&["trade01".into()], Some(boundary - day), end, true)
+                .unwrap();
+            let key = ("trade01".into(), true);
+            let hot = &first.sources[&key].prepared.fill_events;
+            let fills = &restored.sources[&key].prepared.fill_events;
+            assert!(fills.front().unwrap().fill_ts_us() < boundary);
+            let suffix: Vec<_> = fills
+                .iter()
+                .filter(|fill| fill.fill_ts_us() >= boundary)
+                .collect();
+            let expected: Vec<_> = hot
+                .iter()
+                .take_while(|fill| fill.fill_ts_us() <= end)
+                .collect();
+            assert_eq!(suffix.len(), expected.len());
+            assert_eq!(suffix.first().unwrap().fill_ts_us(), boundary);
+            assert_eq!(suffix.last().unwrap().fill_ts_us(), end);
+            assert!(
+                suffix
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| Arc::ptr_eq(&a.event, &b.event))
+            );
+        }
         let verify = |cache: &NavTimelineCache, cfg: &AppConfig| {
             let full = NavTimelineCache::build(
                 cfg.clone(),
@@ -9185,6 +9394,23 @@ mod tests {
             assert_eq!(
                 serde_json::to_value(actual_funding.records).unwrap(),
                 serde_json::to_value(expected_funding.records).unwrap()
+            );
+            // A settlement exactly at the report end still counts nearby
+            // post-settlement fills for diagnostics, without charging them.
+            let mut endpoint = report.as_ref().clone();
+            endpoint.start_ts_us = start + 20 * day;
+            endpoint.end_ts_us = endpoint.start_ts_us;
+            let frozen = cache
+                .estimate_funding_records(&endpoint, true, &rates)
+                .unwrap();
+            let reference = full
+                .estimate_funding_records(&endpoint, true, &rates)
+                .unwrap();
+            assert_eq!(reference.records.len(), 1);
+            assert!(reference.records[0].boundary_fill_count >= 2);
+            assert_eq!(
+                serde_json::to_value(frozen.records).unwrap(),
+                serde_json::to_value(reference.records).unwrap()
             );
             let export = StrategyPnlRequest {
                 source_id: "trade01".into(),

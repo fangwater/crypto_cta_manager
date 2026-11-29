@@ -693,7 +693,11 @@ pub async fn report_acquisition_cost(
             totals.actual_fill_count = totals.actual_fill_count.saturating_add(1);
             totals.actual_turnover_usdt += (signed_qty * event.price).abs();
             totals.actual_fee_usdt += actual_fee;
-            let key = (source_id.clone(), event_strategy, event.symbol.clone());
+            let key = (
+                source_id.clone(),
+                event_strategy,
+                event.symbol.as_str().to_owned(),
+            );
             let Some(indices) = by_key.get(&key) else {
                 totals.unmatched_fill_count = totals.unmatched_fill_count.saturating_add(1);
                 totals.unmatched_fill_notional_usdt += (signed_qty * event.price).abs();
@@ -757,7 +761,7 @@ pub async fn report_acquisition_cost(
                 AcquisitionFillDiagnostic {
                     source_id: source_id.clone(),
                     strategy_name: nav::strategy_from_from_key(&event.from_key_text),
-                    symbol: event.symbol.clone(),
+                    symbol: event.symbol.as_str().to_owned(),
                     target_received_at_us: fill.received_at_us,
                     order_signal_ts_us: signal_ts_us,
                     fill_ts_us: event.update_ts_us,

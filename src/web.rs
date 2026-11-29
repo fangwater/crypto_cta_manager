@@ -601,9 +601,6 @@ pub async fn serve(config: AppConfig, bind: SocketAddr, refresh_interval_secs: u
         Arc::new(config.clone()),
         position_archive.clone(),
     );
-    if klines.enabled() {
-        theoretical_targets.refresh();
-    }
     let history_store =
         nav::NavHistoryStore::with_daily(nav::daily::DailyFifoStore::open(manager_db.clone())?);
     let nav_history_store = Arc::new(std::sync::Mutex::new(history_store));
@@ -2174,6 +2171,17 @@ async fn rebuild_timeline_snapshot(
     .await
 }
 
+fn browser_nav_tick(span_us: i64) -> Option<i64> {
+    use crate::kline::{DAY_US, MINUTE_US};
+    if span_us > 7 * DAY_US && span_us <= 30 * DAY_US {
+        Some(60 * MINUTE_US)
+    } else if (6 * DAY_US..=7 * DAY_US).contains(&span_us) {
+        Some(30 * MINUTE_US)
+    } else {
+        None
+    }
+}
+
 async fn rebuild_timeline_snapshot_projected(
     state: WebState,
     mut query: TimelineQuery,
@@ -2265,7 +2273,7 @@ async fn rebuild_timeline_snapshot_projected(
         Some(4) => Some(4 * 3_600_000_000),
         Some(_) => return Ok(Err(bad_request("intervalHours must be 4".into()))),
     };
-    let request = nav::NavTimelineRequest {
+    let mut request = nav::NavTimelineRequest {
         start_ts_us,
         end_ts_us,
         selected_source_ids,
@@ -2281,6 +2289,15 @@ async fn rebuild_timeline_snapshot_projected(
             }
             Err(error) => return Err(error.into()),
         };
+    let mut theory_max_points = max_points;
+    if protobuf && request.tick_interval_us.is_none() {
+        let span = end_ts_us.saturating_sub(resolved_start);
+        if let Some(tick) = browser_nav_tick(span) {
+            request.tick_interval_us = Some(tick);
+            // Theory still checks every virtual execution and retains bucket extrema.
+            theory_max_points = max_points.min(2 * (span / tick) as usize + 2);
+        }
+    }
     let overlay_projection = protobuf && overlay_only && request.selected_symbols.is_empty();
     let include_theory =
         request.selected_symbols.is_empty() && query.include_theoretical.unwrap_or(true);
@@ -2342,7 +2359,7 @@ async fn rebuild_timeline_snapshot_projected(
                             resolved_start,
                             end_ts_us,
                             &sources,
-                            max_points,
+                            theory_max_points,
                             comparison,
                             as_of,
                             false,
@@ -2441,7 +2458,6 @@ async fn rebuild_timeline_snapshot_projected(
         });
     }
     let funding_timelines = nav_timelines;
-    let estimate_report = report.clone();
     let public_rates = state.funding_rates.clone();
     let supported =
         report.selected_source_ids.iter().all(|id| {
@@ -2452,6 +2468,7 @@ async fn rebuild_timeline_snapshot_projected(
     let estimated_funding = if overlay_only {
         Default::default()
     } else if supported {
+        let estimate_report = report.clone();
         let (cache, estimate_report, symbols) = tokio::task::spawn_blocking(move || {
             let symbols =
                 funding_timelines.funding_symbols(&estimate_report, use_strategy_allocation);
@@ -2514,7 +2531,7 @@ async fn rebuild_timeline_snapshot_projected(
     Ok(Ok(TimelineSnapshot {
         generated_at_us: data_generated_at_us,
         generation_duration_ms,
-        report: report.as_ref().clone(),
+        report: Arc::unwrap_or_clone(report),
         theoretical,
         execution_slippage,
         funding,
@@ -5933,6 +5950,9 @@ async fn refresh_loop(state: WebState) {
             Ok(()) if !dependents_started => {
                 // Preserve the prior dependency on a complete first report for
                 // analysis workers and financial automation, without gating POSTs.
+                if state.klines.enabled() {
+                    state.theoretical_targets.refresh();
+                }
                 spawn_funding_collectors(&state);
                 equity_history::spawn(state.clone());
                 cumulative_funding::spawn(state.clone());
@@ -6562,7 +6582,7 @@ mod tests {
         .into_iter()
         .map(|(ts, side, price, qty)| {
             Arc::new(nav::NavEvent {
-                record_key: ts.to_string(),
+                record_key: ts.to_string().into(),
                 event_ts_us: ts,
                 create_ts_us: ts,
                 update_ts_us: ts,
@@ -6675,12 +6695,7 @@ mod tests {
         (dir, state, id, start, end)
     }
 
-    #[tokio::test]
-    async fn paired_timeline_values_slippage_at_the_theoretical_cutoff() {
-        let (dir, mut state, id, _, end) = timeline_test_state(90);
-        let minute = crate::kline::MINUTE_US;
-        let end = end.div_euclid(minute) * minute;
-        let start = end - 60 * minute;
+    fn enable_fixture_klines(dir: &tempfile::TempDir, state: &mut WebState) {
         let trading = dir.path().join("test-egress.toml");
         std::fs::write(&trading, "local_ips=['198.51.100.4']").unwrap();
         let db = ManagerDb::open(&dir.path().join("marks")).unwrap();
@@ -6697,6 +6712,89 @@ mod tests {
             )
             .unwrap(),
         );
+    }
+
+    #[tokio::test]
+    async fn browser_week_and_month_sample_fewer_points_with_exact_endpoints() {
+        use crate::kline::{DAY_US, MINUTE_US};
+        let (dir, mut state, id, _, end) = timeline_test_state(45);
+        enable_fixture_klines(&dir, &mut state);
+        let end = end.div_euclid(MINUTE_US) * MINUTE_US;
+        let month_start = end - 30 * DAY_US + 10 * MINUTE_US;
+        let bars = ((month_start - MINUTE_US)..end)
+            .step_by(MINUTE_US as usize)
+            .enumerate()
+            .map(|(i, open_ts_us)| {
+                let price = 120.0 + (i % 201) as f64;
+                crate::kline::Kline {
+                    open_ts_us,
+                    open: price,
+                    high: price,
+                    low: price,
+                    close: price,
+                    base_volume: 1.0,
+                    quote_volume: price,
+                    trades: 1,
+                }
+            })
+            .collect::<Vec<_>>();
+        state
+            .klines
+            .save_page("BTCUSDT", month_start - MINUTE_US, end, &bars)
+            .unwrap();
+        for (start, minutes) in [(end - 7 * DAY_US, 30), (month_start, 60)] {
+            let query = || TimelineQuery {
+                start_ms: Some(start / 1000),
+                end_ms: Some(end / 1000),
+                source_ids: Some(id.clone()),
+                include_theoretical: Some(false),
+                max_points: Some(3500),
+                ..Default::default()
+            };
+            let report = |protobuf| {
+                rebuild_timeline_snapshot_projected(
+                    state.clone(),
+                    query(),
+                    true,
+                    BTreeSet::from([id.clone()]),
+                    protobuf,
+                )
+            };
+            let original = report(false)
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.0))
+                .unwrap()
+                .report;
+            let browser = report(true)
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.0))
+                .unwrap()
+                .report;
+            assert_eq!(browser.valuation, nav::minute_marks::VALUATION);
+            assert!(original.points.len() > browser.points.len());
+            assert_eq!(browser.summary, original.summary);
+            assert_eq!(browser.cta_summary, original.cta_summary);
+            assert_eq!(browser.points.first(), original.points.first());
+            assert_eq!(browser.points.last(), original.points.last());
+            for point in &browser.points[1..browser.points.len() - 1] {
+                assert_eq!(point.ts_us % (minutes * MINUTE_US), 0);
+                let i = original
+                    .points
+                    .binary_search_by_key(&point.ts_us, |p| p.ts_us)
+                    .unwrap();
+                assert_eq!(point, &original.points[i]);
+            }
+        }
+        assert_eq!(state.klines.status().requests, 0);
+    }
+
+    #[tokio::test]
+    async fn paired_timeline_values_slippage_at_the_theoretical_cutoff() {
+        let (dir, mut state, id, _, end) = timeline_test_state(90);
+        let minute = crate::kline::MINUTE_US;
+        let end = end.div_euclid(minute) * minute;
+        let start = end - 60 * minute;
+        enable_fixture_klines(&dir, &mut state);
         let bars = (start - minute..end)
             .step_by(minute as usize)
             .enumerate()

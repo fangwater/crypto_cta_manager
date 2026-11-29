@@ -114,7 +114,7 @@ async fn check_retention_replay(automatic: bool) {
     ]);
     let start = floor + 5 * MINUTE_US;
     let end = floor + 20 * MINUTE_US;
-    let before = cache
+    let mut before = cache
         .query_inputs(
             fees.clone(),
             end,
@@ -127,6 +127,7 @@ async fn check_retention_replay(automatic: bool) {
         .await
         .unwrap()
         .unwrap();
+    drop(before.replay.take());
     let cost_before = cache
         .query_inputs(
             fees.clone(),
@@ -157,7 +158,7 @@ async fn check_retention_replay(automatic: bool) {
         }
     }
     assert_eq!(total, 201);
-    let warm = cache
+    let mut warm = cache
         .query_inputs(
             fees.clone(),
             end,
@@ -170,10 +171,16 @@ async fn check_retention_replay(automatic: bool) {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(warm.0, before.0);
-    assert_eq!(warm.1, before.1);
-    assert!(warm.1.keys().any(|key| key.1 == "ETHUSDT"));
-    assert!(warm.2.prefixes.iter().any(|(key, _)| key.1 == "ETHUSDT"));
+    drop(warm.replay.take());
+    assert_eq!(warm.deltas, before.deltas);
+    assert_eq!(warm.carry, before.carry);
+    assert!(warm.carry.keys().any(|key| key.1 == "ETHUSDT"));
+    assert!(
+        warm.revision
+            .prefixes
+            .iter()
+            .any(|(key, _)| key.1 == "ETHUSDT")
+    );
     drop(cache);
     drop(archive);
     let archive = Arc::new(
@@ -197,8 +204,9 @@ async fn check_retention_replay(automatic: bool) {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(after.0, before.0);
-    assert_eq!(after.1, before.1);
+    assert_eq!(after.deltas, before.deltas);
+    assert_eq!(after.carry, before.carry);
+    drop(after.replay);
     let cost_after = cold
         .query_inputs(
             fees,
@@ -212,7 +220,7 @@ async fn check_retention_replay(automatic: bool) {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(cost_after.0, cost_before.0);
+    assert_eq!(cost_after.deltas, cost_before.deltas);
     assert_eq!(cold.status().processed_messages, 10);
 }
 

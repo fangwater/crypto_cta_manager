@@ -204,7 +204,7 @@ async fn check_json_migration(progressive: bool) {
                 .await
                 .unwrap()
                 .unwrap();
-            acquisition.push((model, strategy, inputs.0, inputs.1));
+            acquisition.push((model, strategy, inputs.deltas, inputs.carry));
         }
     }
     drop(cf);
@@ -268,10 +268,10 @@ async fn check_json_migration(progressive: bool) {
                 .unwrap()
                 .unwrap();
             assert_eq!(
-                &after.0, deltas,
+                &after.deltas, deltas,
                 "acquisition inputs changed for {model:?}/{strategy:?}"
             );
-            assert_eq!(&after.1, carry);
+            assert_eq!(&after.carry, carry);
         }
     }
     if progressive {

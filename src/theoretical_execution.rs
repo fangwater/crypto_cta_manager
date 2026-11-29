@@ -49,6 +49,14 @@ impl ExecutionModel {
         }
     }
 
+    pub(crate) fn execution_ts_us(self, received_at_us: i64) -> i64 {
+        if self == Self::InstantTaker {
+            received_at_us
+        } else {
+            self.open_ts_us(received_at_us) + self.sample_count() as i64 * crate::kline::MINUTE_US
+        }
+    }
+
     pub fn missing_volume_reason(self, symbol: &str) -> String {
         match self {
             Self::Twap3m => format!("{symbol} 的三分钟窗口存在无成交分钟，理论3min_twap 不可用"),
