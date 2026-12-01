@@ -1,8 +1,8 @@
 # 国内期货多策略批量目标与归因
 
-最后更新：2026-11-25 UTC。
+最后更新：2026-12-01 UTC。
 
-与 crypto 对齐：**Exec 持有策略账本**，Manager 只登记名单与合约、接收整批策略目标、把完整策略目标交付 Exec，并只读取 Exec 的 `cn_uniform_orders` 记录计算策略 NAV。Manager 不读取 Exec 运行态、柜台持仓或资金快照。Manager 不做内部对冲、不冻结外部需求、不导入成交、不以归因状态挡住下一批目标或执行计划。
+与 crypto 对齐：**Exec 持有策略账本**，Manager 只登记名单、接收整批策略目标、把完整策略目标交付 Exec，并只读取 Exec 的 `cn_uniform_orders` 记录计算策略 NAV。Manager 不读取 Exec 运行态、柜台持仓或资金快照。Manager 不做内部对冲、不冻结外部需求、不导入成交、不以归因状态挡住下一批目标或执行计划。
 
 实例保留 `01 / 02` 分组，每个因子或品种聚合是独立子策略，同一决策时点的组内全部策略通过一个请求提交。组合、成员、批次收据和目录目标在同一 PostgreSQL 事务内提交；不同进程通过账户行锁串行化。现有 Crypto 的发布、异步归档和 Redis 通道保持其原有契约。
 
@@ -14,6 +14,15 @@ Exec 执行库只有两个追加型列族，key 为 20 位零填充的 UTC 微�
 - `cn_trade_updates`：每笔交易所成交恰好一条，扩展块带成交编号、交易日、手数、手续费、开平和原生订单身份，按 `client_order_id` 与订单关联。
 
 交易所代码为 CFFEX 64、SHFE 65、INE 66、DCE 67、CZCE 68、GFEX 69；合约键为 `交易所:原生合约`。
+
+## 合约自动识别
+
+2026-12-01 起合约不再登记，也没有数量上限。批次里出现的任何合约，只要键格式合法（原生大小写与月份位数），Manager 就直接接受，换月不需要任何预先操作。此前 AO 换月时，`ao2702` 因未登记被 01 的发布端拒绝，这次改动针对的就是这个问题。
+
+- **在用合约**：任一策略（含已停止策略的保留目标）目标非零的合约。`targets`、`net_targets` 与执行计划都只覆盖在用合约，每个策略在其上的向量是稠密的（含 0）。某策略没写的合约即目标 0。
+- **退出**：所有目标都归零后，合约从执行计划中消失，Exec 按隐式零目标平掉它仍持有或仍归属策略的手数（`implicit_contracts`）。合约归零后不再出现在收据的 `net_targets` 中，参考净值把收据没写的合约视为目标 0。
+- **全部为 0**：没有在用合约时，执行计划的 `strategies` 为空，Exec 与旧的全零向量同样处理，即清空账户。
+- **乘数**：`contracts` 只保留锚点期初持仓（和旧 extend-scope 登记）的乘数。其余合约的策略 NAV 使用行情数据中的乘数，并从全局锚点起回放 Exec 的成交份额。旧 extend-scope 登记的合约仍按各自切点回放，历史结果不变。
 
 ## Exec 账本与 Manager 锚点
 
@@ -29,7 +38,7 @@ Exec 执行库只有两个追加型列族，key 为 20 位零填充的 UTC 微�
 | 方法与路径 | 行为 |
 |---|---|
 | POST `/api/native/sources/{id}/netting` | 显式初始化一次，在当前切点核对具名策略与 Exec 记录；禁止隐式覆盖旧组合 |
-| POST `/api/native/sources/{id}/netting/extend-scope` | 注册新组，或向现有组添加策略和零仓合约（Exec 记录中须尚无其归属） |
+| POST `/api/native/sources/{id}/netting/extend-scope` | 注册新组，或向现有组添加零仓策略（Exec 记录中须尚无其归属）；`contracts` 须为空 |
 | POST `/api/native/sources/{id}/netting/rebase` | 管理员以明确的期初持仓开启新的账户和策略净值起点 |
 | POST `/api/native/sources/{id}/netting/stop` | 停止并清仓：所列策略目标立即置零并生成新的执行计划 |
 | POST `/api/native/sources/{id}/netting/resume` | 恢复：已停止的策略立即恢复其最新提交的目标 |
@@ -50,7 +59,7 @@ Exec 执行库只有两个追加型列族，key 为 20 位零填充的 UTC 微�
 }
 ```
 
-`positions` 为 `策略 → 合约 → {lots, price}`，可含 `__unallocated__`；具名策略之外的持仓放在这里，合计即锚点时账户净手数（由配置者负责，Manager 不读柜台核对）。
+`contracts` 只需给出 `positions` 中出现的合约乘数，账户空仓时可省略。`positions` 为 `策略 → 合约 → {lots, price}`，可含 `__unallocated__`；具名策略之外的持仓放在这里，合计即锚点时账户净手数（由配置者负责，Manager 不读柜台核对）。
 
 整批目标示例（时间戳须替换为当前决策的 UTC 微秒时间）：
 
@@ -68,11 +77,11 @@ Exec 执行库只有两个追加型列族，key 为 20 位零填充的 UTC 微�
 }
 ```
 
-每批指定 `strategy_group`，必须包含该组全部登记策略，每个策略必须包含全部登记合约，包括显式零目标。移除因子或换月时保留旧身份、旧合约及必要的零目标。批次不再携带 BBO，内部对冲由 Exec 用实时行情定价。
+每批指定 `strategy_group`，必须包含该组全部登记策略。每个策略的合约整份替换它之前的目标，没写的合约即目标 0；任何格式合法的合约都可以出现，无需登记。换月时直接给新合约目标、旧合约写 0 或省略。批次不再携带 BBO，内部对冲由 Exec 用实时行情定价。
 
 `batch_id` 在账户内幂等：完全相同的请求重试返回原收据，即使后续批次已经提交。相同编号内容不同、revision 不一致或决策时间回退返回 409。新批次决策不得早于锚点，必须在接收时最近 120 秒内。接收批次不读取 Exec 副本，也不等待上一批成交或归因；交易日由 Exec 接纳目标时核对。
 
-扩充范围使用会话授权的 `extend-scope`，请求包含 `event_id`、`expected_revision`、`strategy_group`、新增 `members`、新增 `contracts` 和 `note`。服务端核对旧锚点仍属同一执行库，在当前切点确认 Exec 记录中新合约和新成员均无具名归属，再原子写入扩充事件；新合约从该切点起计入策略 NAV。
+扩充范围使用会话授权的 `extend-scope`，请求包含 `event_id`、`expected_revision`、`strategy_group`、新增 `members`、`contracts`（须为空，仅为兼容保留）和 `note`。服务端核对旧锚点仍属同一执行库，在当前切点确认 Exec 记录中新成员无具名归属，再原子写入扩充事件。
 
 重设净值起点显式提供 `event_id`、`expected_revision`、各组成员 `strategy_groups`、按策略（可含 `__unallocated__`）和合约分配的有符号期初手数 `positions`、期初原生交易日 `trading_day`、账户期初今昨／多空持仓 `inventory`（`[{venue,symbol,side,today,yesterday}]`，不支持同合约双向）以及 `note`。各合约策略手数之和须等于 `inventory` 净手数，具名策略手数须等于切点的 Exec 记录。按切点的已完成分钟收盘价计价，原子保存账户净值快照和新的归因起点。原始执行事实和旧审计记录保留，发布令牌和执行 revision 连续。
 
@@ -126,7 +135,7 @@ Exec 执行库只有两个追加型列族，key 为 20 位零填充的 UTC 微�
 }
 ```
 
-**恢复**（`/netting/resume`）：只接受已停止的策略。所列策略移出 `stopped`，目标立即恢复为 `held_targets` 中最新提交的值（停止期间新登记的合约为 0），`batch_id` 为 `resume:<event_id>`，其余与停止相同，收据 `kind` 为 `strategy_resume`。
+**恢复**（`/netting/resume`）：只接受已停止的策略。所列策略移出 `stopped`，目标立即恢复为 `held_targets` 中最新提交的值（含停止期间提交的新合约），`batch_id` 为 `resume:<event_id>`，其余与停止相同，收据 `kind` 为 `strategy_resume`。
 
 **删除**（`/netting/retire`）：只接受已停止的策略，不要求 Exec 账本已清仓：删除后它们不在执行计划内，Exec 对其仍持有的手数按隐式零目标平仓，成交照常归属原策略（与 crypto 删除份数为 0 的绑定一致）。服务端核对旧锚点仍属同一执行库，并在新的 `cn_uniform_orders` 切点记录删除位置（`cut`）。通过后在同一事务内：把它们移出 `targets`、组成员和 `stopped`，记入 `retired`；清空其目录目标；组变空时删除该组并撤销该组发布令牌（收据带 `removed_group`）；生成 `batch_id` 为 `retire:<event_id>` 的新执行计划。策略名仍归属本账户（成员归属表不删除），不可加入其他账户；可以用 extend-scope 重新加入本账户的任意组（前端「重新启用」加回原组）：它移出 `retired`、目标从 0 开始，锚点行沿用，Exec 中尚未平掉的手数仍归属它，NAV 接着回放它的成交。其锚点 `positions` 行保留，账户核对不变。收据与停止相同，`kind` 为 `strategy_retire`，另含 `cut`（删除时的切点）：
 
@@ -159,7 +168,7 @@ Exec 执行库只有两个追加型列族，key 为 20 位零填充的 UTC 微�
 }
 ```
 
-全部策略删除后，组、名单可以为空，合约仍保留登记；`net_targets` 各合约为 0，执行计划仍为 `ready`，`strategies` 为空、gRPC `strategy_targets` 为零条，Exec 据此清空账户。之后可用 extend-scope 注册新组；rebase 的 `strategy_groups` 须与当前（可能已减少或为空）的组集合一致，`stopped` 跨 rebase 保留并保持零目标。策略 NAV 回放把 `strategy_stop` / `strategy_resume` / `strategy_retire` 事件视为不移动持仓；参考净值把它们的 `net_targets` 视同一批目标。前端「策略启用」页对国内账户逐策略提供「停止并清仓」，对已停止的策略提供「恢复」和「删除配置」，并列出已删除的策略供「重新启用」，其余编辑保持禁用。已有数据库启用恢复前审核并执行 `scripts/apply_native_netting_resume_schema.sql`（只放宽事件种类约束）。
+全部策略删除后，组、名单可以为空，没有在用合约，`net_targets` 为空，执行计划仍为 `ready`，`strategies` 为空、gRPC `strategy_targets` 为零条，Exec 据此清空账户。之后可用 extend-scope 注册新组；rebase 的 `strategy_groups` 须与当前（可能已减少或为空）的组集合一致，`stopped` 跨 rebase 保留并保持零目标。策略 NAV 回放把 `strategy_stop` / `strategy_resume` / `strategy_retire` 事件视为不移动持仓；参考净值把它们的 `net_targets` 视同一批目标。前端「策略启用」页对国内账户逐策略提供「停止并清仓」，对已停止的策略提供「恢复」和「删除配置」，并列出已删除的策略供「重新启用」，其余编辑保持禁用。已有数据库启用恢复前审核并执行 `scripts/apply_native_netting_resume_schema.sql`（只放宽事件种类约束）。
 
 ## 组级发布与执行计划
 
@@ -171,15 +180,15 @@ Exec 执行库只有两个追加型列族，key 为 20 位零填充的 UTC 微�
 |---|---|
 | POST `/api/native/sources/{id}/netting/publish-token` | 会话授权，为 `strategy_group` 生成/轮换一次性展示的机器发布令牌 |
 | DELETE 同一路径 | 会话授权，撤销该组发布令牌 |
-| GET `/api/native/sources/{id}/netting/publication?strategy_group=cn-futures-01` | 组名单、本组 `stopped`、完整合约范围、组时钟和当前账户 revision |
+| GET `/api/native/sources/{id}/netting/publication?strategy_group=cn-futures-01` | 组名单、本组 `stopped`、账户在用合约（仅供参考，发布不受其限制）、组时钟和当前账户 revision |
 
 令牌接口请求为 `{"strategy_group":"cn-futures-01"}`。机器客户端使用 `X-CTA-Publish-Token`，令牌绑定源账户、策略组和发放用户；机器令牌只能读取该组发布元数据和整批 POST。库内只保存哈希。
 
-整批 POST 的收据包含 `net_targets`（每个原生合约的带符号净手数）和 `execution_plan`：`source_id / batch_id / target_revision / account_revision / decision_us / trading_day / strategies / stopped / net_targets`。`strategies` 是账户全部登记策略的完整目标；Exec 以 `source_id + batch_id + target_revision` 去重并整份接纳。
+整批 POST 的收据包含 `net_targets`（每个在用合约的带符号净手数）和 `execution_plan`：`source_id / batch_id / target_revision / account_revision / decision_us / trading_day / strategies / stopped / net_targets`。`strategies` 是账户全部登记策略在在用合约上的稠密目标；Exec 以 `source_id + batch_id + target_revision` 去重并整份接纳。
 
 ## 执行计划交付
 
-配置 `exec_plan_readers` 时，启用的 CTP 和易达来源都可使用各自的计划读取令牌。gRPC `ManagerPlans.Watch` 交付 `PositionTarget.strategy_targets`（完整策略名单，每个策略相同的合约向量）；`GET /api/native/sources/{id}/netting/exec-plan` 提供同一目标 JSON 及 `X-CTA-Plan-Status`、`X-CTA-Plan-Batch-Id`、`X-CTA-Plan-Target-Revision`，`204` 的响应体为空。
+配置 `exec_plan_readers` 时，启用的 CTP 和易达来源都可使用各自的计划读取令牌。gRPC `ManagerPlans.Watch` 交付 `PositionTarget.strategy_targets`（完整策略名单，每个策略相同的在用合约向量；没有在用合约时为零条）；`GET /api/native/sources/{id}/netting/exec-plan` 提供同一目标 JSON 及 `X-CTA-Plan-Status`、`X-CTA-Plan-Batch-Id`、`X-CTA-Plan-Target-Revision`，`204` 的响应体为空。
 
 | 状态 | 含义 |
 |---|---|

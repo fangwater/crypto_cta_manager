@@ -109,6 +109,9 @@ impl Anchor {
 #[serde(deny_unknown_fields)]
 pub struct Initialize {
     pub strategy_groups: BTreeMap<String, BTreeSet<String>>,
+    /// Multipliers of the contracts that carry opening positions. Contracts are
+    /// never registered: any contract a batch targets is admitted as it comes.
+    #[serde(default)]
     pub contracts: BTreeMap<String, Contract>,
     pub positions: BTreeMap<String, BTreeMap<String, InitialPosition>>,
     pub note: String,
@@ -136,6 +139,8 @@ pub struct ExtendScope {
     pub expected_revision: i64,
     pub strategy_group: String,
     pub members: BTreeSet<String>,
+    /// Legacy field; contracts are recognized from the targets and must be empty.
+    #[serde(default)]
     pub contracts: BTreeMap<String, Contract>,
     pub note: String,
 }
@@ -163,7 +168,8 @@ pub struct TargetBatch {
     pub trading_day: Option<String>,
     #[serde(default)]
     pub signal_times: BTreeMap<String, i64>,
-    /// Complete roster, each with a complete contract vector (including zeros).
+    /// Complete roster. Each strategy's contracts replace its previous ones; a
+    /// contract it omits targets zero lots.
     pub strategies: Strategies,
 }
 
@@ -291,7 +297,12 @@ pub struct Portfolio {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_decision_us: Option<i64>,
     pub strategy_groups: BTreeMap<String, StrategyGroup>,
+    /// Multipliers known at the anchor (opening positions, legacy scopes). NAV
+    /// values every other contract with its market-data multiplier.
     pub contracts: BTreeMap<String, Contract>,
+    /// Dense over the active contracts: those any strategy, running or stopped,
+    /// targets with nonzero lots. A contract leaves once every target is zero;
+    /// Exec flattens what it still holds there at an implicit zero target.
     pub targets: Strategies,
     /// Members whose targets Manager forces to zero, whatever a batch submits
     /// (crypto: shares 0). 恢复 lifts the stop.
@@ -339,8 +350,9 @@ pub struct ExecutionPlan {
     pub decision_us: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trading_day: Option<String>,
-    /// Complete registered roster, possibly empty (flatten the account); Exec
-    /// nets, crosses and attributes them. Stopped members carry zero targets.
+    /// Registered roster dense over the active contracts, possibly empty
+    /// (flatten the account); Exec nets, crosses and attributes them and
+    /// flattens contracts the plan omits. Stopped members carry zero targets.
     pub strategies: Strategies,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub stopped: BTreeSet<String>,
@@ -411,15 +423,19 @@ impl Portfolio {
         )?;
         let mut account = Quantities::new();
         let mut marks = BTreeMap::new();
+        let mut contracts = self.contracts.clone();
         for position in &nav.positions {
             let market = format!("{}:{}", position.venue, position.symbol);
             require(
-                self.contracts
-                    .get(&market)
-                    .is_some_and(|c| c.multiplier == position.contract_multiplier)
-                    && !account.contains_key(&market),
-                "rebase requires registered contracts and unhedged opening inventory",
+                !account.contains_key(&market),
+                "rebase requires unhedged opening inventory",
             )?;
+            contracts.insert(
+                market.clone(),
+                Contract {
+                    multiplier: position.contract_multiplier,
+                },
+            );
             let lots = position
                 .today
                 .checked_add(position.yesterday)
@@ -449,15 +465,17 @@ impl Portfolio {
             .collect::<Result<_>>()?;
         let init = Initialize {
             strategy_groups: request.strategy_groups.clone(),
-            contracts: self.contracts.clone(),
+            contracts,
             positions,
             note: request.note.clone(),
         };
         // After retirements the roster may be empty; the account stays anchored.
         let mut next = Self::build(&self.source_id, &init, exec_ledger, anchor, true)?;
-        for (market, position) in &next.account {
+        let markets: BTreeSet<_> = next.account.keys().chain(account.keys()).collect();
+        for market in markets {
             ensure!(
-                position.quantity() == *account.get(market).unwrap_or(&0),
+                next.account.get(market).map_or(0, Position::quantity)
+                    == *account.get(market).unwrap_or(&0),
                 "rebase allocations do not match the opening inventory for {market}"
             );
         }
@@ -481,10 +499,11 @@ impl Portfolio {
                     .get(name)
                     .cloned()
                     .unwrap_or_else(|| rows.clone());
-                rows.values_mut().for_each(|lots| *lots = 0);
+                rows.clear();
                 next.held_targets.insert(name.clone(), held);
             }
         }
+        next.densify();
         Ok(next)
     }
 
@@ -533,7 +552,6 @@ impl Portfolio {
 
         ensure!(
             (least..=128).contains(&strategies.len())
-                && (1..=64).contains(&request.contracts.len())
                 && at_us > 0
                 && !request.note.trim().is_empty()
                 && request.note.len() <= 4096,
@@ -558,27 +576,33 @@ impl Portfolio {
             "initial position has unknown strategy"
         );
         for (market, row) in exec_ledger {
-            ensure!(
-                request.contracts.contains_key(market)
-                    && row.keys().all(|name| strategies.contains(name)),
-                "Exec records attribute {market} outside the registered roster"
-            );
+            for (name, &exec) in row {
+                ensure!(
+                    exec == 0 || strategies.contains(name),
+                    "Exec records attribute {market} outside the registered roster"
+                );
+                let lots = request
+                    .positions
+                    .get(name)
+                    .and_then(|p| p.get(market))
+                    .map_or(0, |p| p.lots);
+                ensure!(
+                    lots == exec,
+                    "initial {name} {market} lots {lots} differ from Exec's attributed {exec}"
+                );
+            }
         }
         let mut positions = BTreeMap::new();
         let mut account: BTreeMap<String, Position> = BTreeMap::new();
         let mut targets = BTreeMap::new();
         for name in strategies.iter().map(String::as_str).chain([UNALLOCATED]) {
             let mut rows = BTreeMap::new();
-            let mut desired = BTreeMap::new();
-            if let Some(initial) = request.positions.get(name) {
-                ensure!(
-                    initial.keys().all(|m| request.contracts.contains_key(m)),
-                    "unknown initial contract"
-                );
-            }
-            for (market, contract) in &request.contracts {
-                let initial = request.positions.get(name).and_then(|p| p.get(market));
-                let lots = initial.map_or(0, |p| p.lots);
+            let mut desired = Quantities::new();
+            for (market, p) in request.positions.get(name).into_iter().flatten() {
+                let contract = request
+                    .contracts
+                    .get(market)
+                    .context("initial position requires its contract multiplier")?;
                 if name != UNALLOCATED {
                     let exec = exec_ledger
                         .get(market)
@@ -586,33 +610,31 @@ impl Portfolio {
                         .copied()
                         .unwrap_or(0);
                     ensure!(
-                        lots == exec,
-                        "initial {name} {market} lots {lots} differ from Exec's attributed {exec}"
+                        p.lots == exec,
+                        "initial {name} {market} lots {} differ from Exec's attributed {exec}",
+                        p.lots
                     );
                 }
+                validate_lots(p.lots)?;
                 let mut position = Position::default();
-                if let Some(p) = initial {
-                    validate_lots(p.lots)?;
-                    if p.lots != 0 {
-                        position.apply(p.lots, p.price, contract.multiplier, Some(0.0))?;
-                        account.entry(market.clone()).or_default().apply(
-                            p.lots,
-                            p.price,
-                            contract.multiplier,
-                            Some(0.0),
-                        )?;
-                    }
+                if p.lots != 0 {
+                    position.apply(p.lots, p.price, contract.multiplier, Some(0.0))?;
+                    account.entry(market.clone()).or_default().apply(
+                        p.lots,
+                        p.price,
+                        contract.multiplier,
+                        Some(0.0),
+                    )?;
+                    desired.insert(market.clone(), p.lots);
+                    rows.insert(market.clone(), position);
                 }
-                desired.insert(market.clone(), position.quantity());
-                rows.insert(market.clone(), position);
-                account.entry(market.clone()).or_default();
             }
             positions.insert(name.to_owned(), rows);
             if name != UNALLOCATED {
                 targets.insert(name.to_owned(), desired);
             }
         }
-        let portfolio = Self {
+        let mut portfolio = Self {
             source_id: source_id.into(),
             revision: 0,
             baseline_revision: 0,
@@ -644,11 +666,12 @@ impl Portfolio {
             account,
             anchor,
         };
+        portfolio.densify();
         portfolio.check()?;
         Ok(portfolio)
     }
-    /// New contracts and members start flat; Exec must not already attribute
-    /// lots to a named strategy there (checked against the fold at `anchor`).
+    /// New members start flat; Exec must not already attribute lots to them
+    /// (checked against the fold at `anchor`). Contracts need no registration.
     pub fn extend_scope(
         &self,
         request: &ExtendScope,
@@ -668,19 +691,20 @@ impl Portfolio {
                 && anchor.note == request.note,
             "scope extension requires a later cut of the same execution store"
         );
+        ensure!(
+            request.contracts.is_empty(),
+            "contracts need no registration: Manager admits every contract a batch targets"
+        );
         for (market, row) in exec_ledger {
             ensure!(
-                !request.contracts.contains_key(market)
-                    && row.iter().all(|(name, lots)| {
-                        *lots == 0 || !request.members.contains(name) || self.retired.contains(name)
-                    }),
+                row.iter().all(|(name, lots)| {
+                    *lots == 0 || !request.members.contains(name) || self.retired.contains(name)
+                }),
                 "Exec already attributes {market} to a strategy being added"
             );
         }
         ensure!(
-            (!request.members.is_empty() || !request.contracts.is_empty())
-                && self.targets.len() + request.members.len() <= 128
-                && self.contracts.len() + request.contracts.len() <= 64,
+            !request.members.is_empty() && self.targets.len() + request.members.len() <= 128,
             "invalid attribution scope extension size"
         );
         valid_id(&request.strategy_group)?;
@@ -696,17 +720,6 @@ impl Portfolio {
                 "strategy {name} already registered"
             );
         }
-        for (market, contract) in &request.contracts {
-            super::validate_market(market)?;
-            ensure!(
-                !self.contracts.contains_key(market),
-                "contract {market} already registered"
-            );
-            ensure!(
-                contract.multiplier.is_finite() && contract.multiplier > 0.0,
-                "invalid contract multiplier"
-            );
-        }
 
         let mut next = self.clone();
         next.strategy_groups
@@ -717,37 +730,14 @@ impl Portfolio {
             })
             .members
             .extend(request.members.iter().cloned());
-        next.contracts.extend(request.contracts.clone());
-        for market in request.contracts.keys() {
-            next.account.insert(market.clone(), Position::default());
-            for targets in next
-                .targets
-                .values_mut()
-                .chain(next.held_targets.values_mut())
-            {
-                targets.insert(market.clone(), 0);
-            }
-            for positions in next.positions.values_mut() {
-                positions.insert(market.clone(), Position::default());
-            }
-        }
         for name in &request.members {
-            next.targets.insert(
-                name.clone(),
-                next.contracts.keys().map(|m| (m.clone(), 0)).collect(),
-            );
+            next.targets.insert(name.clone(), Quantities::new());
             // A deleted name comes back with its anchor row, which NAV replays
             // together with its fills; lots it still holds stay attributed to it.
             next.retired.remove(name);
-            if !next.positions.contains_key(name) {
-                let flat = next
-                    .account
-                    .keys()
-                    .map(|m| (m.clone(), Position::default()))
-                    .collect();
-                next.positions.insert(name.clone(), flat);
-            }
+            next.positions.entry(name.clone()).or_default();
         }
+        next.densify();
         next.revision = self.revision.checked_add(1).context("revision overflow")?;
         next.check()?;
         Ok(next)
@@ -771,6 +761,15 @@ impl Portfolio {
         self.plan_decision()
     }
 
+    /// Strategy vectors delivered to Exec. With no active contract every
+    /// target is zero; Exec takes an empty roster as that same flat plan.
+    pub fn plan_strategies(&self) -> Strategies {
+        if self.targets.values().all(BTreeMap::is_empty) {
+            return Strategies::new();
+        }
+        self.targets.clone()
+    }
+
     pub fn execution_plan(&self) -> Result<ExecutionPlan> {
         Ok(ExecutionPlan {
             source_id: self.source_id.clone(),
@@ -779,7 +778,7 @@ impl Portfolio {
             account_revision: self.revision,
             decision_us: self.plan_decision(),
             trading_day: self.target_trading_day.clone(),
-            strategies: self.targets.clone(),
+            strategies: self.plan_strategies(),
             stopped: self.stopped.clone(),
             net_targets: self.net_targets()?,
         })
@@ -863,8 +862,9 @@ impl Portfolio {
                 .get_mut(name)
                 .context("registered strategy lacks targets")?;
             next.held_targets.insert(name.clone(), rows.clone());
-            rows.values_mut().for_each(|lots| *lots = 0);
+            rows.clear();
         }
+        next.densify();
         next.publish(batch_id, now_us)?;
         let receipt = next.member_receipt("strategy_stop", request, None, None)?;
         Ok((next, receipt))
@@ -887,11 +887,10 @@ impl Portfolio {
                 .get_mut(name)
                 .context("registered strategy lacks targets")?;
             if let Some(held) = held {
-                for (market, lots) in rows.iter_mut() {
-                    *lots = held.get(market).copied().unwrap_or(0);
-                }
+                *rows = held;
             }
         }
+        next.densify();
         next.publish(batch_id, now_us)?;
         let receipt = next.member_receipt("strategy_resume", request, None, None)?;
         Ok((next, receipt))
@@ -943,6 +942,7 @@ impl Portfolio {
                 next.last_strategy_group = None;
             }
         }
+        next.densify();
         next.publish(batch_id, now_us)?;
         next.check()?;
         let receipt =
@@ -950,29 +950,62 @@ impl Portfolio {
         Ok((next, receipt))
     }
 
-    /// Signed account target per contract: the sum of all strategy targets.
+    /// Active contracts: those any running or stopped strategy targets with
+    /// nonzero lots.
+    pub fn active_contracts(&self) -> BTreeSet<String> {
+        self.targets
+            .values()
+            .chain(self.held_targets.values())
+            .flat_map(|rows| rows.iter())
+            .filter(|(_, lots)| **lots != 0)
+            .map(|(market, _)| market.clone())
+            .collect()
+    }
+
+    /// Keeps every target vector dense over the active contracts, so Exec
+    /// receives one complete vector per strategy; a contract every target has
+    /// left drops out of the plan and Exec flattens it at an implicit zero.
+    fn densify(&mut self) {
+        let active = self.active_contracts();
+        for rows in self.targets.values_mut() {
+            *rows = active
+                .iter()
+                .map(|market| (market.clone(), rows.get(market).copied().unwrap_or(0)))
+                .collect();
+        }
+        for rows in self.held_targets.values_mut() {
+            rows.retain(|_, lots| *lots != 0);
+        }
+    }
+
+    /// Signed account target per active contract: the sum of all strategy targets.
     pub fn net_targets(&self) -> Result<Quantities> {
-        self.contracts
-            .keys()
+        self.active_contracts()
+            .into_iter()
             .map(|market| {
                 let target = self.targets.values().try_fold(0i64, |n, rows| {
-                    n.checked_add(rows[market])
+                    n.checked_add(rows.get(&market).copied().unwrap_or(0))
                         .context("aggregate target overflow")
                 })?;
                 validate_lots(target)?;
-                Ok((market.clone(), target))
+                Ok((market, target))
             })
             .collect()
     }
 
     pub fn check(&self) -> Result<()> {
-        for market in self.contracts.keys() {
+        let markets: BTreeSet<_> = self
+            .account
+            .keys()
+            .chain(self.positions.values().flat_map(|rows| rows.keys()))
+            .collect();
+        for market in markets {
             let sum = self.positions.values().try_fold(0i64, |n, p| {
-                n.checked_add(p[market].quantity())
+                n.checked_add(p.get(market).map_or(0, Position::quantity))
                     .context("allocation overflow")
             })?;
             ensure!(
-                sum == self.account[market].quantity(),
+                sum == self.account.get(market).map_or(0, Position::quantity),
                 "strategy/account attribution mismatch for {market}"
             );
         }
@@ -1016,12 +1049,10 @@ impl Portfolio {
                         .all(|at| *at >= 0 && *at <= request.decision_us)),
             "invalid per-strategy signal observation times"
         );
+        // Any well-formed native contract is admitted; Exec trades it as given.
         for rows in request.strategies.values() {
-            ensure!(
-                rows.keys().eq(self.contracts.keys()),
-                "each strategy must explicitly include every contract, including zero targets"
-            );
-            for lots in rows.values() {
+            for (market, lots) in rows {
+                super::validate_market(market)?;
                 validate_lots(*lots)?;
             }
         }
@@ -1033,9 +1064,9 @@ impl Portfolio {
                 .targets
                 .get_mut(name)
                 .context("stopped strategy lacks targets")?;
-            next.held_targets.insert(name.clone(), rows.clone());
-            rows.values_mut().for_each(|lots| *lots = 0);
+            next.held_targets.insert(name.clone(), std::mem::take(rows));
         }
+        next.densify();
         next.strategy_groups
             .get_mut(&request.strategy_group)
             .unwrap()

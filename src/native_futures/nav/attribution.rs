@@ -22,6 +22,8 @@ struct Scope {
 #[derive(Deserialize)]
 struct Extension {
     anchor: netting::Anchor,
+    /// Legacy scope registrations; new extensions only add members.
+    #[serde(default)]
     contracts: BTreeMap<String, netting::Contract>,
 }
 
@@ -38,7 +40,12 @@ struct Move {
 
 pub(crate) struct Replay {
     anchor: netting::Anchor,
+    /// Contracts with a recorded multiplier and attribution cut. Every other
+    /// contract Exec attributes is replayed from the anchor and valued with its
+    /// market-data multiplier.
     markets: BTreeMap<Market, Scope>,
+    /// Contracts Exec attributed after the anchor, through the read window.
+    traded: BTreeSet<Market>,
     positions: BTreeMap<PositionKey, netting::Position>,
     moves: Vec<Move>,
     members: BTreeSet<String>,
@@ -106,6 +113,7 @@ impl Replay {
         let mut replay = Self {
             anchor: initial.anchor,
             markets: BTreeMap::new(),
+            traded: BTreeSet::new(),
             positions: BTreeMap::new(),
             moves: vec![],
             // Retired members keep their anchor rows and historical records.
@@ -197,15 +205,18 @@ impl Replay {
         symbols: &[String],
     ) -> Result<()> {
         self.anchor.verify(source, db)?;
-        let selected = select_markets(&self.available(end), symbols)?;
         let mut checked = BTreeSet::from([self.anchor.orders_key]);
-        for key in &selected {
-            let anchor = &self.markets[key].anchor;
-            if checked.insert(anchor.orders_key) {
-                anchor.verify(source, db)?;
+        for (key, scope) in &self.markets {
+            if scope.anchor.snapshot_us <= end
+                && wanted(key, symbols)
+                && checked.insert(scope.anchor.orders_key)
+            {
+                scope.anchor.verify(source, db)?;
             }
         }
         let mut moves = Vec::new();
+        let mut traded = BTreeSet::new();
+        let global = self.anchor.orders_key;
         records::scan(db, ORDERS, self.anchor.orders_key, |key, value| {
             let at = records::key_us(key)?;
             if at > end {
@@ -215,7 +226,15 @@ impl Replay {
                 return Ok(true);
             };
             let market = market_key(&fill.market())?;
-            if !selected.contains(&market) || at <= self.markets[&market].anchor.orders_key {
+            let cut = self
+                .markets
+                .get(&market)
+                .map_or(global, |scope| scope.anchor.orders_key);
+            if at <= cut {
+                return Ok(true);
+            }
+            traded.insert(market.clone());
+            if !wanted(&market, symbols) {
                 return Ok(true);
             }
             ensure!(
@@ -257,6 +276,8 @@ impl Replay {
             Ok(true)
         })?;
         ensure!(start >= self.anchor.snapshot_us, "所选起点早于策略归因快照");
+        self.traded = traded;
+        let selected = select_markets(&self.available(end), symbols)?;
         self.moves = moves;
         self.positions.retain(|(_, key), _| selected.contains(key));
         Ok(())
@@ -267,6 +288,8 @@ impl Replay {
             .iter()
             .filter(|(_, scope)| scope.anchor.snapshot_us <= end)
             .map(|(key, _)| key.clone())
+            .chain(self.positions.keys().map(|(_, key)| key.clone()))
+            .chain(self.traded.iter().cloned())
             .collect()
     }
 
@@ -287,7 +310,9 @@ impl Replay {
         let prices = service::prices(market, &active, query.start_us, query.end_us).await?;
         for (key, price) in &prices {
             ensure!(
-                self.markets[key].multiplier == price.multiplier,
+                self.markets
+                    .get(key)
+                    .is_none_or(|scope| scope.multiplier == price.multiplier),
                 "策略归因乘数与合约行情冲突"
             );
         }
@@ -497,7 +522,24 @@ impl WindowCurves {
     }
 }
 
+/// A requested symbol selects a contract by full `VENUE:contract` or contract code.
+fn wanted(market: &Market, symbols: &[String]) -> bool {
+    symbols.is_empty()
+        || symbols.iter().any(|name| {
+            name.eq_ignore_ascii_case(&market_name(market)) || name.eq_ignore_ascii_case(&market.1)
+        })
+}
+
 impl Replay {
+    /// The recorded multiplier, else the contract's market-data multiplier.
+    fn multiplier(&self, market: &Market, prices: &BTreeMap<Market, MarketPrices>) -> Result<f64> {
+        self.markets
+            .get(market)
+            .map(|scope| scope.multiplier)
+            .or_else(|| prices.get(market).map(|price| price.multiplier))
+            .with_context(|| format!("合约 {} 缺少乘数", market_name(market)))
+    }
+
     fn build(
         mut self,
         prices: &BTreeMap<Market, MarketPrices>,
@@ -519,13 +561,8 @@ impl Replay {
         );
         let first = self.moves.partition_point(|mv| mv.at < start);
         for mv in &self.moves[..first] {
-            apply(
-                &mut self.positions,
-                mv,
-                self.markets[&mv.market].multiplier,
-                None,
-                None,
-            )?;
+            let multiplier = self.multiplier(&mv.market, prices)?;
+            apply(&mut self.positions, mv, multiplier, None, None)?;
         }
         let baseline = frame(&self.positions, prices, start)?;
         let mut activity: BTreeMap<String, BTreeSet<Market>> = BTreeMap::new();
@@ -580,10 +617,11 @@ impl Replay {
         let mut terminal = None;
         for tick in ticks {
             while let Some(mv) = self.moves.get(next).filter(|mv| mv.at <= tick) {
+                let multiplier = self.multiplier(&mv.market, prices)?;
                 apply(
                     &mut self.positions,
                     mv,
-                    self.markets[&mv.market].multiplier,
+                    multiplier,
                     rates.get(&mv.market),
                     Some(&mut fees),
                 )?;
@@ -905,6 +943,46 @@ mod tests {
         let mut forgotten = retired;
         forgotten.retired.clear();
         assert!(Replay::from_receipts(forgotten, receipts).is_err());
+    }
+
+    #[test]
+    fn contracts_never_registered_replay_from_the_anchor() {
+        let temp = tempfile::tempdir().unwrap();
+        let (db, source, mut replay) = fixture(temp.path(), |_| {});
+        let rolled = "SHFE:ao2702";
+        for (leg, (side, name)) in [(Side::Buy, "alpha"), (Side::Sell, "beta")]
+            .into_iter()
+            .enumerate()
+        {
+            fixture::put_order(
+                &db,
+                BASE + 10 + leg as i64,
+                &fixture::cross_leg(rolled, DAY, BASE + 9, 0, side, name, 1, 100.0, BASE + 10),
+            );
+        }
+        replay
+            .read_records(&source, &db, BASE, BASE + 100, &[])
+            .unwrap();
+        let key = market_key(rolled).unwrap();
+        assert_eq!(
+            replay.available(BASE + 100),
+            BTreeSet::from([market_key(M).unwrap(), key.clone()])
+        );
+        assert_eq!(replay.moves.len(), 2);
+        // Valued with its market-data multiplier; none recorded means no value.
+        assert!(replay.multiplier(&key, &BTreeMap::new()).is_err());
+        assert_eq!(
+            replay
+                .multiplier(&market_key(M).unwrap(), &BTreeMap::new())
+                .unwrap(),
+            10.0
+        );
+        // A symbol request selects the unregistered contract alone.
+        replay
+            .read_records(&source, &db, BASE, BASE + 100, &["ao2702".into()])
+            .unwrap();
+        assert!(replay.moves.iter().all(|mv| mv.market == key));
+        assert_eq!(replay.moves.len(), 2);
     }
 
     #[test]

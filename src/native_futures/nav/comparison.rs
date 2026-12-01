@@ -50,7 +50,8 @@ pub(crate) fn unavailable(reason: &str) -> Vec<Reference> {
         .collect()
 }
 
-/// A target-batch or stop/retire receipt: the account net target per contract.
+/// A target-batch or stop/retire receipt: the account net target per active
+/// contract. A contract the receipt omits targets zero lots.
 #[derive(Deserialize)]
 struct Batch {
     source_id: String,
@@ -97,47 +98,17 @@ pub(crate) async fn timeline(
         })
         .collect();
     let selected: BTreeSet<_> = report.selected_symbols.iter().map(String::as_str).collect();
-    let mut targets = initial.clone();
-    let mut intents = Vec::new();
-    for (accepted_us, receipt, day) in receipts {
-        let batch: Batch = serde_json::from_value(receipt)?;
-        ensure!(
-            batch.source_id == report.source_id,
-            "参考目标账户与净值账户不符"
-        );
-        let trading_day = day
-            .as_deref()
-            .map(|day| {
-                reference::valid_day(day)?;
-                Ok::<u32, anyhow::Error>(day.parse()?)
-            })
-            .transpose()?;
-        for (name, target) in batch.net_targets {
-            if filtered && !selected.contains(name.as_str()) {
-                continue;
-            }
-            super::super::validate_market(&name)?;
-            let (venue, symbol) = name.split_once(':').context("缺少目标合约交易所")?;
-            let market = (venue.to_owned(), symbol.to_owned());
-            let previous = targets.entry(market.clone()).or_default();
-            if *previous != target {
-                *previous = target;
-                intents.push(Intent {
-                    market,
-                    accepted_us,
-                    trading_day,
-                    target_lots: *previous,
-                });
-            }
-        }
-        ensure!(intents.len() <= 250_000, "参考净值目标变更超出计算上限");
-    }
+    let intents = target_changes(
+        &report.source_id,
+        &initial,
+        receipts,
+        filtered.then_some(&selected),
+    )?;
     let markets: BTreeSet<_> = initial
         .keys()
         .chain(intents.iter().map(|i| &i.market))
         .cloned()
         .collect();
-    ensure!(markets.len() <= 64, "参考净值合约数超出计算上限");
     let prices: BTreeMap<_, _> = if markets.is_empty() {
         BTreeMap::new()
     } else {
@@ -291,6 +262,54 @@ fn execution_price(model: Model, execution: &Execution<'_>, prices: &MarketPrice
     Ok(price)
 }
 
+/// Account target changes in receipt order. Each receipt is complete: a
+/// contract it omits (one every strategy has left) targets zero lots.
+fn target_changes(
+    source_id: &str,
+    initial: &BTreeMap<Market, i64>,
+    receipts: Vec<(i64, Value, Option<String>)>,
+    selected: Option<&BTreeSet<&str>>,
+) -> Result<Vec<Intent>> {
+    let mut targets = initial.clone();
+    let mut intents = Vec::new();
+    for (accepted_us, receipt, day) in receipts {
+        let batch: Batch = serde_json::from_value(receipt)?;
+        ensure!(batch.source_id == source_id, "参考目标账户与净值账户不符");
+        let trading_day = day
+            .as_deref()
+            .map(|day| {
+                reference::valid_day(day)?;
+                Ok::<u32, anyhow::Error>(day.parse()?)
+            })
+            .transpose()?;
+        let mut next = BTreeMap::new();
+        for (name, target) in batch.net_targets {
+            if selected.is_some_and(|selected| !selected.contains(name.as_str())) {
+                continue;
+            }
+            super::super::validate_market(&name)?;
+            let (venue, symbol) = name.split_once(':').context("缺少目标合约交易所")?;
+            next.insert((venue.to_owned(), symbol.to_owned()), target);
+        }
+        let markets: BTreeSet<_> = targets.keys().chain(next.keys()).cloned().collect();
+        for market in markets {
+            let target = next.get(&market).copied().unwrap_or(0);
+            let previous = targets.entry(market.clone()).or_default();
+            if *previous != target {
+                *previous = target;
+                intents.push(Intent {
+                    market,
+                    accepted_us,
+                    trading_day,
+                    target_lots: target,
+                });
+            }
+        }
+        ensure!(intents.len() <= 250_000, "参考净值目标变更超出计算上限");
+    }
+    Ok(intents)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,6 +327,30 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_contract_a_receipt_omits_targets_zero() -> Result<()> {
+        let receipt =
+            |targets: Value| serde_json::json!({"source_id": "source", "net_targets": targets});
+        let old = ("SHFE".to_owned(), "ao2701".to_owned());
+        let new = ("SHFE".to_owned(), "ao2702".to_owned());
+        let intents = target_changes(
+            "source",
+            &BTreeMap::from([(old.clone(), 2)]),
+            vec![
+                (1, receipt(serde_json::json!({"SHFE:ao2701": 2})), None),
+                (2, receipt(serde_json::json!({"SHFE:ao2702": 2})), None),
+                (3, receipt(serde_json::json!({})), None),
+            ],
+            None,
+        )?;
+        let changes: Vec<_> = intents
+            .iter()
+            .map(|i| (i.accepted_us, i.market.clone(), i.target_lots))
+            .collect();
+        assert_eq!(changes, vec![(2, old, 0), (2, new.clone(), 2), (3, new, 0)]);
+        Ok(())
     }
 
     #[test]

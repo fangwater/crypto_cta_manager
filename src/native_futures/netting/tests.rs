@@ -61,6 +61,18 @@ fn portfolio(a: i64, b: i64) -> Portfolio {
     Portfolio::initialize("account_a", &request, &ledger(a, b), anchor(&request.note)).unwrap()
 }
 
+/// Anchor lots of one strategy row; absent rows are flat.
+fn lots(state: &Portfolio, name: &str, market: &str) -> i64 {
+    state.positions[name]
+        .get(market)
+        .map_or(0, Position::quantity)
+}
+
+/// One strategy's target; an absent contract targets zero.
+fn target(state: &Portfolio, name: &str, market: &str) -> i64 {
+    state.targets[name].get(market).copied().unwrap_or(0)
+}
+
 fn batch(state: &Portfolio, a: i64, b: i64) -> TargetBatch {
     TargetBatch {
         trading_day: None,
@@ -79,8 +91,8 @@ fn batch(state: &Portfolio, a: i64, b: i64) -> TargetBatch {
 #[test]
 fn anchor_named_strategies_must_equal_exec_records_and_remainder_is_unallocated() {
     let state = portfolio(2, -1);
-    assert_eq!(state.positions["a-1h"][MARKET].quantity(), 2);
-    assert_eq!(state.positions[UNALLOCATED][MARKET].quantity(), 0);
+    assert_eq!(lots(&state, "a-1h", MARKET), 2);
+    assert_eq!(lots(&state, UNALLOCATED, MARKET), 0);
     assert!(!state.targets.contains_key(UNALLOCATED));
 
     // Cutover: Exec has no attribution yet, so the account is wholly unallocated.
@@ -189,7 +201,7 @@ fn rebase_uses_inventory_marks_exec_lots_and_a_monotonic_target_revision() {
         BTreeSet::from(["a-1h".into()])
     );
     assert_eq!(next.positions[UNALLOCATED][MARKET].fifo[0].price, 150.0);
-    assert_eq!(next.net_targets().unwrap()[MARKET], 0);
+    assert_eq!(next.net_targets().unwrap().get(MARKET), None);
     let mut mismatch = request.clone();
     mismatch
         .positions
@@ -246,9 +258,21 @@ fn complete_roster_zero_vectors_revision_and_fresh_decisions_are_required() {
     let mut missing = batch(&state, 1, 0);
     missing.strategies.remove("b-1h");
     assert!(state.batch(&missing, AT).is_err());
-    let mut empty = batch(&state, 1, 0);
-    empty.strategies.get_mut("b-1h").unwrap().clear();
-    assert!(state.batch(&empty, AT).is_err());
+    // A strategy's omitted contract targets zero; the stored vectors stay dense.
+    let mut omitted = batch(&state, 1, 0);
+    omitted.strategies.get_mut("b-1h").unwrap().clear();
+    let (dense, _) = state.batch(&omitted, AT).unwrap();
+    assert_eq!(
+        dense.targets["b-1h"],
+        Quantities::from([(MARKET.into(), 0)])
+    );
+    let mut malformed = batch(&state, 1, 0);
+    malformed
+        .strategies
+        .get_mut("b-1h")
+        .unwrap()
+        .insert("SHFE:SN2612".into(), 1);
+    assert!(state.batch(&malformed, AT).is_err());
     let mut stale = batch(&state, 1, 0);
     stale.expected_revision += 1;
     assert!(state.batch(&stale, AT).is_err());
@@ -261,16 +285,15 @@ fn complete_roster_zero_vectors_revision_and_fresh_decisions_are_required() {
 }
 
 #[test]
-fn scope_extension_preserves_anchor_fifo_and_adds_only_flat_targets() {
+fn scope_extension_preserves_anchor_fifo_and_adds_only_flat_members() {
     let state = portfolio(2, -1);
-    let added = "CZCE:SA701";
     let extension = ExtendScope {
         event_id: "add-soda-ash".into(),
         expected_revision: state.revision,
         strategy_group: "test".into(),
         members: BTreeSet::from(["sa-1h".into()]),
-        contracts: BTreeMap::from([(added.into(), Contract { multiplier: 20.0 })]),
-        note: "verified new contract flat".into(),
+        contracts: BTreeMap::new(),
+        note: "verified new member flat".into(),
     };
     let proof = later(&state, &extension.note);
     let held = ledger(2, -1);
@@ -282,15 +305,20 @@ fn scope_extension_preserves_anchor_fifo_and_adds_only_flat_targets() {
         expanded.positions["a-1h"][MARKET],
         state.positions["a-1h"][MARKET]
     );
-    assert_eq!(expanded.positions["sa-1h"][MARKET].quantity(), 0);
-    assert_eq!(expanded.positions[UNALLOCATED][added].quantity(), 0);
-    assert_eq!(expanded.targets["a-1h"][added], 0);
-    assert_eq!(expanded.targets["sa-1h"][added], 0);
+    assert_eq!(lots(&expanded, "sa-1h", MARKET), 0);
+    // The new member joins the dense vector over the active contract at zero.
+    assert_eq!(
+        expanded.targets["sa-1h"],
+        Quantities::from([(MARKET.into(), 0)])
+    );
     assert!(expanded.extend_scope(&extension, &proof, &held).is_err());
-    // Exec must not already attribute the new contract or member.
-    let mut attributed = held.clone();
-    attributed.insert(added.into(), Quantities::from([("a-1h".into(), 1)]));
-    assert!(state.extend_scope(&extension, &proof, &attributed).is_err());
+    // Contracts are never registered.
+    let registration = ExtendScope {
+        contracts: BTreeMap::from([("CZCE:SA701".into(), Contract { multiplier: 20.0 })]),
+        ..extension.clone()
+    };
+    assert!(state.extend_scope(&registration, &proof, &held).is_err());
+    // Exec must not already attribute the new member.
     let mut member = held.clone();
     member.get_mut(MARKET).unwrap().insert("sa-1h".into(), 1);
     assert!(state.extend_scope(&extension, &proof, &member).is_err());
@@ -319,8 +347,8 @@ fn product_groups_keep_independent_clocks_and_share_one_account_plan() {
         expected_revision: state.revision,
         strategy_group: group.into(),
         members: BTreeSet::from([member.into()]),
-        contracts: BTreeMap::from([(market.into(), Contract { multiplier: 10.0 })]),
-        note: "verified new contract flat".into(),
+        contracts: BTreeMap::new(),
+        note: "verified new member flat".into(),
     };
     let extended = state
         .extend_scope(&extension, &later(&state, &extension.note), &ledger(2, -1))
@@ -328,10 +356,8 @@ fn product_groups_keep_independent_clocks_and_share_one_account_plan() {
     let mut request = batch(&extended, 2, -1);
     request.strategy_group = group.into();
     request.decision_us = AT + 1;
-    request.strategies = BTreeMap::from([(
-        member.into(),
-        BTreeMap::from([(MARKET.into(), 0), (market.into(), 1)]),
-    )]);
+    // The group targets its own contract only; nothing registers it first.
+    request.strategies = BTreeMap::from([(member.into(), BTreeMap::from([(market.into(), 1)]))]);
     let (published, receipt) = extended.batch(&request, request.decision_us).unwrap();
     assert_eq!(
         published.strategy_groups["test"].decision_us,
@@ -341,10 +367,57 @@ fn product_groups_keep_independent_clocks_and_share_one_account_plan() {
         published.strategy_groups[group].decision_us,
         request.decision_us
     );
-    assert_eq!(published.targets["a-1h"], extended.targets["a-1h"]);
+    assert_eq!(target(&published, "a-1h", MARKET), 2);
+    assert_eq!(target(&published, "a-1h", market), 0);
     assert_eq!(receipt.net_targets[market], 1);
     assert_eq!(receipt.net_targets[MARKET], 1);
     assert_eq!(receipt.execution_plan.strategies.len(), 3);
+    // Exec receives one dense vector per strategy over the active contracts.
+    for rows in receipt.execution_plan.strategies.values() {
+        assert_eq!(
+            rows.keys().collect::<Vec<_>>(),
+            [&market.to_owned(), &MARKET.to_owned()]
+        );
+    }
+}
+
+#[test]
+fn rollover_admits_the_new_contract_and_drops_the_old_one_once_flat() {
+    let old = "SHFE:ao2701";
+    let new = "SHFE:ao2702";
+    let state = portfolio(0, 0);
+    let roll = |state: &Portfolio, a: &[(&str, i64)], b: &[(&str, i64)], at: i64| {
+        let mut request = batch(state, 0, 0);
+        request.decision_us = at;
+        request.strategies = BTreeMap::from([
+            (
+                "a-1h".into(),
+                a.iter().map(|(m, q)| ((*m).into(), *q)).collect(),
+            ),
+            (
+                "b-1h".into(),
+                b.iter().map(|(m, q)| ((*m).into(), *q)).collect(),
+            ),
+        ]);
+        state.batch(&request, at).unwrap()
+    };
+    let (held, _) = roll(&state, &[(old, 3)], &[(old, -1)], AT);
+    assert_eq!(held.active_contracts(), BTreeSet::from([old.into()]));
+    // The first decision after the roll: old contract 0, new contract target.
+    let (rolled, receipt) = roll(&held, &[(old, 0), (new, 3)], &[(new, -1)], AT + 1);
+    assert_eq!(rolled.active_contracts(), BTreeSet::from([new.into()]));
+    assert_eq!(receipt.net_targets, Quantities::from([(new.into(), 2)]));
+    // The old contract leaves the plan; Exec flattens it at an implicit zero.
+    assert_eq!(
+        receipt.execution_plan.strategies["a-1h"],
+        Quantities::from([(new.into(), 3)])
+    );
+    // Going flat everywhere leaves an empty roster plan, Exec's flat account.
+    let (flat, receipt) = roll(&rolled, &[], &[(new, 0)], AT + 2);
+    assert!(flat.active_contracts().is_empty());
+    assert!(receipt.net_targets.is_empty());
+    assert!(receipt.execution_plan.strategies.is_empty());
+    assert!(flat.targets.values().all(BTreeMap::is_empty));
 }
 
 #[test]
@@ -418,6 +491,7 @@ fn stop_forces_zero_targets_and_issues_a_live_plan_at_event_time() {
     let (next, receipt) = state.stop(&request, AT + 50).unwrap();
     assert_eq!(next.targets["b-1h"][MARKET], 0);
     assert_eq!(next.targets["a-1h"][MARKET], 2);
+    assert_eq!(next.held_targets["b-1h"][MARKET], -1);
     assert_eq!(next.stopped, BTreeSet::from(["b-1h".into()]));
     assert_eq!(
         (next.revision, next.target_revision),
@@ -513,33 +587,26 @@ fn resume_restores_the_latest_targets_submitted_while_stopped() {
     assert_eq!(receipt.net_targets[MARKET], 2);
     assert_eq!(back.batch_id.as_deref(), Some("resume:go-b"));
     assert_eq!(back.exec_decision_us(), Some(AT + 55));
-    // A batch while stopped is held at zero; a contract added meanwhile joins
-    // the held row at zero, and 恢复 applies the latest submission at once.
+    // A batch while stopped is held at zero, its new contracts included, and
+    // 恢复 applies the latest submission at once.
+    let added = "CZCE:SA701";
     let mut request = batch(&stopped, 3, 5);
     request.decision_us = AT + 60;
-    let (held, _) = stopped.batch(&request, AT + 60).unwrap();
+    request
+        .strategies
+        .get_mut("b-1h")
+        .unwrap()
+        .insert(added.into(), 2);
+    let (held, receipt) = stopped.batch(&request, AT + 60).unwrap();
     assert_eq!(held.targets["b-1h"][MARKET], 0);
-    let added = "CZCE:SA701";
-    let extension = ExtendScope {
-        event_id: "add-sa".into(),
-        expected_revision: held.revision,
-        strategy_group: "test".into(),
-        members: BTreeSet::new(),
-        contracts: BTreeMap::from([(added.into(), Contract { multiplier: 20.0 })]),
-        note: "add sa".into(),
-    };
-    let proof = Anchor {
-        snapshot_us: AT + 100,
-        ..later(&held, &extension.note)
-    };
-    let held = held
-        .extend_scope(&extension, &proof, &ExecLedger::new())
-        .unwrap();
+    assert_eq!(held.targets["b-1h"][added], 0);
+    assert_eq!(receipt.net_targets[added], 0);
     let (back, _) = held
         .resume(&change(&held, "go-b", &["b-1h"]), AT + 120)
         .unwrap();
     assert_eq!(back.targets["b-1h"][MARKET], 5);
-    assert_eq!(back.targets["b-1h"][added], 0);
+    assert_eq!(back.targets["b-1h"][added], 2);
+    assert_eq!(back.targets["a-1h"][added], 0);
     assert_eq!(back.net_targets().unwrap()[MARKET], 8);
     // Deleting a stopped member drops its held targets.
     let (gone, _) = held
@@ -626,11 +693,8 @@ fn retiring_every_member_removes_the_group_and_leaves_a_valid_empty_plan() {
     assert!(empty.strategy_groups.is_empty() && empty.targets.is_empty());
     assert_eq!(empty.last_strategy_group, None);
     assert_eq!(receipt.removed_group.as_deref(), Some("test"));
-    // Contracts stay registered; the account target is flat.
-    assert_eq!(
-        empty.net_targets().unwrap(),
-        Quantities::from([(MARKET.into(), 0)])
-    );
+    // No contract stays active; the account target is flat.
+    assert!(empty.net_targets().unwrap().is_empty());
     let plan = empty.execution_plan().unwrap();
     assert!(plan.strategies.is_empty());
     assert_eq!(plan.target_revision, empty.revision);
@@ -654,7 +718,7 @@ fn retiring_every_member_removes_the_group_and_leaves_a_valid_empty_plan() {
     let grown = empty
         .extend_scope(&extension, &proof, &ExecLedger::new())
         .unwrap();
-    assert_eq!(grown.targets["c-1h"][MARKET], 0);
+    assert!(grown.targets["c-1h"].is_empty());
     // Persisted state round-trips with the new fields.
     let restored: Portfolio =
         serde_json::from_value(serde_json::to_value(&grown).unwrap()).unwrap();
@@ -774,7 +838,7 @@ fn rebase_after_retirement_uses_the_reduced_roster() {
         .unwrap();
     let next = rebase(&halted, single, "a-1h").unwrap();
     assert_eq!(next.stopped, BTreeSet::from(["a-1h".into()]));
-    assert_eq!(next.targets["a-1h"][MARKET], 0);
+    assert_eq!(target(&next, "a-1h", MARKET), 0);
 
     // With every member retired, the account rebases into an empty roster.
     let request = change(&halted, "drop-a", &["a-1h"]);

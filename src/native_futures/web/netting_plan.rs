@@ -197,7 +197,7 @@ async fn plan(service: &Service, id: &str, observe_only: bool) -> Result<PlanChe
         batch_id: batch.clone(),
         target_revision: state.target_revision,
         decision_us,
-        strategies: state.targets.clone(),
+        strategies: state.plan_strategies(),
     };
     if observe_only {
         // Batches keep the latest group decision; stop/retire carry event time.
