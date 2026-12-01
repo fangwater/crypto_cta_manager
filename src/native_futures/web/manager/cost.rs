@@ -334,12 +334,14 @@ pub(super) async fn report(
     }
 
     let admission = if query.strategy_name.is_none() {
-        let admission = Arc::new(s.cost_admission.clone().try_acquire_owned().map_err(|_| {
-            ApiError(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "成本复盘请求繁忙，请稍后重试".into(),
-            )
-        })?);
+        // At most four cost reviews compute at once; later ones wait their turn.
+        let admission = Arc::new(
+            s.cost_admission
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(anyhow::Error::from)?,
+        );
         Some(admission)
     } else {
         None

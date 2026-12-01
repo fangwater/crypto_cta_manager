@@ -72,12 +72,15 @@ pub(crate) async fn timeline(
     revision: i64,
     filtered: bool,
 ) -> Result<Vec<Reference>> {
+    // Only the account net targets are needed, not the plan-sized receipts.
     let receipts: Vec<(i64, Value, Option<String>)> = sqlx::query_as(
-        "SELECT received_at_us,receipt,COALESCE(request->>'trading_day',receipt->>'trading_day')
+        "SELECT received_at_us,
+                jsonb_build_object('source_id',receipt->'source_id','net_targets',receipt->'net_targets'),
+                COALESCE(request->>'trading_day',receipt->>'trading_day')
          FROM cta_native_netting_events
          WHERE source_id=$1 AND kind IN ('target_batch','strategy_stop','strategy_resume','strategy_retire')
            AND revision <= $2
-           AND received_at_us BETWEEN $3 AND $4 ORDER BY received_at_us,revision LIMIT 20001",
+           AND received_at_us BETWEEN $3 AND $4 ORDER BY received_at_us,revision",
     )
     .bind(&report.source_id)
     .bind(revision)
@@ -85,7 +88,6 @@ pub(crate) async fn timeline(
     .bind(report.end_us)
     .fetch_all(pool)
     .await?;
-    ensure!(receipts.len() <= 20_000, "参考净值目标批次超出计算上限");
     let initial: BTreeMap<_, _> = report
         .markets
         .iter()
@@ -305,7 +307,6 @@ fn target_changes(
                 });
             }
         }
-        ensure!(intents.len() <= 250_000, "参考净值目标变更超出计算上限");
     }
     Ok(intents)
 }

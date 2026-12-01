@@ -71,15 +71,19 @@ fn market_key(name: &str) -> Result<Market> {
 }
 
 impl Replay {
+    /// Only the anchor and scope receipts carry replay state; target batches
+    /// and roster events never move positions, so their (plan-sized) receipts
+    /// stay in the database and only their revisions prove the history complete.
     pub(crate) async fn load(pool: &PgPool, portfolio: netting::Portfolio) -> Result<Self> {
         ensure!(
-            portfolio.baseline_revision >= 0
-                && (0..20_000).contains(&(portfolio.revision - portfolio.baseline_revision)),
-            "native attribution revision budget exceeded"
+            portfolio.baseline_revision >= 0 && portfolio.revision >= portfolio.baseline_revision,
+            "invalid native attribution revision range"
         );
-        let rows: Vec<(i64, String, Value)> = sqlx::query_as(
-            "SELECT revision,kind,receipt FROM cta_native_netting_events
-             WHERE source_id=$1 AND revision BETWEEN $2 AND $3 ORDER BY revision LIMIT 20001",
+        let rows: Vec<(i64, String, Option<Value>)> = sqlx::query_as(
+            "SELECT revision,kind,
+                    CASE WHEN kind IN ('initialize','scope_extension') THEN receipt END
+             FROM cta_native_netting_events
+             WHERE source_id=$1 AND revision BETWEEN $2 AND $3 ORDER BY revision",
         )
         .bind(&portfolio.source_id)
         .bind(portfolio.baseline_revision)
@@ -91,7 +95,7 @@ impl Replay {
 
     fn from_receipts(
         portfolio: netting::Portfolio,
-        rows: Vec<(i64, String, Value)>,
+        rows: Vec<(i64, String, Option<Value>)>,
     ) -> Result<Self> {
         ensure!(
             rows.len() as i64 == portfolio.revision - portfolio.baseline_revision + 1,
@@ -100,7 +104,8 @@ impl Replay {
         let mut rows = rows.into_iter();
         let (initial_revision, kind, value) =
             rows.next().context("missing attribution anchor receipt")?;
-        let initial: netting::Portfolio = serde_json::from_value(value)?;
+        let initial: netting::Portfolio =
+            serde_json::from_value(value.context("missing attribution anchor receipt")?)?;
         ensure!(
             initial_revision == portfolio.baseline_revision
                 && kind == "initialize"
@@ -144,12 +149,15 @@ impl Replay {
         for (offset, (revision, kind, value)) in rows.enumerate() {
             ensure!(
                 revision == initial_revision + offset as i64 + 1
-                    && value["revision"].as_i64() == Some(revision)
-                    && value["source_id"].as_str() == Some(&replay.anchor.source_id),
+                    && value.as_ref().is_none_or(|value| {
+                        value["revision"].as_i64() == Some(revision)
+                            && value["source_id"].as_str() == Some(&replay.anchor.source_id)
+                    }),
                 "native attribution revision/source mismatch"
             );
             match kind.as_str() {
                 "scope_extension" => {
+                    let value = value.context("missing scope extension receipt")?;
                     let Extension { anchor, contracts } = serde_json::from_value(value)?;
                     replay.add_scope(&anchor, contracts)?;
                 }
@@ -269,10 +277,6 @@ impl Replay {
                 price: fill.price,
                 fill: share,
             });
-            ensure!(
-                moves.len() <= 250_000,
-                "native attribution movement budget exceeded"
-            );
             Ok(true)
         })?;
         ensure!(start >= self.anchor.snapshot_us, "所选起点早于策略归因快照");
@@ -775,7 +779,8 @@ mod tests {
             netting::Portfolio::initialize("account", &request, &ledger, anchor).unwrap();
         let receipt = serde_json::to_value(&portfolio).unwrap();
         let replay =
-            Replay::from_receipts(portfolio, vec![(0, "initialize".into(), receipt)]).unwrap();
+            Replay::from_receipts(portfolio, vec![(0, "initialize".into(), Some(receipt))])
+                .unwrap();
         (db, source, replay)
     }
 
@@ -900,22 +905,18 @@ mod tests {
         let (retired, retire) = stopped
             .retire(&change(&stopped, "drop"), &cut, BASE + 6)
             .unwrap();
+        // As loaded: only the anchor carries its receipt; roster events are
+        // revisions only, and an unloaded receipt still proves continuity.
+        assert_eq!(stop.revision, 1);
+        assert_eq!(retire.revision, 2);
         let receipts = vec![
             (
                 0,
                 "initialize".into(),
-                serde_json::to_value(&portfolio).unwrap(),
+                Some(serde_json::to_value(&portfolio).unwrap()),
             ),
-            (
-                1,
-                "strategy_stop".into(),
-                serde_json::to_value(&stop).unwrap(),
-            ),
-            (
-                2,
-                "strategy_retire".into(),
-                serde_json::to_value(&retire).unwrap(),
-            ),
+            (1, "strategy_stop".into(), None),
+            (2, "strategy_retire".into(), None),
         ];
         let mut replay = Replay::from_receipts(retired.clone(), receipts.clone()).unwrap();
         assert!(replay.members.contains("beta"));
@@ -939,6 +940,13 @@ mod tests {
             .map(|mv| (mv.strategy.as_str(), mv.lots))
             .collect();
         assert_eq!(moves, vec![("alpha", 1), ("beta", -1)]);
+        // A missing revision or an unloaded scope receipt is never skipped.
+        let mut gap = receipts.clone();
+        gap.remove(1);
+        assert!(Replay::from_receipts(retired.clone(), gap).is_err());
+        let mut scope = receipts.clone();
+        scope[1] = (1, "scope_extension".into(), None);
+        assert!(Replay::from_receipts(retired.clone(), scope).is_err());
         // Without the retired set, beta's anchor row and fills are unregistered.
         let mut forgotten = retired;
         forgotten.retired.clear();

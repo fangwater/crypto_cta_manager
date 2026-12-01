@@ -29,6 +29,7 @@ Exec 执行库只有两个追加型列族，key 为 20 位零填充的 UTC 微�
 - Exec（ctp-trader / 易达）对每个原生合约维护 `策略 → 手数`，按 mid 内部对冲相反缺口、只按净额下单，并把成交份额和对冲腿写入 `cn_uniform_orders`。某策略在某合约的有符号手数 = 该策略 `amount_update > 0` 记录的买入减卖出之和。
 - 锚点是一个 `cn_uniform_orders` 切点：`{source_id, snapshot_us, orders_key, store_id, note}`，`orders_key` 为请求时该列族的最后 key。Manager 的 `Portfolio.positions / account` 是切点时的分配（含 `__unallocated__`），之后不再由 Manager 改写。初始化、rebase 时具名策略手数必须等于折叠到切点的 Exec 记录；`__unallocated__` 与参考价由配置者给出（rebase 用切点分钟收盘价）。Manager 不再核对柜台事实持仓或未结委托。
 - 策略 NAV 从锚点出发，按 key 顺序回放切点之后的成交份额（价格 × 手数 × 合约乘数，手续费取份额自身的 CNY 手续费，缺失时按账户费率估算）与对冲腿（同价、零费用）。名单外策略、其他执行库世代或切点不存在时拒绝出报告；已删除（`retired`）的策略仍算名单内，其锚点行与历史成交照常回放。
+- 回放只读取 `initialize` 与 `scope_extension` 的收据；目标批次和停止、恢复、删除事件不移动持仓，只读其 revision 核对历史连续。参考净值只读取收据中的 `net_targets`。2026-12-01 起取消基线后 20,000 个 revision、窗口内 20,000 个批次及 25 万条移动／目标变更的上限：此前每次策略 NAV 都要解析约 105 MB 收据（4385 条 × 24 KB），按每个交易日约 1100 个 revision 计，约 12-18 就会触发上限而无法出报告。
 - 切换到新执行库时，Exec 账本为空：期初持仓全部记为 `__unallocated__`，此后 Exec 的内部对冲按 mid 把它转给各策略。
 
 ## 接口

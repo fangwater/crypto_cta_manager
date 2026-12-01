@@ -96,8 +96,9 @@ pub struct Feed {
     settings: Settings,
     channel: Channel,
     fingerprint: String,
+    /// Backend fetch concurrency. Further requests wait here in order instead
+    /// of failing, so concurrent NAV views never turn a report unavailable.
     permits: Semaphore,
-    admission: Semaphore,
     locks: Mutex<MarketLocks>,
     multipliers: Mutex<BTreeMap<String, (Instant, Option<f64>)>>,
     requests: AtomicU64,
@@ -119,7 +120,6 @@ impl Feed {
             settings,
             channel,
             permits: Semaphore::new(MAX_REQUESTS),
-            admission: Semaphore::new(64),
             locks: Mutex::default(),
             multipliers: Mutex::default(),
             requests: AtomicU64::new(0),
@@ -169,10 +169,6 @@ impl Feed {
             start_us > 0 && start_us <= end_us && end_us - start_us <= 31 * 86400 * 1_000_000i64,
             "NAV price window must be ordered and at most 31 days"
         );
-        let _admission = self
-            .admission
-            .try_acquire()
-            .context("native market query capacity exhausted")?;
         let _permit = self.permits.acquire().await?;
         let mut client = CnFuturesMarketClient::new(self.channel.clone())
             .max_decoding_message_size(8 * 1024 * 1024);
@@ -422,10 +418,6 @@ impl Feed {
     ) -> Result<MarketDay> {
         super::validate_market(&format!("{venue}:{symbol}"))?;
         reference::valid_day(day)?;
-        let _admission = self
-            .admission
-            .try_acquire()
-            .context("native market query capacity exhausted")?;
         let lock = self.market_lock(venue, symbol, day)?;
         let _guard = lock.lock().await;
         let path = self.cache_path(venue, symbol, day)?;
@@ -480,10 +472,6 @@ impl Feed {
             (0..=now_us).contains(&receipt_us),
             "invalid factual fill receipt time"
         );
-        let _admission = self
-            .admission
-            .try_acquire()
-            .context("native market query capacity exhausted")?;
         let lock = self.market_lock(venue, symbol, day)?;
         let _guard = lock.lock().await;
         let key = format!("{venue}:{symbol}:{day}");
