@@ -358,9 +358,13 @@ async fn holdings(s: &Service, id: &str, sample: &Sample) -> Option<Holdings> {
         return Some(previous.clone());
     }
     let read = anchor.clone();
+    let histories = s.histories.clone();
     let (fills, rows) = with_nav_source(s, id, move |source, db, through| {
         anyhow::ensure!(through >= cut.at_us, "执行记录覆盖已变更");
-        let fills = nav::source::fills(source, db, &read, cut.at_us)?;
+        let mut fills = nav::source::fills(source, db, &read, cut.at_us)?;
+        if let Some(history) = histories.get(&read.source_id).filter(|h| h.matches(&read)) {
+            history.replay(&read, &mut fills, read.snapshot_us, cut.at_us)?;
+        }
         let rows = nav::inventory(&read, &fills, cut.at_us)?;
         Ok((fills, rows))
     })
@@ -1011,7 +1015,7 @@ pub(super) async fn dashboard(
             "initial_position_snapshot_ts_us": first_anchor_us,
             "initial_position_count": opening.map(|anchor| anchor.positions.len()),
             "order_event_count": observed.map(|snapshot| snapshot.total_orders),
-            "fill_count": observed.map(|snapshot| snapshot.total_fills + history.map_or(0, |h| h.fills.len())),
+            "fill_count": observed.map(|snapshot| snapshot.total_fills + history.filter(|h| !h.restored_to_execution_store).map_or(0, |h| h.fills.len())),
             "volume_quote": fees.map(|f| f.volume_cny),
             "unknown_liquidity_fill_count": fees.map(|f| f.fill_count),
             "unknown_liquidity_volume_quote": fees.map(|f| f.volume_cny),

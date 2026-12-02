@@ -6,6 +6,8 @@ use std::path::Path;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct History {
+    #[serde(default)]
+    pub restored_to_execution_store: bool,
     pub opening: Anchor,
     pub successor: Anchor,
     pub fills: Vec<Fill>,
@@ -31,22 +33,58 @@ impl History {
         self.successor == *anchor
     }
 
-    /// Both inputs have already passed their own generation's record-key cut.
-    pub fn prepend(&self, successor: &Anchor, fills: &mut Vec<Fill>, end: i64) -> Result<Anchor> {
+    /// The migrated prefix precedes the successor's opening inventory. Once
+    /// restored, use its actual RocksDB rows and verify them against the manifest.
+    pub fn replay(
+        &self,
+        successor: &Anchor,
+        fills: &mut Vec<Fill>,
+        start: i64,
+        end: i64,
+    ) -> Result<Anchor> {
+        ensure!(self.matches(successor), "historical NAV successor changed");
+        let expected = &self.fills[..self.fills.partition_point(|f| f.received_us <= end)];
+        let pre = fills.partition_point(|f| f.received_us < successor.snapshot_us);
         ensure!(
-            self.matches(successor)
-                && fills.iter().all(|f| f.source_id == successor.source_id
+            fills[pre..]
+                .iter()
+                .all(|f| f.source_id == successor.source_id
                     && f.key_us > successor.trades_key
                     && f.received_us >= successor.snapshot_us
                     && f.trading_day >= successor.trading_day),
             "historical and live fills overlap or belong to a different cut"
         );
-        fills.extend(
-            self.fills
-                .iter()
-                .take_while(|f| f.received_us <= end)
-                .cloned(),
-        );
+        if self.restored_to_execution_store {
+            ensure!(pre == expected.len(), "restored trade prefix is incomplete");
+            for (actual, old) in fills[..pre].iter_mut().zip(expected) {
+                ensure!(
+                    actual.source_id == old.source_id
+                        && actual.key_us == old.key_us
+                        && actual.received_us == old.received_us
+                        && actual.trading_day == old.trading_day
+                        && actual.venue == old.venue
+                        && actual.symbol == old.symbol
+                        && actual.trade_id == old.trade_id
+                        && actual.side == old.side
+                        && actual.offset == old.offset
+                        && actual.lots == old.lots
+                        && actual.price == old.price,
+                    "restored trade conflicts with verified history"
+                );
+                // The historical rate remains the independent comparison even
+                // when the restored execution row already carries the settled fee.
+                actual.archived_fee_rate.clone_from(&old.archived_fee_rate);
+            }
+        } else {
+            ensure!(pre == 0, "unexpected trade before the successor cut");
+        }
+        if start >= successor.snapshot_us {
+            fills.drain(..pre);
+            return Ok(successor.clone());
+        }
+        if !self.restored_to_execution_store {
+            fills.extend_from_slice(expected);
+        }
         let mut opening = self.opening.clone();
         opening.trades_key = 0;
         Ok(opening)

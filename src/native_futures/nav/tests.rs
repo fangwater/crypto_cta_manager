@@ -620,7 +620,8 @@ fn archived_fills_reconcile_the_cut_and_keep_estimated_fees_in_their_window() {
         per_lot: 2.0,
         notional_rate: 0.001,
     });
-    let history = history::History {
+    let mut history = history::History {
+        restored_to_execution_store: false,
         opening: open,
         successor: live.clone(),
         fills: vec![fill(3, Side::Buy, Offset::Open, 2, 105.0, at()), closed],
@@ -636,7 +637,7 @@ fn archived_fills_reconcile_the_cut_and_keep_estimated_fees_in_their_window() {
     );
     let mut combined = vec![current.clone()];
     let replay = history
-        .prepend(&live, &mut combined, at() + 180_000_000)
+        .replay(&live, &mut combined, at(), at() + 180_000_000)
         .unwrap();
     let whole = report(&replay, &combined, &prices(), &BTreeMap::new()).unwrap();
     assert_eq!(whole.fees.fill_count, 3);
@@ -655,9 +656,35 @@ fn archived_fills_reconcile_the_cut_and_keep_estimated_fees_in_their_window() {
     assert_eq!(later.fees.estimated_count, 0);
     near(later.summary.unwrap().nav_after_fees_cny.unwrap(), 30.0);
     let mut prefix = vec![];
-    history.prepend(&live, &mut prefix, at()).unwrap();
+    history.replay(&live, &mut prefix, at(), at()).unwrap();
     assert_eq!(prefix.len(), 1);
-    assert!(history.prepend(&live, &mut prefix, at()).is_err());
+    assert!(history.replay(&live, &mut prefix, at(), at()).is_err());
+    history.restored_to_execution_store = true;
+    let mut stored = history.fills.clone();
+    stored[1].commission_cny = Some(3.0);
+    stored[1].archived_fee_rate = None;
+    history
+        .replay(&live, &mut stored, at(), live.snapshot_us)
+        .unwrap();
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[1].commission_cny, Some(3.0));
+    assert_eq!(stored[1].archived_fee_rate.as_ref().unwrap().per_lot, 2.0);
+    history
+        .replay(&live, &mut stored, live.snapshot_us, live.snapshot_us)
+        .unwrap();
+    assert!(stored.is_empty());
+    assert!(
+        history
+            .replay(&live, &mut stored, at(), live.snapshot_us)
+            .is_err()
+    );
+    let mut wrong = history.fills.clone();
+    wrong[0].price += 1.;
+    assert!(
+        history
+            .replay(&live, &mut wrong, at(), live.snapshot_us)
+            .is_err()
+    );
     live.positions[0].today = 0;
     live.positions[0].yesterday = 1;
     assert!(!history.matches(&live));

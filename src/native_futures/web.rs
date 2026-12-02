@@ -904,11 +904,12 @@ async fn account_nav_report(
     } else {
         (end, &[][..], false, None)
     };
-    let replay_anchor = if start < anchor.snapshot_us {
-        s.account_history(&anchor)
-            .context("historical NAV successor changed")?
-            .prepend(&anchor, &mut fills, end)?
+    let replay_anchor = if let Some(history) = s.account_history(&anchor) {
+        history.replay(&anchor, &mut fills, start, end)?
     } else {
+        (start >= anchor.snapshot_us)
+            .then_some(())
+            .context("historical NAV successor changed")?;
         anchor
     };
     let unavailable = |reason| {
