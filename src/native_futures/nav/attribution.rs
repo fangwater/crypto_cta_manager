@@ -44,8 +44,9 @@ pub(crate) struct Replay {
     /// contract Exec attributes is replayed from the anchor and valued with its
     /// market-data multiplier.
     markets: BTreeMap<Market, Scope>,
-    /// Contracts Exec attributed after the anchor, through the read window.
-    traded: BTreeSet<Market>,
+    /// First attributed record after the anchor for each contract, including
+    /// unselected contracts used by the browser's symbol picker.
+    traded: BTreeMap<Market, i64>,
     positions: BTreeMap<PositionKey, netting::Position>,
     moves: Vec<Move>,
     members: BTreeSet<String>,
@@ -118,7 +119,7 @@ impl Replay {
         let mut replay = Self {
             anchor: initial.anchor,
             markets: BTreeMap::new(),
-            traded: BTreeSet::new(),
+            traded: BTreeMap::new(),
             positions: BTreeMap::new(),
             moves: vec![],
             // Retired members keep their anchor rows and historical records.
@@ -223,7 +224,7 @@ impl Replay {
             }
         }
         let mut moves = Vec::new();
-        let mut traded = BTreeSet::new();
+        let mut traded = BTreeMap::new();
         let global = self.anchor.orders_key;
         records::scan(db, ORDERS, self.anchor.orders_key, |key, value| {
             let at = records::key_us(key)?;
@@ -241,7 +242,7 @@ impl Replay {
             if at <= cut {
                 return Ok(true);
             }
-            traded.insert(market.clone());
+            traded.entry(market.clone()).or_insert(at);
             if !wanted(&market, symbols) {
                 return Ok(true);
             }
@@ -299,25 +300,28 @@ impl Replay {
             .filter(|(_, scope)| scope.anchor.snapshot_us <= end)
             .map(|(key, _)| key.clone())
             .chain(self.positions.keys().map(|(_, key)| key.clone()))
-            .chain(self.traded.iter().cloned())
+            .chain(
+                self.traded
+                    .iter()
+                    .filter(|(_, at)| **at <= end)
+                    .map(|(key, _)| key.clone()),
+            )
             .collect()
     }
 
-    pub(crate) async fn timeline(
-        self,
+    pub(crate) async fn price_window(
+        &mut self,
         market: Option<&market_data::Feed>,
-        reference: Option<&reference_data::Feed>,
-        query: service::Query<'_>,
-    ) -> Result<StrategyReport> {
-        let available = self.available(query.end_us);
-        let selected = select_markets(&available, query.symbols)?;
+        start: i64,
+        end: i64,
+    ) -> Result<(BTreeMap<Market, MarketPrices>, i64)> {
         let active: BTreeSet<_> = self
             .positions
             .keys()
             .map(|(_, market)| market.clone())
             .chain(self.moves.iter().map(|mv| mv.market.clone()))
             .collect();
-        let prices = service::prices(market, &active, query.start_us, query.end_us).await?;
+        let prices = service::prices(market, &active, start, end).await?;
         for (key, price) in &prices {
             ensure!(
                 self.markets
@@ -326,19 +330,33 @@ impl Replay {
                 "策略归因乘数与合约行情冲突"
             );
         }
+        let end = self.restrict_to_prices(&prices, end);
+        Ok((prices, end))
+    }
+
+    fn restrict_to_prices(&mut self, prices: &BTreeMap<Market, MarketPrices>, end: i64) -> i64 {
+        let covered = service::covered_end(prices, end);
+        self.moves
+            .truncate(self.moves.partition_point(|mv| mv.at <= covered));
+        covered
+    }
+
+    pub(crate) async fn timeline(
+        self,
+        prices: BTreeMap<Market, MarketPrices>,
+        reference: Option<&reference_data::Feed>,
+        query: service::Query<'_>,
+    ) -> Result<StrategyReport> {
+        let available = self.available(query.end_us);
+        let selected = select_markets(&available, query.symbols)?;
         let mut rates = BTreeMap::new();
         if let Some(feed) = reference {
             // Every traded contract: the rate model is shown beside actual fees.
-            let traded: Vec<_> = active
-                .into_iter()
-                .filter(|(venue, symbol)| {
-                    self.moves.iter().any(|mv| {
-                        &mv.market.0 == venue
-                            && &mv.market.1 == symbol
-                            && mv.at >= query.start_us
-                            && mv.fill.is_some()
-                    })
-                })
+            let traded: BTreeSet<_> = self
+                .moves
+                .iter()
+                .filter(|mv| mv.at >= query.start_us && mv.fill.is_some())
+                .map(|mv| mv.market.clone())
                 .collect();
             let rows = futures_util::future::join_all(traded.iter().map(|(venue, symbol)| {
                 feed.history(
@@ -415,7 +433,11 @@ fn frame(
             let feed = &prices[market];
             let mark = match marks.entry(market) {
                 std::collections::btree_map::Entry::Occupied(slot) => *slot.get(),
-                std::collections::btree_map::Entry::Vacant(slot) => *slot.insert(feed.mark(at)?),
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    *slot.insert(feed.mark(at).with_context(|| {
+                        format!("strategy NAV minute for {} at {at}", market_name(market))
+                    })?)
+                }
             };
             values.floating = position.valued(mark, feed.multiplier)?.floating_cny;
             let lots = result.quantities.entry(market.clone()).or_default();
@@ -958,6 +980,68 @@ mod tests {
         let mut forgotten = retired;
         forgotten.retired.clear();
         assert!(Replay::from_receipts(forgotten, receipts).is_err());
+    }
+
+    #[test]
+    fn strategy_valuation_keeps_only_moves_and_contracts_through_the_price_cut() {
+        let temp = tempfile::tempdir().unwrap();
+        let (db, source, mut replay) = fixture(temp.path(), |_| {});
+        let cut = BASE + MINUTE_US;
+        let requested = cut + MINUTE_US;
+        let late_market = "SHFE:ao2702";
+        for (at, market, name) in [(cut, M, "alpha"), (cut + 1, late_market, "beta")] {
+            let order = fixture::Order::new(
+                market,
+                DAY,
+                "ctp:1:2",
+                name,
+                Side::Buy,
+                Offset::Open,
+                1,
+                101.,
+            );
+            fixture::put_order(
+                &db,
+                at,
+                &order.share(&fill(name), name, 1, Some(2.), fixture::FILLED, at),
+            );
+        }
+        replay
+            .read_records(&source, &db, BASE, requested, &[])
+            .unwrap();
+        assert_eq!(replay.available(requested).len(), 2);
+        let key = market_key(M).unwrap();
+        let prices = BTreeMap::from([(
+            key.clone(),
+            MarketPrices {
+                multiplier: 10.,
+                closes: BTreeMap::from([(cut, 101.)]),
+                covered_through_us: Some(cut),
+                ..Default::default()
+            },
+        )]);
+        let end = replay.restrict_to_prices(&prices, requested);
+        assert_eq!(end, cut);
+        assert_eq!(replay.fee_shares().count(), 1);
+        let available = replay.available(end);
+        assert_eq!(available, BTreeSet::from([key]));
+        let result = replay
+            .build(
+                &prices,
+                &BTreeMap::new(),
+                &available,
+                &available,
+                (BASE, end, requested, 80, true, None),
+            )
+            .unwrap();
+        assert_eq!(result.report.end_us, cut);
+        assert_eq!(result.report.source_through_us, Some(requested));
+        assert_eq!(result.report.points.last().unwrap().timestamp_us, cut);
+        assert_eq!(result.report.fees.actual_count, 1);
+        assert_eq!(result.report.markets[0].long_lots, 1);
+        assert_eq!(result.strategies.len(), 1);
+        assert_eq!(result.strategies[0].name, "alpha");
+        assert_eq!(result.strategies[0].summary.nav_after_fees_cny, Some(-2.));
     }
 
     #[test]

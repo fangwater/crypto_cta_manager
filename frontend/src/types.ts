@@ -418,6 +418,8 @@ export interface NavTimelineReport {
   earliest_start_ts_us: number
   start_ts_us: number
   end_ts_us: number
+  requested_end_ts_us?: number
+  source_through_ts_us?: number
   selected_source_ids: string[]
   available_symbols: string[]
   selected_symbols: string[]

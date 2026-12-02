@@ -126,6 +126,7 @@ pub(super) async fn strategy(
         return Err(forbidden());
     }
     let revision = ledger.revision;
+    let anchor_us = ledger.anchor.snapshot_us;
     if ledger.baseline_revision > 0 {
         query.restrict_to_baseline(ledger.anchor.snapshot_us)?;
     }
@@ -153,10 +154,27 @@ pub(super) async fn strategy(
         Ok((replay, effective_end, through))
     })
     .await?;
-    let (mut replay, effective_end, through) = cut.map_err(|error| {
+    let (mut replay, execution_end, through) = cut.map_err(|error| {
         tracing::warn!(source_id=id,error=?error,"native strategy NAV evidence cut unavailable");
         unavailable("策略归因或执行证据未覆盖所选区间；请核对归因快照、未归因成交和同步进度")
     })?;
+    let (prices, effective_end) = replay
+        .price_window(s.market_data.as_deref(), start, execution_end)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                source_id = id,
+                ?error,
+                "native strategy NAV minute query unavailable"
+            );
+            unavailable("无法读取策略合约的分钟行情，请检查行情服务")
+        })?;
+    if effective_end < start {
+        return Ok((StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+            "code": "nav_pricing_unavailable", "error": "分钟行情尚未覆盖所选起点，正在等待已完成分钟",
+            "loading": true, "available_from_us": anchor_us, "covered_through_us": effective_end,
+        }))).into_response());
+    }
     let receipts = super::super::settlement::reconcile_fees(
         &s,
         id,
@@ -176,7 +194,7 @@ pub(super) async fn strategy(
     })?;
     let mut result = replay
         .timeline(
-            s.market_data.as_deref(),
+            prices,
             s.reference_service.as_deref(),
             nav::service::Query {
                 start_us: start,

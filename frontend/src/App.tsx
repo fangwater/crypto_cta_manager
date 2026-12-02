@@ -203,6 +203,11 @@ function initialScope() {
   return readSourceId()
 }
 
+function awaitingMinutePrices(report: TimelineSnapshot['report']) {
+  return report.requested_end_ts_us != null && report.source_through_ts_us != null
+    && report.end_ts_us < Math.min(report.requested_end_ts_us, report.source_through_ts_us)
+}
+
 function defaultPnlMode(dashboard: DashboardSnapshot, sourceId: string): PnlMode {
   const account = dashboard.accounts?.find((item) => item.source_id === sourceId)
   return account?.account_pnl_only || usesActualFunding(account?.funding)
@@ -449,7 +454,7 @@ function NavPage() {
     }
     const load = async () => {
       try {
-        const paired = pairedWindow && !factual
+        const paired = pairedWindow && (!factual || native)
         const next = await loadTimeline({ ...request, includeTheoretical: paired })
         if (controller.signal.aborted || adjustRange(next.theoretical)) return
         factual = next
@@ -471,6 +476,7 @@ function NavPage() {
           else void loadOverlay()
         }
         if (next.estimated_funding?.loading) fundingRetry = window.setTimeout(() => void load(), 10_000)
+        else if (native && awaitingMinutePrices(next.report)) fundingRetry = window.setTimeout(() => void load(), 60_000)
       } catch (reason) {
         if (controller.signal.aborted) return
         if (reason instanceof ApiError && reason.historyLoading) {
@@ -481,7 +487,7 @@ function NavPage() {
         }
         if (reason instanceof ApiError && reason.navPricing) {
           setNavPricingLoading(reason.navPricing.loading)
-          const nextStart = retainedQuickRangeStartMs(activeRange, startMs, endMs,
+          const nextStart = native && reason.navPricing.loading ? startMs : retainedQuickRangeStartMs(activeRange, startMs, endMs,
             reason.navPricing.availableFromUs, 300)
           if (nextStart !== startMs) {
             setRetainedRangeAdjusted(true)
@@ -841,6 +847,9 @@ function NavPage() {
           </div>
         </section>
 
+        {native && timeline && awaitingMinutePrices(timeline.report) && (
+          <p className="chart-notice" role="status">净值已计算至 {timestampUs(timeline.report.end_ts_us)}，后续分钟行情尚待确认。页面每分钟复核一次。</p>
+        )}
         {retainedRangeAdjusted && startMs != null && (
           <div className="chart-notice" role="status">
             30D 已按当前可查询范围对齐，实际与理论净值均从 {timestampUs(startMs * 1_000)} 计算。
