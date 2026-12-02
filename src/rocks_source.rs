@@ -163,6 +163,15 @@ pub fn read_latest_column_families(
     if limit == 0 {
         return Ok(BTreeMap::new());
     }
+    with_read_only_source(path, |db| {
+        latest_column_families(db, requested_column_families, limit)
+    })
+}
+
+pub(crate) fn with_read_only_source<T>(
+    path: &Path,
+    scan: impl FnOnce(&DB) -> Result<T>,
+) -> Result<T> {
     if !path.is_dir() {
         bail!("RocksDB path is not a directory: {}", path.display());
     }
@@ -170,16 +179,21 @@ pub fn read_latest_column_families(
     let options = read_only_options();
     let column_families = DB::list_cf(&options, path)
         .with_context(|| format!("failed to list column families in {}", path.display()))?;
-    let db = DB::open_cf_for_read_only(&options, path, column_families.clone(), false)
+    let db = DB::open_cf_for_read_only(&options, path, column_families, false)
         .with_context(|| format!("failed to open RocksDB {} read-only", path.display()))?;
+    scan(&db)
+}
+
+pub(crate) fn latest_column_families(
+    db: &DB,
+    requested_column_families: &[&str],
+    limit: usize,
+) -> Result<BTreeMap<String, Vec<RawRocksRecord>>> {
     let mut result = BTreeMap::new();
     for requested in requested_column_families {
-        if !column_families.iter().any(|name| name == requested) {
+        let Some(column_family) = db.cf_handle(requested) else {
             continue;
-        }
-        let column_family = db
-            .cf_handle(requested)
-            .with_context(|| format!("{requested} column family disappeared after open"))?;
+        };
         let mut records = Vec::new();
         for item in db.iterator_cf(column_family, IteratorMode::End).take(limit) {
             let (key, value) =

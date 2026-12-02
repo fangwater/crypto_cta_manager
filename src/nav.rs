@@ -2021,6 +2021,10 @@ fn prepare_source_events<E: Into<Arc<NavEvent>>>(
                 source.id
             );
         }
+        anyhow::ensure!(
+            snapshot.opening_restatement.is_none() || source.venue == "binance-futures",
+            "opening account restatement requires Binance USD-M"
+        );
     }
 
     let strategy_snapshot = strategy_snapshot.filter(|strategy_snapshot| {
@@ -2187,7 +2191,7 @@ fn prepare_source_events<E: Into<Arc<NavEvent>>>(
         fill.attribute_initial_position(strategy_snapshot.is_some(), &initial_states);
     }
 
-    let allocations = allocation::resolve(allocations)?
+    let allocations = allocation::resolve_with_opening(allocations, strategy_snapshot)?
         .into_iter()
         .filter(|a| snapshot_ts_us.is_none_or(|ts| a.snapshot_ts_us > ts))
         // Residual legs belong to the strategy-anchor projection. Account-only
@@ -4490,6 +4494,7 @@ mod tests {
         positions: Vec<(&str, &str, f64, f64)>,
     ) -> StrategyPositionSnapshot {
         StrategyPositionSnapshot {
+            opening_restatement: None,
             source_id: source_id.to_string(),
             snapshot_ts_us,
             positions: positions
@@ -6431,6 +6436,7 @@ mod tests {
         let strategies = Arc::new(SourceStrategyPositionSnapshots::from([(
             source_id.into(),
             StrategyPositionSnapshot {
+                opening_restatement: None,
                 source_id: source_id.into(),
                 snapshot_ts_us: 5,
                 positions: vec![StrategySnapshotPosition {

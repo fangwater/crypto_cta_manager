@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { overviewTotal, overviewAlertCount, isExternalOverview, nativeSourceStatus } from '../src/lib/accountOverview.ts'
+import { overviewAmounts, overviewAlerts, isExternalOverview, nativeSourceStatus } from '../src/lib/accountOverview.ts'
+
 import { isNativeFuturesVenue, liveAccountEquity, moneyWithUnit, quoteUnit } from '../src/format.ts'
 
 test('dashboard equity uses the field and currency for the account market', () => {
@@ -31,19 +32,19 @@ test('MM and remote CTA use external status while local CTA keeps its local rule
   const exec = { source_id: 'external:sg:bybit_exec_trade01', account_kind: 'cta', equity: 200, collection_status: 'live' }
   assert.equal(isExternalOverview(mm), true)
   assert.equal(isExternalOverview(exec), true)
-  assert.equal(overviewTotal([mm, exec], 'equity'), 300)
-  assert.equal(overviewTotal([mm, { ...exec, collection_status: 'stale' }], 'equity'), null)
+  assert.deepEqual(overviewAmounts([mm, exec], 'equity'), { value: 300, covered: 2 })
+  assert.deepEqual(overviewAmounts([mm, { ...exec, collection_status: 'stale' }], 'equity'), { value: 100, covered: 1 })
   assert.equal(isExternalOverview({ source_id: 'bybit_exec_trade01', account_kind: 'cta' }), false)
 })
 
 test('filtered totals preserve losses and distinguish missing data from zero', () => {
   const rows = [{ equity: 100, today_profit: 5 }, { equity: 200, today_profit: -9 }]
-  assert.equal(overviewTotal(rows, 'equity'), 300)
-  assert.equal(overviewTotal(rows, 'today_profit'), -4)
-  assert.equal(overviewTotal(rows.slice(1), 'today_profit'), -9)
-  assert.equal(overviewTotal([{ equity: 0 }], 'equity'), 0)
-  assert.equal(overviewTotal([{ equity: 100 }, { equity: null }], 'equity'), null)
-  assert.equal(overviewTotal([{ equity: NaN }], 'equity'), null)
+  assert.deepEqual(overviewAmounts(rows, 'equity'), { value: 300, covered: 2 })
+  assert.deepEqual(overviewAmounts(rows, 'today_profit'), { value: -4, covered: 2 })
+  assert.deepEqual(overviewAmounts(rows.slice(1), 'today_profit'), { value: -9, covered: 1 })
+  assert.deepEqual(overviewAmounts([{ equity: 0 }], 'equity'), { value: 0, covered: 1 })
+  assert.deepEqual(overviewAmounts([{ equity: 100 }, { equity: null }], 'equity'), { value: 100, covered: 1 })
+  assert.deepEqual(overviewAmounts([{ equity: NaN }], 'equity'), { value: null, covered: 0 })
 })
 
 test('previous native fund observations remain visible but cannot enter a current total', () => {
@@ -51,26 +52,26 @@ test('previous native fund observations remain visible but cannot enter a curren
   const zero = { source_id: 'ctp-zero', quote_currency: 'CNY', funds_status: 'live', equity: 0 }
   const old = { ...live, funds_status: 'historical', equity: 200 }
   const usableOnly = { source_id: 'yida', funds_status: 'live', equity: null, usable_cash: 400, sdk_market_value: 700 }
-  assert.equal(overviewTotal([live, zero], 'equity'), 100)
-  assert.equal(overviewTotal([old], 'equity'), null)
-  assert.equal(overviewTotal([live, old], 'equity'), null)
-  assert.equal(overviewTotal([live, usableOnly], 'equity'), null)
+  assert.deepEqual(overviewAmounts([live, zero], 'equity'), { value: 100, covered: 2 })
+  assert.deepEqual(overviewAmounts([old], 'equity'), { value: null, covered: 0 })
+  assert.deepEqual(overviewAmounts([live, old], 'equity'), { value: 100, covered: 1 })
+  assert.deepEqual(overviewAmounts([live, usableOnly], 'equity'), { value: 100, covered: 1 })
 })
 
 test('unknown alert configuration or input does not mean zero alerts', () => {
-  assert.equal(overviewAlertCount([{ leverage_alert: null }], 'leverage_alert'), null)
-  assert.equal(overviewAlertCount([{ timeout_alert: false }, { timeout_alert: true }], 'timeout_alert'), 1)
-  assert.equal(overviewAlertCount([{ timeout_alert: false }], 'timeout_alert'), 0)
+  assert.deepEqual(overviewAlerts([{ leverage_alert: null }], 'leverage_alert'), { value: null, covered: 0 })
+  assert.deepEqual(overviewAlerts([{ timeout_alert: false }, { timeout_alert: true }, { timeout_alert: null }], 'timeout_alert'), { value: 1, covered: 2 })
+  assert.deepEqual(overviewAlerts([{ timeout_alert: false }], 'timeout_alert'), { value: 0, covered: 1 })
 })
 
-test('FR aggregation preserves losses and suppresses stale or unavailable totals', () => {
+test('FR coverage excludes stale or unavailable balances', () => {
   const cta = { equity: 100, today_profit: 5 }
   const fr = { account_kind: 'fr', collection_status: 'live', equity: 200, today_profit: -9 }
-  assert.equal(overviewTotal([cta, fr], 'equity'), 300)
-  assert.equal(overviewTotal([cta, fr], 'today_profit'), -4)
-  assert.equal(overviewTotal([cta, { ...fr, collection_status: 'historical' }], 'equity'), 300)
+  assert.deepEqual(overviewAmounts([cta, fr], 'equity'), { value: 300, covered: 2 })
+  assert.deepEqual(overviewAmounts([cta, fr], 'today_profit'), { value: -4, covered: 2 })
+  assert.deepEqual(overviewAmounts([cta, { ...fr, collection_status: 'historical' }], 'equity'), { value: 300, covered: 2 })
   for (const collection_status of ['stale', 'loading', 'unavailable']) {
-    assert.equal(overviewTotal([cta, { ...fr, collection_status }], 'equity'), null)
-    assert.equal(overviewTotal([cta], 'equity'), 100)
+    assert.deepEqual(overviewAmounts([cta, { ...fr, collection_status }], 'equity'), { value: 100, covered: 1 })
+    assert.deepEqual(overviewAmounts([cta], 'equity'), { value: 100, covered: 1 })
   }
 })

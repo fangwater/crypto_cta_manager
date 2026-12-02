@@ -8,7 +8,7 @@ import { useAccountOverview } from '../hooks/useAccountOverview'
 import { money } from '../format'
 import { routes } from '../lib/routes'
 import { accountVenueLabel } from '../lib/workspace'
-import { overviewAlertCount, overviewTotal, isExternalOverview, nativeSourceStatus, type OverviewRow } from '../lib/accountOverview'
+import { isExternalOverview, nativeSourceStatus, overviewAlerts, overviewAmounts, type OverviewCoverage, type OverviewRow } from '../lib/accountOverview'
 import './workspace.css'
 
 type ValueKey = 'settlement_interest_cny' | 'settlement_fee_rebate_cny' | 'yesterday_equity' | 'equity' | 'today_profit' | 'profit_percent' | 'long_position' | 'short_position' | 'long_leverage' | 'short_leverage' | 'net_position' | 'max_drawdown_15d_percent' | 'margin' | 'margin_percent' | 'date_ms' | 'queried_at_ms'
@@ -80,10 +80,9 @@ export function WorkspacePage() {
     const Icon = active ? sort.descending ? ArrowDown : ArrowUp : ArrowDownUp
     return <th scope="col" key={key} className={sideClass(key)} aria-sort={active ? sort.descending ? 'descending' : 'ascending' : 'none'}><button type="button" className="overview-sort" onClick={() => setSort({ key, descending: active ? !sort.descending : key !== 'account' })}>{label}<Icon size={12} /></button></th>
   }
-  const leverageAlerts = data ? overviewAlertCount(rows, 'leverage_alert') : null
-  const timeoutAlerts = data ? overviewAlertCount(rows, 'timeout_alert') : null
-  const externalPending = !accounts.some(isExternalOverview) && data?.external_status?.some(status => status.status !== 'live')
   const externalIssues = data?.external_status?.some(status => status.status !== 'live')
+  const externalPending = !!externalIssues && !accounts.some(isExternalOverview)
+  const coverage = { rows: rows.length, pending: externalPending }
   const currency = rows.length > 0 && rows.every(row => row.quote_currency === 'CNY') ? 'CNY' : ''
   return <AppShell active="workspace" title="CTA 管理平台" subtitle="账户监控总览" icon={LayoutDashboard} wide className="overview-page">
     <section className="overview-toolbar" aria-label="总览筛选与统计">
@@ -95,14 +94,14 @@ export function WorkspacePage() {
       </div>
       <div className="overview-stats" aria-live="polite">
         <Summary label="账户数" value={data ? String(rows.length) : '—'} />
-        <Summary label="总权益" value={number(data && !externalPending ? overviewTotal(rows, 'equity') : null, currency)} title="当前筛选账户的权益合计；有账户缺失或过期数据时不显示不完整合计" />
-        <Summary label="今日总盈利" value={number(data && !externalPending ? overviewTotal(rows, 'today_profit') : null, currency)} title="当前筛选账户的今日盈利合计；CTA 使用权益变化，FR/MM 使用已实现净收益" />
-        <Summary label="杠杆告警" value={leverageAlerts == null ? '—' : String(leverageAlerts)} title={data?.alerts.long_leverage_limit == null || data?.alerts.short_leverage_limit == null ? '尚未提供原页面的杠杆告警阈值' : `多头 > ${data.alerts.long_leverage_limit}，空头 > ${data.alerts.short_leverage_limit}`} warn={!!leverageAlerts} />
-        <Summary label="超时告警" value={timeoutAlerts == null ? '—' : String(timeoutAlerts)} title={data?.alerts.timeout_secs == null ? '尚未提供原页面的超时告警阈值' : `权益数据超过 ${data.alerts.timeout_secs} 秒未更新`} warn={!!timeoutAlerts} />
+        <CoverageSummary {...coverage} label="总权益" partialLabel="权益小计" metric={data ? overviewAmounts(rows, 'equity') : null} format={value => number(value, currency)} title="当前筛选账户中有有效权益的账户合计" />
+        <CoverageSummary {...coverage} label="今日总盈利" partialLabel="今日盈利小计" metric={data ? overviewAmounts(rows, 'today_profit') : null} format={value => number(value, currency)} title="CTA 使用权益变化，FR/MM 使用已实现净收益" />
+        <CoverageSummary {...coverage} label="杠杆告警" partialLabel="已确认杠杆告警" metric={data ? overviewAlerts(rows, 'leverage_alert') : null} title={data?.alerts.long_leverage_limit == null || data?.alerts.short_leverage_limit == null ? '尚未提供杠杆告警阈值' : `多头 > ${data.alerts.long_leverage_limit}，空头 > ${data.alerts.short_leverage_limit}`} alert />
+        <CoverageSummary {...coverage} label="超时告警" partialLabel="已确认超时告警" metric={data ? overviewAlerts(rows, 'timeout_alert') : null} title={data?.alerts.timeout_secs == null ? '尚未提供超时告警阈值' : `权益数据超过 ${data.alerts.timeout_secs} 秒未更新`} alert />
       </div>
     </section>
     {error && <Alert tone="error" className="mb-4">更新失败：{error}。{data ? '当前保留上次数据。' : '请刷新重试。'}</Alert>}
-    {externalIssues && <Alert tone="warning" className="mb-4">外部账户正在同步或数据已过期。已有数据继续展示；含缺失或过期账户的汇总暂不显示。</Alert>}
+    {externalIssues && <Alert tone="warning" className="mb-4">外部账户正在同步或数据已过期。顶部小计仅计入有有效数据的账户。</Alert>}
     {rows.some(row => row.account_kind === 'fr' || row.account_kind === 'mm') && <p className="mb-4 text-sm text-muted">FR/MM 今日盈利 = 已实现交易盈亏 + 实际资金费 − 手续费 − 借贷利息，约每 5 分钟更新。{rows.some(row => row.account_kind === 'fr') && 'FR 减仓留下的单腿盈亏，按数量计入两腿平仓或恢复对冲的当天。'}权益及权益回撤反映账户净值。</p>}
     <section className="overview-panel" aria-labelledby="overview-table-title">
       <div className="overview-table-toolbar">
@@ -128,8 +127,24 @@ export function WorkspacePage() {
   </AppShell>
 }
 
-function Summary({ label, value, title, warn }: { label: string; value: string; title?: string; warn?: boolean }) {
-  return <div className={`overview-stat ${warn ? 'warn' : ''}`} title={title}><p>{label}</p><strong>{value}</strong></div>
+function Summary({ label, value, title, note, warn }: { label: string; value: string; title?: string; note?: string; warn?: boolean }) {
+  return <div className={`overview-stat ${warn ? 'warn' : ''}`} title={title}><p>{label}</p><strong>{value}</strong>{note && <small>{note}</small>}</div>
+}
+
+function CoverageSummary({ label, partialLabel, metric, rows, pending, format = String, title, alert }: {
+  label: string
+  partialLabel: string
+  metric: OverviewCoverage | null
+  rows: number
+  pending: boolean
+  format?: (value: number) => string
+  title: string
+  alert?: boolean
+}) {
+  const incomplete = metric != null && (metric.covered < rows || pending)
+  const note = incomplete ? `${metric.covered}/${rows} 个账户${pending ? ' · 外部数据待同步' : ''}` : undefined
+  const value = metric?.value
+  return <Summary label={incomplete && value != null ? partialLabel : label} value={value == null ? '—' : format(value)} title={title} note={note} warn={!!alert && (value ?? 0) > 0} />
 }
 
 function AccountRow({ row, index, columns, dated }: { row: OverviewRow; index: number; columns: Column[]; dated: boolean }) {

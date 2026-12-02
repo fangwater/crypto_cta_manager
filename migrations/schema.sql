@@ -469,6 +469,17 @@ CREATE TABLE cta_strategy_allocation_snapshots (
     PRIMARY KEY (source_id, snapshot_ts_us)
 );
 
+CREATE TABLE cta_strategy_opening_restatements (
+    source_id text NOT NULL,
+    snapshot_ts_us bigint NOT NULL,
+    restatement jsonb NOT NULL CHECK (jsonb_typeof(restatement) = 'object'),
+    note text NOT NULL CHECK (length(note) > 0),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (source_id, snapshot_ts_us),
+    FOREIGN KEY (source_id, snapshot_ts_us)
+        REFERENCES cta_strategy_position_snapshots(source_id, snapshot_ts_us)
+);
+
 -- Native CN gross-position anchors, independent from Crypto signed snapshots.
 CREATE TABLE cn_futures_nav_snapshots (
     source_id text NOT NULL REFERENCES cta_order_sources(source_id),

@@ -49,7 +49,6 @@ export interface AccountOverview {
   external_status?: Array<{ provider_id: string; status: string; last_success_ms: number | null }>
 }
 
-// A partial sum would look like a factual total. Keep an incomplete total unknown.
 export function isExternalOverview(row: OverviewRow) {
   return row.source_id?.startsWith('external:') || row.account_kind === 'fr' || row.account_kind === 'mm'
 }
@@ -72,14 +71,31 @@ export function nativeSourceStatus(source: SourceSyncState) {
   return { ...sync, title }
 }
 
-export function overviewTotal(rows: OverviewRow[], key: 'equity' | 'today_profit') {
-  if (rows.some(row => row[key] == null || !Number.isFinite(row[key])
-    || row.funds_status === 'historical'
-    || isExternalOverview(row) && !['live', 'historical'].includes(row.collection_status ?? ''))) return null
-  return rows.reduce((sum, row) => sum + row[key]!, 0)
+export interface OverviewCoverage {
+  value: number | null
+  covered: number
 }
 
-export function overviewAlertCount(rows: OverviewRow[], key: 'leverage_alert' | 'timeout_alert') {
-  if (rows.some(row => row[key] == null)) return null
-  return rows.filter(row => row[key]).length
+function summarize(values: (number | null)[]): OverviewCoverage {
+  let sum = 0
+  let covered = 0
+  for (const value of values) {
+    if (value == null) continue
+    sum += value
+    covered += 1
+  }
+  return { value: covered > 0 || values.length === 0 ? sum : null, covered }
+}
+
+export function overviewAmounts(rows: OverviewRow[], key: 'equity' | 'today_profit') {
+  return summarize(rows.map(row => {
+    if (row.funds_status === 'historical') return null
+    if (isExternalOverview(row) && row.collection_status !== 'live' && row.collection_status !== 'historical') return null
+    const value = row[key]
+    return value != null && Number.isFinite(value) ? value : null
+  }))
+}
+
+export function overviewAlerts(rows: OverviewRow[], key: 'leverage_alert' | 'timeout_alert') {
+  return summarize(rows.map(row => row[key] == null ? null : Number(row[key])))
 }

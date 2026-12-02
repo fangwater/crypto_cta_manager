@@ -97,6 +97,50 @@ pub fn resolve(snapshots: &[AllocationSnapshot]) -> Result<Vec<AllocationSnapsho
     Ok(result)
 }
 
+pub(super) fn resolve_with_opening(
+    snapshots: &[AllocationSnapshot],
+    opening: Option<&StrategyPositionSnapshot>,
+) -> Result<Vec<AllocationSnapshot>> {
+    let mut resolved = resolve(snapshots)?;
+    let Some((opening, restatement)) =
+        opening.and_then(|s| s.opening_restatement.as_ref().map(|r| (s, r)))
+    else {
+        return Ok(resolved);
+    };
+    let deltas = opening.opening_deltas();
+    for (ts, fingerprint) in &restatement.allocation_positions_sha256 {
+        let (original, effective) = snapshots
+            .iter()
+            .zip(&mut resolved)
+            .find(|(original, _)| original.snapshot_ts_us == *ts)
+            .context("opening restatement allocation is missing")?;
+        anyhow::ensure!(
+            original.source_id == opening.source_id
+                && positions_fingerprint(original)? == *fingerprint,
+            "opening restatement allocation fingerprint changed"
+        );
+        let mut matched = false;
+        for p in &mut effective.positions {
+            if p.strategy == UNALLOCATED_STRATEGY
+                && let Some(delta) = deltas.get(&(p.symbol.as_str(), p.venue_code))
+                && *delta != 0.0
+            {
+                // This leg is derived from the account balance. A factual
+                // opening difference shifts both ends by the same amount.
+                p.before_qty += delta;
+                p.after_qty += delta;
+                matched = true;
+            }
+        }
+        anyhow::ensure!(
+            matched,
+            "opening restatement allocation has no affected residual"
+        );
+        effective.validate()?;
+    }
+    Ok(resolved)
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AllocationPosition {
     pub strategy: String,
@@ -145,8 +189,8 @@ impl AllocationSnapshot {
         let mut markets = BTreeMap::<(&str, i16), (f64, f64)>::new();
         for p in &self.positions {
             anyhow::ensure!(
-                matches!(p.venue_code, 0 | 1),
-                "allocation supports Binance linear/cash only"
+                matches!(p.venue_code, 0 | 1 | 3),
+                "allocation supports Binance linear/cash and OKX linear only"
             );
             anyhow::ensure!(
                 !p.symbol.is_empty() && p.symbol.trim() == p.symbol,
@@ -381,6 +425,19 @@ impl NavTimelineCache {
             "historical observations must increase"
         );
         let anchored = self.strategy_snapshots.contains_key(source_id);
+        if let Some(restatement) = self
+            .strategy_snapshots
+            .get(source_id)
+            .and_then(|snapshot| snapshot.opening_restatement.as_ref())
+        {
+            anyhow::ensure!(
+                restatement
+                    .allocation_positions_sha256
+                    .last_key_value()
+                    .is_none_or(|(ts, _)| observations[0].snapshot_ts_us > *ts),
+                "historical observation would restate a correction pinned to the opening repair"
+            );
+        }
         let source = self
             .sources
             .get(&(source_id.to_owned(), anchored))
@@ -589,7 +646,99 @@ impl NavTimelineCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::snapshot::{
+        OpeningAccountPosition, SnapshotPosition, StrategyOpeningRestatement,
+        StrategySnapshotPosition,
+    };
     const HOUR: i64 = 3_600_000_000;
+
+    #[test]
+    fn opening_restatement_preserves_named_transfers_and_rebases_residual() {
+        let (config, mut histories, _) = fixture();
+        let mut anchor = StrategyPositionSnapshot {
+            source_id: "alignment".into(),
+            snapshot_ts_us: 1,
+            positions: vec![StrategySnapshotPosition {
+                strategy_name: "alpha".into(),
+                symbol: "BTCUSDT".into(),
+                venue_code: 1,
+                quantity: 5.0,
+                reference_price: 100.0,
+            }],
+            opening_restatement: None,
+        };
+        let leg = |strategy: &str, before_qty, after_qty| AllocationPosition {
+            strategy: strategy.into(),
+            symbol: "BTCUSDT".into(),
+            venue_code: 1,
+            before_qty,
+            after_qty,
+            reference_price: 120.0,
+        };
+        let allocation = AllocationSnapshot {
+            source_id: "alignment".into(),
+            snapshot_ts_us: HOUR,
+            positions: vec![
+                leg("alpha", 7.0, 6.0),
+                leg(UNALLOCATED_STRATEGY, -2.0, -1.0),
+            ],
+            restatements: vec![],
+        };
+        anchor.opening_restatement = Some(StrategyOpeningRestatement {
+            original_snapshot_sha256: anchor.fingerprint().unwrap(),
+            evidence_sha256: "a".repeat(64),
+            positions: vec![
+                OpeningAccountPosition {
+                    symbol: "BTCUSDT".into(),
+                    venue_code: 1,
+                    quantity: 6.0,
+                    reference_price: 100.0,
+                },
+                OpeningAccountPosition {
+                    symbol: "USUALUSDT".into(),
+                    venue_code: 1,
+                    quantity: 321.0,
+                    reference_price: 0.02,
+                },
+            ],
+            allocation_positions_sha256: BTreeMap::from([(
+                HOUR,
+                positions_fingerprint(&allocation).unwrap(),
+            )]),
+        });
+        let resolved =
+            resolve_with_opening(std::slice::from_ref(&allocation), Some(&anchor)).unwrap();
+        assert_eq!(resolved[0].positions[0], allocation.positions[0]);
+        assert_eq!(
+            resolved[0].positions[1],
+            leg(UNALLOCATED_STRATEGY, -1.0, 0.0)
+        );
+        let mut edited = allocation.clone();
+        edited.positions[0].reference_price = 125.0;
+        edited.positions[1].reference_price = 125.0;
+        assert!(resolve_with_opening(&[edited], Some(&anchor)).is_err());
+        histories.get_mut("alignment").unwrap().allocations = Arc::new(vec![allocation]);
+        let cache = NavTimelineCache::build(
+            config,
+            Arc::default(),
+            Arc::new(BTreeMap::from([("alignment".into(), anchor)])),
+            Arc::new(histories),
+        )
+        .unwrap();
+        let audit = cache.allocation_audit("alignment", HOUR + 1).unwrap();
+        assert!(audit.account.contains(&("BTCUSDT".into(), 1, 6.0)));
+        assert!(
+            audit
+                .strategies
+                .contains(&("alpha".into(), "BTCUSDT".into(), 1, 6.0))
+        );
+        assert!(audit.strategies.contains(&(
+            UNALLOCATED_STRATEGY.into(),
+            "USUALUSDT".into(),
+            1,
+            321.0
+        )));
+    }
 
     fn fixture() -> (AppConfig, NavSourceHistories, AllocationSnapshot) {
         let mut config: AppConfig =
@@ -709,6 +858,78 @@ mod tests {
                 false,
             )
             .unwrap()
+    }
+
+    #[test]
+    fn okx_opening_ownership_can_move_to_a_named_strategy() {
+        let (mut config, mut histories, mut correction) = fixture();
+        config.sources[0].venue = "okex-futures".into();
+        for event in histories.get_mut("alignment").unwrap().events.iter_mut() {
+            let event = Arc::make_mut(event);
+            event.venue_code = 3;
+            event.venue = venue_name(3).into();
+        }
+        let opening = PositionSnapshot {
+            source_id: "alignment".into(),
+            snapshot_ts_us: 25,
+            positions: vec![SnapshotPosition {
+                symbol: "BTCUSDT".into(),
+                venue_code: 3,
+                quantity: 2.0,
+                reference_price: Some(110.0),
+            }],
+        };
+        correction.positions = vec![
+            AllocationPosition {
+                strategy: INITIAL_POSITION_STRATEGY.into(),
+                symbol: "BTCUSDT".into(),
+                venue_code: 3,
+                before_qty: 2.0,
+                after_qty: 0.0,
+                reference_price: 120.0,
+            },
+            AllocationPosition {
+                strategy: "beta".into(),
+                symbol: "BTCUSDT".into(),
+                venue_code: 3,
+                before_qty: 0.0,
+                after_qty: 2.0,
+                reference_price: 120.0,
+            },
+        ];
+        let build = |histories| {
+            NavTimelineCache::build(
+                config.clone(),
+                Arc::new(BTreeMap::from([("alignment".into(), opening.clone())])),
+                Arc::default(),
+                Arc::new(histories),
+            )
+            .unwrap()
+        };
+        let original = build(histories.clone());
+        attach(
+            &mut histories,
+            &BTreeMap::from([("alignment".into(), Arc::new(vec![correction]))]),
+        );
+        let corrected = build(histories);
+        let before = query(&original, HOUR + 1, 4 * HOUR);
+        let after = query(&corrected, HOUR + 1, 4 * HOUR);
+        assert_eq!(before.summary, after.summary);
+        assert_eq!(before.symbols, after.symbols);
+        assert_eq!(before.points, after.points);
+        assert!(
+            !after
+                .available_strategies
+                .iter()
+                .any(|s| s == INITIAL_POSITION_STRATEGY)
+        );
+        assert_eq!(
+            corrected
+                .allocation_audit("alignment", HOUR)
+                .unwrap()
+                .account,
+            vec![("BTCUSDT".into(), 3, 2.0)]
+        );
     }
 
     #[test]
@@ -1081,6 +1302,7 @@ mod tests {
         BTreeMap::from([(
             "alignment".into(),
             StrategyPositionSnapshot {
+                opening_restatement: None,
                 source_id: "alignment".into(),
                 snapshot_ts_us: 10,
                 positions: vec![crate::snapshot::StrategySnapshotPosition {

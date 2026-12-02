@@ -6456,6 +6456,7 @@ mod tests {
                         (
                             id.clone(),
                             StrategyPositionSnapshot {
+                                opening_restatement: None,
                                 source_id: id.clone(),
                                 snapshot_ts_us: start - if account_is_newer { 2 } else { 1 },
                                 positions: vec![StrategySnapshotPosition {

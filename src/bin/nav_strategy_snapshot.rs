@@ -174,6 +174,7 @@ async fn main() -> Result<()> {
         }
     } else {
         StrategyPositionSnapshot {
+            opening_restatement: None,
             source_id: args.source,
             snapshot_ts_us: args
                 .snapshot_ts_us
@@ -500,6 +501,7 @@ fn infer_snapshot_from_history(
     }
 
     let snapshot = StrategyPositionSnapshot {
+        opening_restatement: None,
         source_id: source_id.to_string(),
         snapshot_ts_us,
         positions,
@@ -826,6 +828,7 @@ fn snapshot_from_exec_allocation(
         .checked_mul(1_000)
         .context("Exec Viz allocation timestamp overflowed microseconds")?;
     let snapshot = StrategyPositionSnapshot {
+        opening_restatement: None,
         source_id: source_id.to_string(),
         snapshot_ts_us,
         positions,

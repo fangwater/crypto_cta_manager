@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use anyhow::{Result, bail};
-use serde::Serialize;
+use anyhow::{Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PositionSnapshot {
@@ -27,6 +28,26 @@ pub struct StrategyPositionSnapshot {
     pub source_id: String,
     pub snapshot_ts_us: i64,
     pub positions: Vec<StrategySnapshotPosition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opening_restatement: Option<StrategyOpeningRestatement>,
+}
+
+/// A source-bound correction of account inventory at the original anchor.
+/// Strategy ownership and the original snapshot rows remain immutable.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StrategyOpeningRestatement {
+    pub original_snapshot_sha256: String,
+    pub evidence_sha256: String,
+    pub positions: Vec<OpeningAccountPosition>,
+    pub allocation_positions_sha256: BTreeMap<i64, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpeningAccountPosition {
+    pub symbol: String,
+    pub venue_code: i16,
+    pub quantity: f64,
+    pub reference_price: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -115,19 +136,89 @@ impl StrategyPositionSnapshot {
                 );
             }
         }
+        if let Some(restatement) = &self.opening_restatement {
+            ensure!(
+                self.fingerprint()? == restatement.original_snapshot_sha256,
+                "opening strategy snapshot fingerprint changed"
+            );
+            ensure!(
+                valid_hash(&restatement.evidence_sha256)
+                    && restatement
+                        .allocation_positions_sha256
+                        .iter()
+                        .all(|(ts, hash)| { *ts > self.snapshot_ts_us && valid_hash(hash) }),
+                "invalid opening restatement evidence"
+            );
+            ensure!(
+                !restatement.positions.is_empty(),
+                "opening restatement is empty"
+            );
+            let mut keys = HashSet::new();
+            for position in &restatement.positions {
+                ensure!(
+                    position.venue_code == 1
+                        && !position.symbol.trim().is_empty()
+                        && position.quantity.is_finite()
+                        && position.reference_price.is_finite()
+                        && position.reference_price > 0.0,
+                    "invalid Binance linear opening account position"
+                );
+                let key = (position.symbol.as_str(), position.venue_code);
+                ensure!(keys.insert(key), "duplicate opening restatement market");
+                if let Some(mark) = marks.get(&key) {
+                    ensure!(
+                        same_mark(*mark, position.reference_price),
+                        "opening restatement changes an existing reference price"
+                    );
+                }
+            }
+        }
         Ok(())
+    }
+
+    pub fn fingerprint(&self) -> Result<String> {
+        let mut entries: Vec<_> = self.positions.iter().collect();
+        entries.sort_by_key(|p| (&p.strategy_name, &p.symbol, p.venue_code));
+        Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
+            &self.source_id,
+            self.snapshot_ts_us,
+            entries,
+        ))?)))
+    }
+
+    pub(crate) fn opening_deltas(&self) -> BTreeMap<(&str, i16), f64> {
+        let original = self.original_account_positions();
+        self.opening_restatement
+            .iter()
+            .flat_map(|r| &r.positions)
+            .map(|p| {
+                let key = (p.symbol.as_str(), p.venue_code);
+                (key, p.quantity - original.get(&key).map_or(0.0, |q| q.0))
+            })
+            .collect()
+    }
+
+    fn original_account_positions(&self) -> BTreeMap<(&str, i16), (f64, f64)> {
+        let mut positions = BTreeMap::<(&str, i16), (f64, f64)>::new();
+        for position in &self.positions {
+            let entry = positions
+                .entry((&position.symbol, position.venue_code))
+                .or_insert((0.0, position.reference_price));
+            entry.0 += position.quantity;
+        }
+        positions
     }
 
     /// Derive the matching account-level anchor. Strategy entries may offset
     /// each other, so zero-net symbol/venue pairs intentionally disappear.
     pub fn account_snapshot(&self) -> Result<PositionSnapshot> {
         self.validate()?;
-        let mut positions = BTreeMap::<(String, i16), (f64, f64)>::new();
-        for position in &self.positions {
-            let entry = positions
-                .entry((position.symbol.clone(), position.venue_code))
-                .or_insert((0.0, position.reference_price));
-            entry.0 += position.quantity;
+        let mut positions = self.original_account_positions();
+        for position in self.opening_restatement.iter().flat_map(|r| &r.positions) {
+            positions.insert(
+                (&position.symbol, position.venue_code),
+                (position.quantity, position.reference_price),
+            );
         }
         let snapshot = PositionSnapshot {
             source_id: self.source_id.clone(),
@@ -136,7 +227,7 @@ impl StrategyPositionSnapshot {
                 .into_iter()
                 .filter_map(|((symbol, venue_code), (quantity, reference_price))| {
                     (quantity.abs() > 1e-12).then_some(SnapshotPosition {
-                        symbol,
+                        symbol: symbol.to_string(),
                         venue_code,
                         quantity,
                         reference_price: Some(reference_price),
@@ -147,6 +238,10 @@ impl StrategyPositionSnapshot {
         snapshot.validate()?;
         Ok(snapshot)
     }
+}
+
+fn valid_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn validate_strategy_name(value: &str) -> Result<()> {
@@ -212,6 +307,7 @@ mod tests {
     #[test]
     fn strategy_snapshot_derives_an_account_anchor_without_losing_net_quantity() {
         let snapshot = StrategyPositionSnapshot {
+            opening_restatement: None,
             source_id: "trade01".to_string(),
             snapshot_ts_us: 2,
             positions: vec![
@@ -242,6 +338,7 @@ mod tests {
     #[test]
     fn strategy_snapshot_rejects_mixed_marks_for_one_symbol_venue() {
         let snapshot = StrategyPositionSnapshot {
+            opening_restatement: None,
             source_id: "trade01".to_string(),
             snapshot_ts_us: 2,
             positions: vec![

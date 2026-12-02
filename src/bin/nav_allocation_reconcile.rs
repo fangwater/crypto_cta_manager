@@ -5,7 +5,11 @@ use clap::Parser;
 use crypto_cta_manager::{config::AppConfig, nav, postgres};
 use nav::allocation::{AllocationPosition, AllocationSnapshot};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::Arc,
+};
 
 #[derive(Parser)]
 struct Args {
@@ -37,12 +41,30 @@ struct Args {
     /// Save the complete source projection before checking observed ownership.
     #[arg(long)]
     audit_json: Option<PathBuf>,
+    /// Read the complete source projection at a recorded observation time.
+    #[arg(long, requires = "audit_json", conflicts_with_all = ["snapshot_json", "candidate"])]
+    audit_ts_us: Option<i64>,
+    /// Preview an opening account restatement at the original strategy anchor.
+    #[arg(long, conflicts_with = "apply")]
+    opening_restatement_json: Option<PathBuf>,
+    /// Export immutable fingerprints for preparation of an opening restatement.
+    #[arg(long)]
+    opening_fingerprints_json: Option<PathBuf>,
+    /// Read cached completed-minute closes for the requested symbols.
+    #[arg(long, conflicts_with_all = ["snapshot_json", "candidate", "audit_ts_us"])]
+    marks_ts_us: Option<i64>,
+    /// Extend candidate verification past a historical allocation timestamp.
+    #[arg(long)]
+    verify_end_ts_us: Option<i64>,
     /// Same-source signed account observations bracketing the settled Viz time.
     #[arg(long)]
     account_json: Option<PathBuf>,
     /// Complete, unchanged Batch/Chase ownership ledgers around the same capture.
     #[arg(long)]
     ledger_json: Option<PathBuf>,
+    /// Transfer carried opening and unattributed quantities only on markets in the complete ledger.
+    #[arg(long, requires_all = ["account_json", "ledger_json", "snapshot_json"])]
+    align_covered_positions: bool,
 }
 
 #[tokio::main]
@@ -53,6 +75,12 @@ async fn main() -> Result<()> {
         "--apply requires --candidate"
     );
     ensure!(
+        args.opening_restatement_json.is_none()
+            || args.audit_ts_us.is_some()
+            || args.candidate.is_some(),
+        "opening restatement preview requires --audit-ts-us or --candidate"
+    );
+    ensure!(
         args.account_json.is_none() || args.candidate.is_none(),
         "--account-json is only used when preparing from --snapshot-json"
     );
@@ -61,28 +89,90 @@ async fn main() -> Result<()> {
         "signed account coverage requires the matching complete ownership ledger"
     );
     let mut config = AppConfig::load(&args.config)?;
+    let source_paths: Vec<_> = config
+        .sources
+        .iter()
+        .map(|s| s.rocksdb_path.clone())
+        .collect();
     config.sources.retain(|s| s.id == args.source && s.enabled);
-    ensure!(
-        config.sources.len() == 1 && config.sources[0].venue == "binance-futures",
-        "select one enabled Binance linear source"
-    );
+    ensure!(config.sources.len() == 1, "select one enabled source");
+    let venue = match config.sources[0].venue.as_str() {
+        "binance-futures" => 1,
+        "okex-futures" if args.snapshot_json.is_none() => 3,
+        _ => anyhow::bail!("select a supported linear source for this operation"),
+    };
+    if let Some(ts_us) = args.marks_ts_us {
+        ensure!(
+            ts_us >= 60_000_000 && !args.symbols.is_empty(),
+            "supply a timestamp and symbols"
+        );
+        let db = open_minute_secondary(&args, &source_paths)?;
+        let marks: BTreeMap<_, _> = args
+            .symbols
+            .iter()
+            .map(|symbol| Ok((symbol, closed_minute_mark(&db, symbol, venue, ts_us)?)))
+            .collect::<Result<_>>()?;
+        println!("{}", serde_json::to_string_pretty(&marks)?);
+        return Ok(());
+    }
     let pool = postgres::connect(&config.database_url()?, 2).await?;
     config = config.with_fee_rates(&postgres::load_fee_rates(&pool).await?);
     let mut strategy_snapshots = nav::SourceStrategyPositionSnapshots::new();
-    if let Some(snapshot) =
+    if let Some(mut snapshot) =
         postgres::load_latest_strategy_position_snapshot(&pool, &args.source).await?
     {
+        if let Some(path) = &args.opening_restatement_json {
+            ensure!(
+                snapshot.opening_restatement.is_none(),
+                "opening anchor already restated"
+            );
+            snapshot.opening_restatement = Some(serde_json::from_slice(&std::fs::read(path)?)?);
+            snapshot.validate()?;
+        }
         strategy_snapshots.insert(args.source.clone(), snapshot);
     }
     let strategy_allocation = strategy_snapshots.contains_key(&args.source);
+    ensure!(
+        args.opening_restatement_json.is_none() || strategy_allocation,
+        "opening restatement requires an existing strategy anchor"
+    );
     let mut snapshots = nav::SourcePositionSnapshots::new();
     if let Some(snapshot) = postgres::load_latest_position_snapshot(&pool, &args.source).await? {
         snapshots.insert(args.source.clone(), snapshot);
     }
-    let mut histories =
-        nav::load_nav_source_fill_histories(&config, &[args.source.clone()], &args.symbols)?;
     // Schema must be installed explicitly before the maintenance tool is used.
     let existing = nav::allocation::load(&pool).await?;
+    if let Some(path) = &args.opening_fingerprints_json {
+        let opening = strategy_snapshots
+            .get(&args.source)
+            .context("opening fingerprint requires an existing strategy anchor")?;
+        let allocations = existing
+            .get(&args.source)
+            .into_iter()
+            .flat_map(|rows| rows.iter())
+            .map(|row| {
+                Ok(json!({
+                    "snapshot_ts_us": row.snapshot_ts_us,
+                    "sha256": nav::allocation::positions_fingerprint(row)?,
+                    "positions": row.positions,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        std::fs::write(
+            path,
+            serde_json::to_vec_pretty(&json!({
+                "source_id": args.source,
+                "snapshot_ts_us": opening.snapshot_ts_us,
+                "original_snapshot_sha256": opening.fingerprint()?,
+                "allocations": allocations,
+            }))?,
+        )?;
+        if args.audit_ts_us.is_none() && args.candidate.is_none() && args.snapshot_json.is_none() {
+            return Ok(());
+        }
+    }
+    let mut histories =
+        nav::load_nav_source_fill_histories(&config, &[args.source.clone()], &args.symbols)?;
     ensure!(
         args.symbols.is_empty()
             || existing
@@ -101,11 +191,20 @@ async fn main() -> Result<()> {
         Arc::new(strategy_snapshots.clone()),
         Arc::new(histories.clone()),
     )?;
+    if let Some(ts_us) = args.audit_ts_us {
+        ensure!(ts_us > 0, "audit timestamp must be positive");
+        let audit = cache.allocation_audit(&args.source, ts_us)?;
+        let path = args.audit_json.context("--audit-json required")?;
+        std::fs::write(path, serde_json::to_vec_pretty(&audit)?)?;
+        return Ok(());
+    }
     let candidate = if let Some(path) = &args.candidate {
         serde_json::from_slice::<AllocationSnapshot>(&std::fs::read(path)?)?
     } else {
         let value: Value = serde_json::from_slice(&std::fs::read(
-            args.snapshot_json.context("--snapshot-json required")?,
+            args.snapshot_json
+                .as_ref()
+                .context("--snapshot-json required")?,
         )?)?;
         let entry = value["entries"]
             .as_array()
@@ -128,9 +227,10 @@ async fn main() -> Result<()> {
             std::fs::write(path, serde_json::to_vec_pretty(&audit)?)?;
         }
         let (mut after, mut accounts) = observed_allocations(&entry, strategy_allocation)?;
+        let mut covered = BTreeSet::new();
         if let Some(path) = &args.ledger_json {
             let proof: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-            after = merge_ledger_ownership(
+            (after, covered) = merge_ledger_ownership(
                 &proof,
                 &entry,
                 &args.source,
@@ -160,7 +260,11 @@ async fn main() -> Result<()> {
                 "system_position_close"
             };
             for (owner, symbol, venue, quantity) in &audit.strategies {
-                if owner.starts_with("__") && owner != "__unallocated__" {
+                let transferred = args.align_covered_positions
+                    && *venue == 1
+                    && covered.contains(symbol)
+                    && matches!(owner.as_str(), "__initial_position__" | "__unattributed__");
+                if owner.starts_with("__") && owner != "__unallocated__" && !transferred {
                     after
                         .entry((owner.clone(), symbol.clone(), *venue))
                         .or_insert(*quantity);
@@ -169,13 +273,38 @@ async fn main() -> Result<()> {
             // Preserve the named Exec ownership exactly. The account residual
             // is derived from authoritative quantities, never a second ledger
             // rounded through the Viz account-position f32 representation.
+            let replayed_accounts: BTreeMap<_, _> = audit
+                .account
+                .iter()
+                .filter(|(_, venue, _)| *venue == 1)
+                .map(|(symbol, _, quantity)| (symbol.as_str(), *quantity))
+                .collect();
             for (symbol, quantity) in &accounts {
+                if args.align_covered_positions && !covered.contains(symbol) {
+                    continue;
+                }
                 let named: f64 = after
                     .iter()
                     .filter(|((owner, market, _), _)| owner != residual_owner && market == symbol)
                     .map(|(_, q)| q)
                     .sum();
-                after.insert((residual_owner.into(), symbol.clone(), 1), quantity - named);
+                let key = (residual_owner.into(), symbol.clone(), 1);
+                let mut residual = quantity - named;
+                if args.align_covered_positions {
+                    let observed = after.get(&key).copied().unwrap_or_default();
+                    ensure!(
+                        (residual - observed).abs() < 1e-8,
+                        "complete Exec ownership does not add up for {symbol}"
+                    );
+                    // The signed observation verifies the replay below. Use its
+                    // unchanged FIFO quantity for this zero-sum transfer.
+                    residual = replayed_accounts
+                        .get(symbol.as_str())
+                        .copied()
+                        .unwrap_or_default()
+                        - named;
+                }
+                after.insert(key, residual);
             }
         }
         // Check coverage and quantities before looking up prices, so missing
@@ -192,42 +321,7 @@ async fn main() -> Result<()> {
                 "account projection does not match Exec for {symbol}: replay={quantity} Exec={observed}"
             );
         }
-        let mut options = rocksdb::Options::default();
-        options.set_max_open_files(-1);
-        let db_path = args
-            .manager_db
-            .context("--manager-db required")?
-            .canonicalize()?;
-        let secondary = args
-            .manager_secondary
-            .context("--manager-secondary required")?;
-        ensure!(
-            secondary.is_absolute() && !secondary.exists(),
-            "use a new absolute secondary path"
-        );
-        let parent = secondary
-            .parent()
-            .context("secondary parent missing")?
-            .canonicalize()?;
-        let secondary = parent.join(secondary.file_name().context("secondary name missing")?);
-        ensure!(
-            !secondary.starts_with(&db_path) && !db_path.starts_with(&secondary),
-            "secondary overlaps Manager store"
-        );
-        for source in &config.sources {
-            let exec = source.rocksdb_path.canonicalize()?;
-            ensure!(
-                !secondary.starts_with(&exec) && !exec.starts_with(&secondary),
-                "secondary overlaps Exec store"
-            );
-        }
-        let db = rocksdb::DB::open_cf_as_secondary(
-            &options,
-            &db_path,
-            &secondary,
-            ["default", "klines_1m"],
-        )?;
-        let cf = db.cf_handle("klines_1m").context("minute cache missing")?;
+        let db = open_minute_secondary(&args, &source_paths)?;
         let before: BTreeMap<_, _> = audit
             .strategies
             .iter()
@@ -272,15 +366,7 @@ async fn main() -> Result<()> {
             let reference_price = if let Some(price) = marks.get(&symbol) {
                 *price
             } else {
-                let open = ts_us.div_euclid(60_000_000) * 60_000_000 - 60_000_000;
-                let mut key = vec![u8::try_from(symbol.len())?];
-                key.extend_from_slice(symbol.as_bytes());
-                key.extend_from_slice(&open.to_be_bytes());
-                let value = db.get_cf(cf, key)?.with_context(|| {
-                    format!("missing closed minute mark for {symbol} at {open}")
-                })?;
-                ensure!(value.len() == 56, "invalid minute candle");
-                let price = f64::from_le_bytes(value[24..32].try_into()?);
+                let price = closed_minute_mark(&db, &symbol, venue_code, ts_us)?;
                 marks.insert(symbol.clone(), price);
                 price
             };
@@ -326,6 +412,13 @@ async fn main() -> Result<()> {
     );
     candidate.validate()?;
     ensure!(
+        candidate
+            .positions
+            .iter()
+            .all(|p| matches!((venue, p.venue_code), (1, 0 | 1) | (3, 3))),
+        "candidate market does not match the source venue"
+    );
+    ensure!(
         args.symbols.is_empty()
             || candidate
                 .positions
@@ -333,6 +426,22 @@ async fn main() -> Result<()> {
                 .all(|p| args.symbols.contains(&p.symbol)),
         "scoped replay must include every candidate market"
     );
+    if args.candidate.is_some() && args.manager_db.is_some() {
+        let db = open_minute_secondary(&args, &source_paths)?;
+        for position in &candidate.positions {
+            let mark = closed_minute_mark(
+                &db,
+                &position.symbol,
+                position.venue_code,
+                candidate.snapshot_ts_us,
+            )?;
+            ensure!(
+                (position.reference_price - mark).abs() <= mark * 1e-12,
+                "reference price differs from the completed minute for {}",
+                position.symbol
+            );
+        }
+    }
     let audit = cache.allocation_audit(&args.source, candidate.snapshot_ts_us)?;
     for p in &candidate.positions {
         let before = audit
@@ -361,7 +470,12 @@ async fn main() -> Result<()> {
         "allocation changed account FIFO quantities"
     );
     let mut verification = Vec::new();
-    let end = candidate.snapshot_ts_us + 1;
+    let after_start = candidate.snapshot_ts_us.saturating_add(1);
+    let end = args.verify_end_ts_us.unwrap_or(after_start);
+    ensure!(
+        end >= after_start,
+        "verification ends before the correction"
+    );
     let earliest = cache
         .start_ts_us(&args.source, end, strategy_allocation)
         .context("source history is empty")?;
@@ -369,7 +483,7 @@ async fn main() -> Result<()> {
         ("history", earliest),
         ("7d", earliest.max(end - 7 * 86_400_000_000)),
         ("1d", earliest.max(end - 86_400_000_000)),
-        ("after", end),
+        ("after", after_start),
     ] {
         let request = nav::NavTimelineRequest {
             start_ts_us: Some(start),
@@ -426,6 +540,65 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn open_minute_secondary(args: &Args, source_paths: &[PathBuf]) -> Result<rocksdb::DB> {
+    let mut options = rocksdb::Options::default();
+    options.set_max_open_files(-1);
+    let db_path = args
+        .manager_db
+        .as_ref()
+        .context("--manager-db required")?
+        .canonicalize()?;
+    let secondary = args
+        .manager_secondary
+        .as_ref()
+        .context("--manager-secondary required")?;
+    ensure!(
+        secondary.is_absolute() && !secondary.exists(),
+        "use a new absolute secondary path"
+    );
+    let parent = secondary
+        .parent()
+        .context("secondary parent missing")?
+        .canonicalize()?;
+    let secondary = parent.join(secondary.file_name().context("secondary name missing")?);
+    ensure!(
+        !secondary.starts_with(&db_path) && !db_path.starts_with(&secondary),
+        "secondary overlaps Manager store"
+    );
+    for path in source_paths {
+        let exec = path.canonicalize().unwrap_or_else(|_| path.clone());
+        ensure!(
+            !secondary.starts_with(&exec) && !exec.starts_with(&secondary),
+            "secondary overlaps Exec store"
+        );
+    }
+    Ok(rocksdb::DB::open_cf_as_secondary(
+        &options,
+        &db_path,
+        &secondary,
+        ["default", "klines_1m"],
+    )?)
+}
+
+fn closed_minute_mark(db: &rocksdb::DB, symbol: &str, venue: i16, ts_us: i64) -> Result<f64> {
+    let symbol = crypto_cta_manager::market_data::cache_symbol(symbol, venue)?;
+    let open = ts_us.div_euclid(60_000_000) * 60_000_000 - 60_000_000;
+    let mut key = vec![u8::try_from(symbol.len())?];
+    key.extend_from_slice(symbol.as_bytes());
+    key.extend_from_slice(&open.to_be_bytes());
+    let cf = db.cf_handle("klines_1m").context("minute cache missing")?;
+    let value = db
+        .get_cf(cf, key)?
+        .with_context(|| format!("missing closed minute mark for {symbol} at {open}"))?;
+    ensure!(value.len() == 56, "invalid minute candle");
+    let close = f64::from_le_bytes(value[24..32].try_into()?);
+    ensure!(
+        close.is_finite() && close > 0.0,
+        "invalid minute close for {symbol}"
+    );
+    Ok(close)
+}
+
 // Strategy ownership is scoped by symbol and event venue; execution families
 // are summed only after each distinct Viz row has been checked.
 type ObservedPositions = BTreeMap<(String, String, i16), f64>;
@@ -436,7 +609,7 @@ fn merge_ledger_ownership(
     ts_ms: i64,
     before: &[(String, String, i16, f64)],
     mut observed: ObservedPositions,
-) -> Result<ObservedPositions> {
+) -> Result<(ObservedPositions, BTreeSet<String>)> {
     ensure!(
         proof["source_id"] == source,
         "ownership ledger source mismatch"
@@ -575,7 +748,7 @@ fn merge_ledger_ownership(
             observed.insert((owner.clone(), symbol.clone(), *venue), *quantity);
         }
     }
-    Ok(observed)
+    Ok((observed, managed))
 }
 fn verified_account_observations(
     proof: &Value,
@@ -755,7 +928,7 @@ mod tests {
             ("alpha".into(), "ZILUSDT".into(), 1, -42.0),
             ("__unattributed__".into(), "OTHERUSDT".into(), 1, 2.0),
         ];
-        let result = merge_ledger_ownership(
+        let (result, covered) = merge_ledger_ownership(
             &ledger_proof(),
             &json!({"rows":[{"algorithm":"chase_exec","strategy_name":"beta",
                 "symbol":"BTCUSDT","current_qty":-1.0}]}),
@@ -765,6 +938,10 @@ mod tests {
             BTreeMap::new(),
         )
         .unwrap();
+        assert_eq!(
+            covered,
+            BTreeSet::from(["BTCUSDT".into(), "OLDUSDT".into()])
+        );
         assert_eq!(result[&("alpha".into(), "BTCUSDT".into(), 1)], 1.0);
         assert_eq!(result[&("beta".into(), "BTCUSDT".into(), 1)], -1.0);
         assert_eq!(result[&("alpha".into(), "OLDUSDT".into(), 1)], 0.0);

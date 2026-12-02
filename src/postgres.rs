@@ -470,12 +470,13 @@ pub async fn load_latest_strategy_position_snapshot(
     pool: &PgPool,
     source_id: &str,
 ) -> Result<Option<StrategyPositionSnapshot>> {
-    let snapshot_ts_us = sqlx::query_scalar::<_, i64>(
+    let anchor = sqlx::query(
         r#"
-        SELECT snapshot_ts_us
-        FROM cta_strategy_position_snapshots
-        WHERE source_id = $1
-        ORDER BY snapshot_ts_us DESC
+        SELECT s.snapshot_ts_us, r.restatement
+        FROM cta_strategy_position_snapshots s
+        LEFT JOIN cta_strategy_opening_restatements r USING (source_id, snapshot_ts_us)
+        WHERE s.source_id = $1
+        ORDER BY s.snapshot_ts_us DESC
         LIMIT 1
         "#,
     )
@@ -483,9 +484,14 @@ pub async fn load_latest_strategy_position_snapshot(
     .fetch_optional(pool)
     .await
     .with_context(|| format!("failed to load latest strategy position snapshot for {source_id}"))?;
-    let Some(snapshot_ts_us) = snapshot_ts_us else {
+    let Some(anchor) = anchor else {
         return Ok(None);
     };
+    let snapshot_ts_us: i64 = anchor.try_get("snapshot_ts_us")?;
+    let opening_restatement = anchor
+        .try_get::<Option<serde_json::Value>, _>("restatement")?
+        .map(serde_json::from_value)
+        .transpose()?;
 
     let rows = sqlx::query(
         r#"
@@ -520,6 +526,7 @@ pub async fn load_latest_strategy_position_snapshot(
         source_id: source_id.to_string(),
         snapshot_ts_us,
         positions,
+        opening_restatement,
     };
     snapshot
         .validate()

@@ -266,6 +266,12 @@ webhook in `CTA_DINGTALK_MARKET_WEBHOOK_URL` and the order/position webhook in
 signing secrets use the per-channel environment names in the TOML. Do not put
 the full webhook URLs in this repository.
 
+For accounts that collect live equity without running Exec pre-trade, list
+their exact source IDs in `position_check_disabled_sources = ["source_id"]`
+in `cta-monitor.toml` next to the host TOML. This skips only Exec position
+execution checks for those accounts. Restart `cta_monitor` after editing the
+file.
+
 ```bash
 cta_monitor --config /home/el01/crypto_cta_manager/config/cta-manager.toml \
   --once --dry-run
@@ -478,6 +484,13 @@ the strategy suffix in either `batch_exec:<strategy_name>` or
 anchor, account-level initial snapshot positions remain unallocated because they
 do not contain historical strategy ownership. Once an immutable strategy
 allocation anchor exists, it replaces the older account anchor for that source.
+For a verified Binance USD-M opening account discrepancy, an audited
+`cta_strategy_opening_restatements` record supplies the corrected quantities at
+the original timestamp. It pins the original snapshot and affected historical
+allocation records by SHA-256. Named positions and zero-sum transfers retain
+their original quantities. Existing Manager databases need the explicit
+`scripts/apply_strategy_opening_restatements_schema.sql` maintenance before
+deploying this reader.
 
 The portfolio view overlays theoretical NAV before and after estimated fees,
 computed on demand from the immutable target archive and the minute cache.

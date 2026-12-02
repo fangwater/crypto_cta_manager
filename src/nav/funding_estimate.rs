@@ -627,6 +627,7 @@ mod tests {
             reference_price: 100.0,
         };
         let strategy = StrategyPositionSnapshot {
+            opening_restatement: None,
             source_id: id.clone(),
             snapshot_ts_us: OFFSET + 100_000_000,
             positions: vec![

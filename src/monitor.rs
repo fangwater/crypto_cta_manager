@@ -12,7 +12,7 @@ use iceoryx2::prelude::*;
 use iceoryx2::service::ipc;
 use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use tokio::task::JoinSet;
 use tracing::{info, warn};
 
@@ -23,7 +23,7 @@ use crate::model::{
     UniformOrderEvent, decode_order_update, decode_trade_update, decode_uniform_order,
 };
 use crate::redis_runtime::{ExecTargetSnapshot, RedisRuntime};
-use crate::rocks_source::{RawRocksRecord, read_latest_column_families};
+use crate::rocks_source::{RawRocksRecord, latest_column_families, with_read_only_source};
 use crate::viz_snapshot::{ExecStateSnapshot, VizSnapshotClient};
 
 const RECENT_COLUMN_FAMILIES: [&str; 5] = [
@@ -33,6 +33,7 @@ const RECENT_COLUMN_FAMILIES: [&str; 5] = [
     ORDER_UPDATES_UNMATCHED_CF,
     TRADE_UPDATES_UNMATCHED_CF,
 ];
+const NATIVE_FILL_REPAIRS_CF: &str = "native_fill_repairs";
 const MARKET_PAYLOAD_BYTES: usize = 128;
 const MARKET_HISTORY_SIZE: usize = 100;
 const MARKET_MAX_SUBSCRIBERS: usize = 64;
@@ -299,7 +300,12 @@ fn run_market_subscription(venue: &str, state: &Arc<RwLock<MarketFeedState>>) ->
     }
 }
 
-pub async fn run(config: AppConfig, once: bool, dry_run: bool) -> Result<()> {
+pub async fn run(
+    config: AppConfig,
+    position_check_disabled_sources: &BTreeSet<String>,
+    once: bool,
+    dry_run: bool,
+) -> Result<()> {
     if !config.monitor.enabled && !dry_run {
         info!("CTA monitor is disabled in configuration");
         return Ok(());
@@ -310,6 +316,14 @@ pub async fn run(config: AppConfig, once: bool, dry_run: bool) -> Result<()> {
         .filter(|source| source.enabled && source.monitor_enabled)
         .cloned()
         .collect::<Vec<_>>();
+    for source in &enabled_sources {
+        if position_check_disabled_sources.contains(&source.id) {
+            info!(
+                source_id = source.id,
+                "CTA monitor Exec position check disabled"
+            );
+        }
+    }
     let venues = enabled_sources
         .iter()
         .flat_map(|source| crate::exec_routing::markets(source).unwrap_or_else(|error| {
@@ -356,6 +370,7 @@ pub async fn run(config: AppConfig, once: bool, dry_run: bool) -> Result<()> {
             &viz,
             &redis,
             &mut not_ready,
+            position_check_disabled_sources,
         )
         .await;
         if dry_run {
@@ -457,16 +472,18 @@ async fn check_once(
     viz: &VizSnapshotClient,
     redis: &RedisRuntime,
     not_ready: &mut NotReadyTracker,
+    position_check_disabled_sources: &BTreeSet<String>,
 ) -> Vec<MonitorIssue> {
     let now_us = unix_time_us();
     let mut issues = check_market(config, market, now_us);
     let mut tasks = JoinSet::new();
     for source in sources {
+        let check_position = !position_check_disabled_sources.contains(&source.id);
         let source = source.clone();
         let monitor = config.monitor.clone();
         let viz = viz.clone();
         let redis = redis.clone();
-        tasks.spawn(async move { check_source(source, monitor, viz, redis).await });
+        tasks.spawn(async move { check_source(source, monitor, viz, redis, check_position).await });
     }
     while let Some(result) = tasks.join_next().await {
         match result {
@@ -575,18 +592,40 @@ async fn check_source(
     monitor: MonitorConfig,
     viz: VizSnapshotClient,
     redis: RedisRuntime,
+    check_execution_position: bool,
 ) -> SourceCheckResult {
     let mut issues = Vec::new();
     let mut position_snapshot = None;
     let source_id = source.id.clone();
-    let path = source.rocksdb_path.clone();
-    let limit = monitor.recent_order_records;
-    let records = match tokio::task::spawn_blocking(move || {
-        read_latest_column_families(&path, &RECENT_COLUMN_FAMILIES, limit)
+    let order_source = source.clone();
+    let order_monitor = monitor.clone();
+    match tokio::task::spawn_blocking(move || {
+        with_read_only_source(&order_source.rocksdb_path, |db| {
+            let records = latest_column_families(
+                db,
+                &RECENT_COLUMN_FAMILIES,
+                order_monitor.recent_order_records,
+            )?;
+            if !records.contains_key("uniform_orders") {
+                return Ok(vec![issue(
+                    "orders",
+                    "uniform-orders-cf",
+                    &order_source,
+                    "订单 RocksDB 缺少 uniform_orders column family",
+                )]);
+            }
+            Ok(check_orders(
+                &order_source,
+                &order_monitor,
+                &records,
+                unix_time_us(),
+                Some(db),
+            ))
+        })
     })
     .await
     {
-        Ok(Ok(records)) => records,
+        Ok(Ok(order_issues)) => issues.extend(order_issues),
         Ok(Err(error)) => {
             issues.push(issue(
                 "orders",
@@ -594,7 +633,6 @@ async fn check_source(
                 &source,
                 format!("订单 RocksDB 只读检查失败: {error:#}"),
             ));
-            BTreeMap::new()
         }
         Err(error) => {
             issues.push(issue(
@@ -603,18 +641,7 @@ async fn check_source(
                 &source,
                 format!("订单 RocksDB 检查任务失败: {error}"),
             ));
-            BTreeMap::new()
         }
-    };
-    if !records.contains_key("uniform_orders") {
-        issues.push(issue(
-            "orders",
-            "uniform-orders-cf",
-            &source,
-            "订单 RocksDB 缺少 uniform_orders column family",
-        ));
-    } else {
-        issues.extend(check_orders(&source, &monitor, &records, unix_time_us()));
     }
 
     match redis.load_exec_leverage_guard(&source).await {
@@ -628,14 +655,15 @@ async fn check_source(
         )),
     }
 
-    match source.exec_viz_origin() {
-        None => issues.push(issue(
+    match (check_execution_position, source.exec_viz_origin()) {
+        (false, _) => {}
+        (true, None) => issues.push(issue(
             "position",
             "endpoint",
             &source,
             "未配置 Exec Viz snapshot 地址，无法确认仓位执行状态",
         )),
-        Some(origin) => {
+        (true, Some(origin)) => {
             // Configured positions come from the Redis Exec ledgers; a
             // failed read must skip the account comparison, not compare
             // against an empty map.
@@ -770,14 +798,64 @@ fn check_leverage_guard(
     issues
 }
 
+fn has_terminal_native_repair(
+    db: &rocksdb::DB,
+    source: &SourceConfig,
+    event: &UniformOrderEvent,
+    record: &RawRocksRecord,
+) -> Result<bool> {
+    let Some(cf) = db.cf_handle(NATIVE_FILL_REPAIRS_CF) else {
+        return Ok(false);
+    };
+    let tuple = serde_json::to_string(&(&source.id, &event.symbol, event.venue_code))?;
+    let prefix = format!("fill:{},", tuple.trim_end_matches(']'));
+    let record_hash = hex::encode(Sha256::digest(&record.value));
+    for item in db.iterator_cf(
+        cf,
+        rocksdb::IteratorMode::From(prefix.as_bytes(), rocksdb::Direction::Forward),
+    ) {
+        let (key, value) = item?;
+        if !key.starts_with(prefix.as_bytes()) {
+            break;
+        }
+        let audit: serde_json::Value = serde_json::from_slice(&value)?;
+        let facts = &audit["facts"];
+        let order = &facts["exchange_order"];
+        let client_order_id = facts["native_client_identity"]["value"]
+            .as_i64()
+            .or_else(|| order["clientOrderId"].as_str()?.parse().ok());
+        if client_order_id == Some(event.client_order_id)
+            && order["symbol"].as_str() == Some(&event.symbol)
+            && order["status"]
+                .as_str()
+                .is_some_and(is_terminal_order_status)
+            && order["updateTime"]
+                .as_i64()
+                .and_then(|time| time.checked_mul(1_000))
+                .is_some_and(|time| time >= event.update_ts_us)
+            && audit["rows"].as_array().is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row["cf"] == "uniform_orders"
+                        && row["key"] == event.record_key
+                        && row["value_sha256"] == record_hash
+                })
+            })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn check_orders(
     source: &SourceConfig,
     monitor: &MonitorConfig,
     records: &BTreeMap<String, Vec<RawRocksRecord>>,
     now_us: i64,
+    repair_db: Option<&rocksdb::DB>,
 ) -> Vec<MonitorIssue> {
     let mut issues = Vec::new();
-    let mut latest_orders = HashMap::<i64, UniformOrderEvent>::new();
+    let mut latest_orders = HashMap::<i64, (UniformOrderEvent, &RawRocksRecord)>::new();
     let mut order_activity = HashMap::<i64, i64>::new();
     let mut terminal_order_ids = HashSet::<i64>::new();
     let mut decode_failures = 0usize;
@@ -794,12 +872,13 @@ fn check_orders(
                     .or_insert(activity);
                 latest_orders
                     .entry(event.client_order_id)
-                    .and_modify(|previous| {
+                    .and_modify(|(previous, previous_record)| {
                         if event.event_ts_us > previous.event_ts_us {
                             *previous = event.clone();
+                            *previous_record = record;
                         }
                     })
-                    .or_insert(event);
+                    .or_insert((event, record));
             }
             Err(_) => decode_failures += 1,
         }
@@ -853,7 +932,7 @@ fn check_orders(
         ));
     }
 
-    for event in latest_orders.values() {
+    for (event, record) in latest_orders.values() {
         if is_terminal_order_status(&event.status)
             || terminal_order_ids.contains(&event.client_order_id)
         {
@@ -876,6 +955,25 @@ fn check_orders(
             .unwrap_or(event.event_ts_us);
         let age_us = now_us.saturating_sub(activity);
         if age_us > seconds_to_us(monitor.order_stale_secs) {
+            // An offline repair records the status at fill time. The audit
+            // separately preserves the exchange's final order status.
+            if let Some(db) = repair_db
+                && event.venue_code == 1
+                && event.status == "PARTIALLY_FILLED"
+                && event.local_ts_us == 0
+                && event.amount_update > 0.0
+            {
+                match has_terminal_native_repair(db, source, event, record) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(error) => warn!(
+                        source_id = source.id,
+                        client_order_id = event.client_order_id,
+                        %error,
+                        "could not verify terminal status from native fill audit"
+                    ),
+                }
+            }
             issues.push(issue(
                 "orders",
                 &format!("stale:{}", event.client_order_id),
@@ -2203,7 +2301,7 @@ mod tests {
             vec![order_record(now_us, order_id)],
         )]);
         assert!(
-            check_orders(&source, &monitor, &records, now_us)
+            check_orders(&source, &monitor, &records, now_us, None)
                 .iter()
                 .any(|issue| issue.key.contains("stale:"))
         );
@@ -2212,7 +2310,62 @@ mod tests {
             ORDER_UPDATES_CF.to_string(),
             vec![order_update_record(now_us, order_id, 2)],
         );
-        assert!(check_orders(&source, &monitor, &records, now_us).is_empty());
+        assert!(check_orders(&source, &monitor, &records, now_us, None).is_empty());
+    }
+
+    #[test]
+    fn audited_terminal_repair_clears_only_the_matching_partial_fill() -> Result<()> {
+        let now_us = 1_000_000_000_i64;
+        let order_id = 4771277421074710618;
+        let source = test_source("binance-futures");
+        let monitor = MonitorConfig::default();
+        let mut record = order_record(now_us, order_id);
+        let order_fields = 8 + 2 + "BTCUSDT".len();
+        let local_ts = order_fields + 4 * 8;
+        record.value[local_ts..local_ts + 8].fill(0);
+        let filled_qty = order_fields + 7 * 8 + 3 + 3 * 8;
+        record.value[filled_qty..filled_qty + 8].copy_from_slice(&0.5_f64.to_le_bytes());
+        record.value[filled_qty + 8] = 2; // PARTIALLY_FILLED
+        let key = String::from_utf8(record.key.clone())?;
+        let hash = hex::encode(Sha256::digest(&record.value));
+        let records = BTreeMap::from([("uniform_orders".into(), vec![record])]);
+        let temp = tempfile::tempdir()?;
+        let mut options = rocksdb::Options::default();
+        options.create_if_missing(true);
+        options.create_missing_column_families(true);
+        let db = rocksdb::DB::open_cf(&options, temp.path(), [NATIVE_FILL_REPAIRS_CF])?;
+        let cf = db.cf_handle(NATIVE_FILL_REPAIRS_CF).unwrap();
+        let audit_key = br#"fill:["src","BTCUSDT",1,"123","456"]"#;
+        let mut audit = serde_json::json!({
+            "facts": {"exchange_order": {
+                "symbol": "BTCUSDT", "clientOrderId": order_id.to_string(),
+                "status": "CANCELED", "updateTime": (now_us - 299_000_000) / 1_000,
+            }},
+            "rows": [{"cf": "uniform_orders", "key": key, "value_sha256": hash}],
+        });
+        db.put_cf(cf, audit_key, serde_json::to_vec(&audit)?)?;
+        assert!(check_orders(&source, &monitor, &records, now_us, Some(&db)).is_empty());
+
+        let mut other_source = source.clone();
+        other_source.id = "other".into();
+        assert_eq!(
+            check_orders(&other_source, &monitor, &records, now_us, Some(&db)).len(),
+            1
+        );
+        audit["facts"]["exchange_order"]["status"] = serde_json::json!("PARTIALLY_FILLED");
+        db.put_cf(cf, audit_key, serde_json::to_vec(&audit)?)?;
+        assert_eq!(
+            check_orders(&source, &monitor, &records, now_us, Some(&db)).len(),
+            1
+        );
+        audit["facts"]["exchange_order"]["status"] = serde_json::json!("CANCELED");
+        audit["rows"][0]["value_sha256"] = serde_json::json!("different");
+        db.put_cf(cf, audit_key, serde_json::to_vec(&audit)?)?;
+        assert_eq!(
+            check_orders(&source, &monitor, &records, now_us, Some(&db)).len(),
+            1
+        );
+        Ok(())
     }
 
     #[test]
@@ -2252,6 +2405,7 @@ mod tests {
                 &MonitorConfig::default(),
                 &records,
                 now_us,
+                None,
             )
             .is_empty()
         );
@@ -2266,6 +2420,7 @@ mod tests {
                 &MonitorConfig::default(),
                 &records,
                 now_us,
+                None,
             )
             .iter()
             .any(|issue| issue.key.contains("stale:"))
@@ -2289,7 +2444,7 @@ mod tests {
             ),
         ]);
         assert!(
-            check_orders(&source, &monitor, &records, now_us)
+            check_orders(&source, &monitor, &records, now_us, None)
                 .iter()
                 .any(|issue| issue.key.contains("stale:"))
         );
