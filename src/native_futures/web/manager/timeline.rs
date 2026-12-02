@@ -38,7 +38,8 @@ pub(super) async fn nav_monitor(
     let anchor = nav::store::first(&s.pool, id).await?;
     let start = anchor
         .as_ref()
-        .map(|anchor| anchor.snapshot_us / 1000 + i64::from(anchor.snapshot_us % 1000 != 0));
+        .map(|anchor| s.account_start(anchor))
+        .map(|at| at / 1000 + i64::from(at % 1000 != 0));
     let end = sample
         .snapshot
         .as_ref()
@@ -152,11 +153,28 @@ pub(super) async fn strategy(
         Ok((replay, effective_end, through))
     })
     .await?;
-    let (replay, effective_end, through) = cut.map_err(|error| {
+    let (mut replay, effective_end, through) = cut.map_err(|error| {
         tracing::warn!(source_id=id,error=?error,"native strategy NAV evidence cut unavailable");
         unavailable("策略归因或执行证据未覆盖所选区间；请核对归因快照、未归因成交和同步进度")
     })?;
-    let result = replay
+    let receipts = super::super::settlement::reconcile_fees(
+        &s,
+        id,
+        start,
+        effective_end,
+        true,
+        replay.fee_shares(),
+    )
+    .await
+    .map_err(|error| {
+        tracing::warn!(
+            source_id = id,
+            ?error,
+            "native strategy fee reconciliation unavailable"
+        );
+        unavailable("结算手续费无法与策略成交份额核对，请检查结算归档和成交同步")
+    })?;
+    let mut result = replay
         .timeline(
             s.market_data.as_deref(),
             s.reference_service.as_deref(),
@@ -175,6 +193,9 @@ pub(super) async fn strategy(
             tracing::warn!(source_id=id,error=?error,"native strategy NAV valuation unavailable");
             unavailable("策略持仓证据或已完成分钟行情覆盖不足；无法形成完整策略净值曲线")
         })?;
+    if symbols.is_empty() && s.config.settlement_writers_hash.contains_key(id) {
+        super::super::settlement::account_income(&mut result.report, &receipts, false)?;
+    }
     let references = if query.wants_comparison(view) {
         comparisons(&s, &result.report, revision, !symbols.is_empty()).await
     } else {
@@ -239,16 +260,24 @@ async fn account_view(
     view: View,
 ) -> Result<Response, ApiError> {
     if let Some(start) = nav::store::fresh_start(&s.pool, id).await? {
-        query.restrict_to_baseline(start)?;
+        let lower = if s.histories.contains_key(id) {
+            nav::store::first(&s.pool, id)
+                .await?
+                .as_ref()
+                .map_or(start, |a| s.account_start(a))
+        } else {
+            start
+        };
+        query.restrict_to_baseline(lower)?;
     }
     let end = query
         .end_ms
         .unwrap_or_else(|| crate::native_futures::now_us() / 1000);
     let anchor = if query.start_ms.is_none() {
         let at = end.checked_mul(1000).ok_or_else(|| bad("时间范围溢出"))?;
-        nav::store::load(&s.pool, id, at)
+        s.account_anchor_at(id, at)
             .await?
-            .map(|anchor| anchor.snapshot_us)
+            .map(|anchor| s.account_start(&anchor))
     } else {
         None
     };
@@ -461,6 +490,8 @@ fn project(
         "available_strategies": strategy.iter().map(|row| &row.name).collect::<Vec<_>>(),
         "summary": totals(summary, &report.fees)?, "symbols": markets,
         "fee_evidence": report.fees,
+        "settlement_income_cny":summary.settlement_income_cny,
+        "settlement":report.settlement,
         "trading_segments_ms": report.trading_segments_us.iter()
             .map(|&(start, end)| [start / 1000, end / 1000]).collect::<Vec<_>>(),
         "points": [], "symbol_points": [], "strategy_points": strategies, "sampled": report.sampled,

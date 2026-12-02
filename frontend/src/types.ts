@@ -405,6 +405,14 @@ export interface NativeNavFeeEvidence {
   rate_volume_cny?: number
 }
 
+export interface NativeSettlementIncome {
+  interest_cny: number | null
+  fee_rebate_cny: number | null
+  days: { trading_day: string; posting_us: number; interest_cny: number; fee_rebate_cny: number }[]
+  missing_weekdays: string[]
+  unclassified_days: string[]
+}
+
 export interface NavTimelineReport {
   valuation: string
   earliest_start_ts_us: number
@@ -415,6 +423,7 @@ export interface NavTimelineReport {
   selected_symbols: string[]
   available_strategies: string[]
   fee_evidence?: NativeNavFeeEvidence
+  settlement?: NativeSettlementIncome | null
   /** Native futures: merged [start, end] ms spans with published trading minutes. */
   trading_segments_ms?: [number, number][]
   summary: NavTotals
@@ -730,7 +739,8 @@ export type TheoreticalNavSeriesKey =
   | 'theoretical_instant_taker_before_fee_quote'
   | 'theoretical_instant_taker_after_fee_quote'
 export type FundingNavSeriesKey = 'funding_income_quote' | 'total_nav_before_fee_quote' | 'total_nav_after_fee_quote'
-export type NavSeriesKey = ActualNavSeriesKey | TheoreticalNavSeriesKey | FundingNavSeriesKey
+export type SettlementSeriesKey = 'interest_cny' | 'fee_rebate_cny'
+export type NavSeriesKey = ActualNavSeriesKey | TheoreticalNavSeriesKey | FundingNavSeriesKey | SettlementSeriesKey
 export type SymbolRow = AggregateSymbolNavReport & {
   venues?: VenueNavReport[]
 }

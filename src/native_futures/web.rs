@@ -2,6 +2,7 @@ mod manager;
 mod netting;
 mod netting_machine;
 mod netting_plan;
+mod settlement;
 
 use super::{config::Config, cost, market_data::Feed, nav, reader, reference, reference_data};
 use crate::{
@@ -91,6 +92,7 @@ async fn catalog_actor<'a>(
 pub struct Service {
     config: Arc<RuntimeConfig>,
     pool: PgPool,
+    histories: Arc<BTreeMap<String, nav::history::History>>,
     readers: Arc<BTreeMap<String, Arc<tokio::sync::Mutex<reader::Cache>>>>,
     rocks: Arc<crate::rocks_source::ReaderPool>,
     overview: Arc<manager::Observations>,
@@ -104,6 +106,7 @@ pub struct Service {
 
 struct RuntimeConfig {
     settings: Config,
+    settlement_writers_hash: BTreeMap<String, [u8; 32]>,
     exec_plan_readers: BTreeMap<String, [u8; 32]>,
 }
 
@@ -118,6 +121,7 @@ impl std::ops::Deref for RuntimeConfig {
 impl Service {
     pub fn new(config: Config, pool: PgPool) -> Result<Self> {
         config.validate()?;
+        let settlement_writers_hash = settlement::credentials(&config)?;
         let exec_plan_readers = netting_plan::credentials(&config)?;
         let plan_changes = exec_plan_readers
             .keys()
@@ -143,7 +147,18 @@ impl Service {
             .map(reference_data::Feed::new)
             .transpose()?
             .map(Arc::new);
+        let histories = std::env::var_os("CN_FUTURES_NAV_HISTORY")
+            .map(|path| nav::history::History::load(std::path::Path::new(&path)))
+            .transpose()?
+            .unwrap_or_default();
+        ensure!(
+            histories
+                .keys()
+                .all(|id| config.sources.iter().any(|source| &source.id == id)),
+            "unknown historical NAV source"
+        );
         Ok(Self {
+            histories: Arc::new(histories),
             readers: Arc::new(
                 config
                     .sources
@@ -154,6 +169,7 @@ impl Service {
             overview: Arc::new(manager::Observations::new(&config)),
             config: Arc::new(RuntimeConfig {
                 settings: config,
+                settlement_writers_hash,
                 exec_plan_readers,
             }),
             pool,
@@ -166,6 +182,35 @@ impl Service {
             plan_shutdown: watch::channel(false).0,
         })
     }
+    fn account_history(&self, anchor: &nav::Anchor) -> Option<&nav::history::History> {
+        self.histories
+            .get(&anchor.source_id)
+            .filter(|history| history.matches(anchor))
+    }
+
+    fn account_start(&self, anchor: &nav::Anchor) -> i64 {
+        self.account_history(anchor)
+            .map_or(anchor.snapshot_us, |history| history.opening.snapshot_us)
+    }
+
+    async fn account_anchor_at(&self, id: &str, at: i64) -> Result<Option<nav::Anchor>> {
+        let current = nav::store::load(&self.pool, id, at).await?;
+        if current.is_some() || !self.histories.contains_key(id) {
+            return Ok(current);
+        }
+        Ok(nav::store::first(&self.pool, id)
+            .await?
+            .filter(|a| self.account_start(a) <= at))
+    }
+
+    async fn account_anchors(&self, id: &str) -> Result<Vec<nav::Anchor>> {
+        let mut anchors = nav::store::list(&self.pool, id).await?;
+        if let Some(history) = anchors.last().and_then(|a| self.account_history(a)) {
+            anchors.push(history.opening.clone());
+        }
+        Ok(anchors)
+    }
+
     fn plan_changed(&self, source: &str) {
         if let Some(wake) = self.plan_changes.get(source) {
             wake.send_replace(());
@@ -174,6 +219,7 @@ impl Service {
 
     pub fn router(self) -> Router {
         let plan_router = netting_plan::routes(self.clone());
+        let settlement_router = settlement::routes(self.clone());
         Router::new()
             .route("/api/auth/status", get(auth_status))
             .route("/api/auth/register", post(auth_register))
@@ -183,6 +229,10 @@ impl Service {
             .route("/api/auth/users/{id}/role", put(set_role))
             .route("/api/native/sources", get(sources))
             .route("/api/native/sources/{id}/snapshot", get(snapshot))
+            .route(
+                "/api/native/sources/{id}/settlements/{day}",
+                get(settlement::receipt),
+            )
             .route("/api/native/sources/{id}/market", get(market_day))
             .route("/api/native/sources/{id}/rates", get(account_rates))
             .route(
@@ -210,6 +260,7 @@ impl Service {
             .route_layer(middleware::from_fn_with_state(self, authenticate))
             .route_layer(tower_http::compression::CompressionLayer::new().gzip(true))
             .merge(plan_router)
+            .merge(settlement_router)
     }
 }
 
@@ -632,7 +683,7 @@ async fn nav_snapshots(
     if !access.view.contains(&id) {
         return Err(forbidden());
     }
-    body(nav::store::list(&s.pool, &id).await?)
+    body(s.account_anchors(&id).await?)
 }
 /// The operator states the opening gross inventory; the trade log is cut at
 /// its current tip and the inventory priced at the completed-minute close.
@@ -795,7 +846,7 @@ async fn account_nav_report(
             "当前分钟行情计价仅支持最长 31 天的区间".into(),
         ));
     }
-    let Some(anchor) = nav::store::load(&s.pool, id, start).await? else {
+    let Some(anchor) = s.account_anchor_at(id, start).await? else {
         return Ok(nav::Report::unavailable(
             id,
             0,
@@ -853,8 +904,40 @@ async fn account_nav_report(
     } else {
         (end, &[][..], false, None)
     };
-    Ok(nav::service::timeline(
-        &anchor,
+    let replay_anchor = if start < anchor.snapshot_us {
+        s.account_history(&anchor)
+            .context("historical NAV successor changed")?
+            .prepend(&anchor, &mut fills, end)?
+    } else {
+        anchor
+    };
+    let unavailable = |reason| {
+        nav::Report::unavailable(id, replay_anchor.snapshot_us, start, end, through, reason)
+    };
+    let receipts =
+        match settlement::reconcile_fees(s, id, start, end, false, fills.iter_mut()).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(
+                    source_id = id,
+                    ?error,
+                    "native NAV settlement reconciliation unavailable"
+                );
+                return Ok(unavailable(
+                    "结算手续费无法与账户成交核对，请检查结算归档和成交同步".into(),
+                ));
+            }
+        };
+    if let Err(error) = super::settlement::verify_closed_days(
+        &receipts,
+        &fills,
+        &replay_anchor.trading_day,
+        end.min(through),
+    ) {
+        return Ok(unavailable(error.to_string()));
+    }
+    let mut report = nav::service::timeline(
+        &replay_anchor,
         fills,
         s.market_data.as_deref(),
         s.reference_service.as_deref(),
@@ -868,7 +951,14 @@ async fn account_nav_report(
             interval_us,
         },
     )
-    .await)
+    .await;
+    if symbols.is_empty()
+        && s.config.settlement_writers_hash.contains_key(id)
+        && let Err(error) = settlement::account_income(&mut report, &receipts, true)
+    {
+        return Ok(unavailable(error.to_string()));
+    }
+    Ok(report)
 }
 
 fn load_cost_reference(
@@ -926,16 +1016,18 @@ async fn cost_report(
     let day = query.trading_day;
     let read_day = day.clone();
     let read_id = id.clone();
-    let (mut pack, facts, reference_error) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let _guard = guard;
-        let (pack, error) = load_cost_reference(&config, &read_id, &read_day);
-        let facts = reader::with_db(&rocks, &source, |db| {
-            reader::read_cost_facts_from_db(&source, db, &read_day)
-        })?;
-        Ok((pack, facts, error))
-    })
-    .await
-    .map_err(anyhow::Error::from)??;
+    let (mut pack, mut facts, reference_error) =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let _guard = guard;
+            let (pack, error) = load_cost_reference(&config, &read_id, &read_day);
+            let facts = reader::with_db(&rocks, &source, |db| {
+                reader::read_cost_facts_from_db(&source, db, &read_day)
+            })?;
+            Ok((pack, facts, error))
+        })
+        .await
+        .map_err(anyhow::Error::from)??;
+    settlement::cost_fees(&s, &id, facts.fills.iter_mut()).await?;
     let market_error = augment_cost_reference(&s, &mut pack, super::now_us()).await;
     let mut report = tokio::task::spawn_blocking(move || {
         cost::build(&id, &day, pack.as_ref(), facts, super::now_us())

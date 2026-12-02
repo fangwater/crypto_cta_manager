@@ -399,6 +399,12 @@ pub(super) async fn report(
             warnings.push("部分原生分钟行情暂不可用；保留已覆盖的参考及事实成交。".into());
         }
         let id = query.source_id.clone();
+        super::super::settlement::cost_fees(
+            &s,
+            &id,
+            days.iter_mut().flat_map(|day| day.facts.fills.iter_mut()),
+        )
+        .await?;
         let build_permit = admission.clone();
         reports = tokio::task::spawn_blocking(move || {
             let _permit = build_permit;

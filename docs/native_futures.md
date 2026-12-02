@@ -96,6 +96,10 @@ HTTP API 只监听 loopback，前端保留 `/manager/` 和同源 `/manager/api/`
 净值快照。易达 Exec 尚未发布账户资金，其权益类指标保持不可用。Manager 不估算权益或
 保证金，也不写执行库或柜台。
 
+自 2026-12-02 起，创元账户增加独立的日终结算归档。工作日北京时间 20:45 和 09:10，外网 `sh_dev` 的 `ctp-settlement.timer` 查询柜台并通过原有 SSH 隧道推送已核验回执。本地 Manager 接收归档，历史日优先使用结算单的上日权益、日终权益及保证金。日收益等于日终权益减上日权益，再剔除外部本金净流入。已确认的利息收入和手续费返还分别计入账户。日期选择包含结算和资金观察的交易日。较新的盘中观察继续显示柜台时点数值。
+
+现有 CN 数据库显式执行 `scripts/apply_native_settlements_schema.sql`。在 Manager 主机凭据文件配置 `CN_FUTURES_SETTLEMENT_WRITERS`，JSON 键为启用的 CTP source ID，值为该来源独占上传令牌的环境变量名。机器接口 `GET /api/native/settlements/{id}` 返回交易日与原件 SHA-256，`PUT /api/native/settlements/{id}/{YYYYMMDD}` 保存回执。按账户、交易日、摘要去重并保留不同原件的版本，查询按采集时间选用最新版本。首次上线回补了 2026-11-19 至 2026-12-01 的九个交易日，逐笔实收费用共 518.91 元。[净值与结算口径](native_nav.md)
+
 2026-11-23 部署：本机库显式执行 `apply_native_equity_schema.sql`；本机 Manager 发布
 `20261123T071517Z-c6cf0e2-broker-equity`，只重启 `cn-futures-manager`。sh_dev 收盘后同时换装
 ctp-trader 与 Viz（`mkt_signal` `86b21d5b`），导出器 `9a826b4` 配置 `account_funds_url`。

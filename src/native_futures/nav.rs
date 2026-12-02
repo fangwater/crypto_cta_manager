@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub(crate) mod attribution;
 pub(crate) mod comparison;
+pub(crate) mod history;
 pub mod service;
 pub mod source;
 pub mod store;
@@ -103,7 +104,7 @@ pub struct Inventory {
     pub yesterday: i64,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InitialPosition {
     pub venue: String,
@@ -114,7 +115,7 @@ pub struct InitialPosition {
     pub reference_price: f64,
     pub contract_multiplier: f64,
 }
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Anchor {
     pub source_id: String,
@@ -159,7 +160,8 @@ impl Anchor {
 }
 /// One factual exchange fill from `cn_trade_updates` (or, for strategy NAV,
 /// one strategy's share of it from `cn_uniform_orders`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Fill {
     /// Record key time; orders fills with the same receipt time.
     pub key_us: i64,
@@ -175,10 +177,15 @@ pub struct Fill {
     pub received_us: i64,
     /// Exec's CNY commission for this record; unknown when absent.
     pub commission_cny: Option<f64>,
+    /// CTP execution fee pending confirmation by its trading day's settlement.
+    #[serde(skip)]
+    pub provisional_commission_cny: Option<f64>,
+    /// Reviewed terms for this archived fill's contract and offset. Always an estimate.
+    #[serde(default)]
+    pub archived_fee_rate: Option<reference::Fee>,
 }
 
 impl Fill {
-
     fn estimated_fee(
         &self,
         multiplier: f64,
@@ -187,11 +194,22 @@ impl Fill {
         if self.commission_cny.is_some() {
             return Ok(None);
         }
+        if self.provisional_commission_cny.is_some() {
+            return Ok(self.provisional_commission_cny);
+        }
         self.rate_fee(multiplier, rates)
     }
     /// The fee implied by the latest observed contract rates, whether or not
     /// the counter reported one.
     fn rate_fee(&self, multiplier: f64, rates: Option<&[AccountRates]>) -> Result<Option<f64>> {
+        if let Some(rate) = &self.archived_fee_rate {
+            let amount = rate.amount(self.lots, self.price, multiplier);
+            ensure!(
+                amount.is_finite(),
+                "historical commission estimate overflow"
+            );
+            return Ok(Some(amount));
+        }
         let rate = rates
             .into_iter()
             .flatten()
@@ -471,6 +489,7 @@ fn shanghai_second(at_us: i64) -> i64 {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Point {
+    pub settlement_income_cny: f64,
     pub timestamp_us: i64,
     pub nav_before_fees_cny: f64,
     pub realized_cny: f64,
@@ -558,6 +577,8 @@ pub struct MarketSummary {
 }
 #[derive(Debug, Serialize)]
 pub struct Report {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settlement: Option<super::settlement::IncomeSummary>,
     pub source_id: String,
     pub ready: bool,
     pub reason: Option<String>,
@@ -613,6 +634,7 @@ impl Report {
             reason: Some(reason),
             currency: "CNY",
             valuation: "native_lot_fifo_completed_minute_close",
+            settlement: None,
             snapshot_us: (anchor > 0).then_some(anchor),
             start_us: start,
             end_us: end,
@@ -703,6 +725,7 @@ fn point(at: i64, value: Amounts, baseline: Amounts, fees: &Fees) -> Result<Poin
         "native NAV total overflow"
     );
     Ok(Point {
+        settlement_income_cny: 0.0,
         timestamp_us: at,
         nav_before_fees_cny: nav,
         realized_cny: realized,
@@ -1025,6 +1048,7 @@ fn build_selected(
         reason,
         currency: "CNY",
         valuation: "native_lot_fifo_completed_minute_close",
+        settlement: None,
         snapshot_us: Some(anchor.snapshot_us),
         start_us,
         end_us,

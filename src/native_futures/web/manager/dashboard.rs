@@ -360,6 +360,20 @@ fn finite_notionals(long: f64, short: f64) -> Option<(f64, f64)> {
     (long.is_finite() && short.is_finite()).then_some((long, short))
 }
 
+async fn nav_fingerprint(s: &Service, id: &str, anchor: &nav::Anchor) -> anyhow::Result<String> {
+    let mut value = crate::native_futures::netting::fingerprint(anchor)?;
+    if s.config.settlement_writers_hash.contains_key(id) {
+        let row: (i64, Option<i64>) = sqlx::query_as(
+            "SELECT count(*), max(queried_us) FROM cn_futures_settlements WHERE source_id=$1",
+        )
+        .bind(id)
+        .fetch_one(&s.pool)
+        .await?;
+        value.push_str(&format!("/{}-{}", row.0, row.1.unwrap_or_default()));
+    }
+    Ok(value)
+}
+
 async fn refresh_cumulative_nav(
     s: &Service,
     id: &str,
@@ -368,7 +382,7 @@ async fn refresh_cumulative_nav(
 ) -> Option<CachedNav> {
     let cut = sample.nav_cut?;
     let anchor = nav::store::first(&s.pool, id).await.ok()??;
-    let anchor_fingerprint = crate::native_futures::netting::fingerprint(&anchor).ok()?;
+    let anchor_fingerprint = nav_fingerprint(s, id, &anchor).await.ok()?;
     let now = crate::native_futures::now_us();
     if let Some(entry) = sample
         .nav
@@ -404,7 +418,8 @@ async fn cumulative_nav(
     anchor: &nav::Anchor,
     cut: NavCut,
 ) -> Option<nav::Report> {
-    let start_ms = anchor.snapshot_us / 1000 + i64::from(anchor.snapshot_us % 1000 != 0);
+    let start = s.account_start(anchor);
+    let start_ms = start / 1000 + i64::from(start % 1000 != 0);
     let end_ms = cut.at_us / 1000;
     if end_ms <= start_ms || (end_ms - start_ms) * 1000 > nav::MAX_WINDOW_US {
         return None;
@@ -435,7 +450,7 @@ async fn cumulative_nav(
     {
         report = closed;
     }
-    if !report.ready || report.snapshot_us != Some(anchor.snapshot_us) {
+    if !report.ready || report.snapshot_us != Some(start) {
         return None;
     }
     // The async valuation may overlap a replica commit or source replacement.
@@ -577,6 +592,8 @@ struct NativeOverviewRow {
     funds_as_of_ms: Option<i64>,
     funds_historical_reason: Option<&'static str>,
     funds_trading_day: Option<String>,
+    settlement_interest_cny: Option<f64>,
+    settlement_fee_rebate_cny: Option<f64>,
 }
 
 /// Dates are native trading days: a night session belongs to the next day,
@@ -602,8 +619,14 @@ pub(super) async fn overview(
     for source in visible(&s, &access) {
         let sample = s.overview.sample(&source.id);
         let position = sample.position();
-        let anchors = nav::store::list(&s.pool, &source.id).await?;
+        let anchors = s.account_anchors(&source.id).await?;
         let saved = saved_equity(&s, &source.id).await;
+        let settled = if s.config.settlement_writers_hash.contains_key(&source.id) {
+            crate::native_futures::settlement::daily_summaries(&s.pool, &source.id).await?
+        } else {
+            Vec::new()
+        };
+        dates.extend(settled.iter().filter_map(|r| dashed(&r.trading_day)));
         let current = current_funds(&sample, &saved, now_us);
         let live_notionals = position.and_then(|obs| obs.holdings.notionals);
         let days = with_current(
@@ -638,6 +661,8 @@ pub(super) async fn overview(
             funds_as_of_ms: None,
             funds_historical_reason: None,
             funds_trading_day: None,
+            settlement_interest_cny: None,
+            settlement_fee_rebate_cny: None,
         };
         if let Some(day) = &selected_day {
             row.queried_at_ms = now_ms;
@@ -695,6 +720,60 @@ pub(super) async fn overview(
             native.position_as_of_ms = position.map(|obs| obs.holdings.cut.at_us / 1000);
             native.position_historical_reason = sample.position_reason(position);
         }
+        let statement = match &selected_day {
+            Some(day) => settled.iter().find(|r| r.trading_day == *day),
+            None => settled.last().filter(|r| {
+                current
+                    .as_ref()
+                    .is_none_or(|c| r.trading_day >= c.funds.trading_day)
+            }),
+        };
+        if let Some(r) = statement {
+            use crate::native_futures::settlement::{cny, drawdown};
+            let through = settled.partition_point(|d| d.trading_day <= r.trading_day);
+            let as_of = r.posting_us()? / 1000;
+            row.date_ms = Some(as_of);
+            row.yesterday_equity = Some(cny(r.amounts.opening));
+            row.equity = Some(cny(r.amounts.equity));
+            row.today_profit = r.profit();
+            row.profit_percent = row
+                .today_profit
+                .filter(|_| r.amounts.opening > 0)
+                .map(|v| v / cny(r.amounts.opening) * 100.);
+            row.margin = Some(cny(r.amounts.margin));
+            row.margin_kind = Some("initial".into());
+            row.margin_percent = (r.amounts.equity > 0)
+                .then(|| r.amounts.margin as f64 / r.amounts.equity as f64 * 100.);
+            row.long_leverage = row
+                .long_position
+                .filter(|_| r.amounts.equity > 0)
+                .map(|v| v / cny(r.amounts.equity));
+            row.short_leverage = row
+                .short_position
+                .filter(|_| r.amounts.equity > 0)
+                .map(|v| v / cny(r.amounts.equity));
+            row.max_drawdown_15d_percent = drawdown(&settled[..through], None);
+            row.collection_status = Some("historical".into());
+            native.funds_as_of_ms = Some(as_of);
+            native.funds_status = Some("historical");
+            native.funds_trading_day = Some(r.trading_day.clone());
+            native.funds_historical_reason = Some("柜台日终结算单");
+            native.settlement_interest_cny = Some(cny(
+                r.net_transfer(crate::native_futures::settlement::Kind::Interest)
+            ));
+            native.settlement_fee_rebate_cny = Some(cny(
+                r.net_transfer(crate::native_futures::settlement::Kind::FeeRebate)
+            ));
+        } else if selected_day.is_none()
+            && !settled.is_empty()
+            && let Some(current) = &current
+        {
+            let through = settled.partition_point(|r| r.trading_day < current.funds.trading_day);
+            row.max_drawdown_15d_percent = crate::native_futures::settlement::drawdown(
+                &settled[..through],
+                Some(&current.funds),
+            );
+        }
         native.row = row;
         accounts.push(native);
     }
@@ -728,7 +807,9 @@ pub(super) async fn dashboard(
         let observed = sample.snapshot.as_deref();
         let account = aliases.get(id).unwrap_or(&source.account);
         let anchor = nav::store::first(&s.pool, id).await?;
-        let first_anchor_us = anchor.as_ref().map(|anchor| anchor.snapshot_us);
+        let history = anchor.as_ref().and_then(|a| s.account_history(a));
+        let opening = history.map(|h| &h.opening).or(anchor.as_ref());
+        let first_anchor_us = opening.map(|a| a.snapshot_us);
         let can_configure = access.configure.contains(id);
         let position = sample.position();
         let current_position_count = position
@@ -744,10 +825,10 @@ pub(super) async fn dashboard(
         let strategy_anchor = portfolio
             .filter(|p| p.targets.keys().all(|name| scope.can_view(name)))
             .map(|p| p.anchor.snapshot_us);
-        let anchor_fingerprint = anchor
-            .as_ref()
-            .map(crate::native_futures::netting::fingerprint)
-            .transpose()?;
+        let anchor_fingerprint = match &anchor {
+            Some(a) => Some(nav_fingerprint(&s, id, a).await?),
+            None => None,
+        };
         let cached = sample.nav.as_ref().filter(|entry| {
             sample.nav_cut.is_some_and(|cut| cut.can_reuse(entry.cut))
                 && Some(entry.anchor_fingerprint.as_str()) == anchor_fingerprint.as_deref()
@@ -762,10 +843,15 @@ pub(super) async fn dashboard(
         let last_fill = observed
             .and_then(|snapshot| snapshot.fills.first())
             .map(|fill| fill.received_us);
-        let first_fill = observed
-            .filter(|snapshot| snapshot.fills.len() == snapshot.total_fills)
-            .and_then(|snapshot| snapshot.fills.last())
-            .map(|fill| fill.received_us);
+        let first_fill = history
+            .and_then(|h| h.fills.first())
+            .map(|f| f.received_us)
+            .or_else(|| {
+                observed
+                    .filter(|snapshot| snapshot.fills.len() == snapshot.total_fills)
+                    .and_then(|snapshot| snapshot.fills.last())
+                    .map(|fill| fill.received_us)
+            });
         // Account configure grants govern aliases and access lists. The
         // domestic allocator uses its own native execution plan interface.
         accounts.push(json!({
@@ -802,9 +888,9 @@ pub(super) async fn dashboard(
             "source_id": id, "account": account, "configured_venue": source.adapter,
             "estimated_fee_rate": null, "maker_fee_rate": null, "taker_fee_rate": null, "quote_fee_rates": {},
             "initial_position_snapshot_ts_us": first_anchor_us,
-            "initial_position_count": anchor.as_ref().map(|anchor| anchor.positions.len()),
+            "initial_position_count": opening.map(|anchor| anchor.positions.len()),
             "order_event_count": observed.map(|snapshot| snapshot.total_orders),
-            "fill_count": observed.map(|snapshot| snapshot.total_fills),
+            "fill_count": observed.map(|snapshot| snapshot.total_fills + history.map_or(0, |h| h.fills.len())),
             "volume_quote": fees.map(|f| f.volume_cny),
             "unknown_liquidity_fill_count": fees.map(|f| f.fill_count),
             "unknown_liquidity_volume_quote": fees.map(|f| f.volume_cny),

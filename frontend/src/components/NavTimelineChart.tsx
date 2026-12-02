@@ -13,6 +13,8 @@ import type {
   FeeMode,
   FundingNavPoint,
   FundingNavSeriesKey,
+  NativeSettlementIncome,
+  SettlementSeriesKey,
   NavSeriesKey,
   NavTimelinePoint,
   StrategyNavTimeline,
@@ -39,6 +41,7 @@ interface Props {
   points: NavTimelinePoint[]
   theoretical: TheoreticalNavTimeline[]
   fundingPoints?: FundingNavPoint[]
+  settlement?: NativeSettlementIncome
   fundingIsEstimate?: boolean
   strategyFunding?: StrategyFundingEstimate[]
   symbolPoints: SymbolNavTimeline[]
@@ -73,6 +76,8 @@ export const navSeriesMeta: Record<
   nav_change_before_fee_quote: { label: '费前净值', color: '#2563a7' },
   nav_change_after_fee_quote: { label: '费后净值', color: '#176b5b' },
   funding_income_quote: { label: 'Funding（累计资金费）', color: '#d97706' },
+  interest_cny: { label: '累计利息收入', color: '#047e9a' },
+  fee_rebate_cny: { label: '累计手续费返还', color: '#ac4f80' },
   total_nav_before_fee_quote: { label: '费前总体净值（含 funding）', color: '#0891b2' },
   total_nav_after_fee_quote: { label: '费后总体净值（含 funding）', color: '#15803d' },
   theoretical_nav_before_fee_quote: {
@@ -131,6 +136,19 @@ export function referenceForSeries(key: NavSeriesKey, references: TheoreticalNav
 
 function isTheoreticalSeries(key: NavSeriesKey) {
   return key.startsWith('theoretical_')
+}
+
+function settlementSeries(key: SettlementSeriesKey, days: NativeSettlementIncome['days'], points: NavTimelinePoint[]) {
+  if (!days.length || !points.length) return []
+  const data = [[points[0].ts_us / 1000, 0]]
+  let cents = 0
+  for (const day of days) {
+    cents += Math.round(day[key] * 100)
+    data.push([day.posting_us / 1000, cents / 100])
+  }
+  const end = points[points.length - 1].ts_us / 1000
+  if (end > data[data.length - 1][0]) data.push([end, cents / 100])
+  return data
 }
 
 function money(value: number) {
@@ -204,6 +222,7 @@ export function NavTimelineChart({
   points,
   theoretical,
   fundingPoints,
+  settlement,
   fundingIsEstimate,
   strategyFunding,
   symbolPoints,
@@ -230,7 +249,10 @@ export function NavTimelineChart({
             const reference = referenceForSeries(key, theoretical)
             const meta = { ...navSeriesMeta[key], label: navSeriesLabel(key, reference?.execution_model, native) }
             const isTheoretical = isTheoreticalSeries(key)
-            const data = isTheoretical
+            const isSettlement = key === 'interest_cny' || key === 'fee_rebate_cny'
+            const data = isSettlement
+              ? settlementSeries(key, settlement?.days ?? [], points)
+              : isTheoretical
               ? (reference?.points ?? []).map((point) => [
                   point.ts_us / 1_000,
                   key.endsWith('after_fee_quote')
@@ -250,7 +272,7 @@ export function NavTimelineChart({
               showSymbol: false,
               sampling: 'lttb' as const,
               connectNulls: true,
-              step: isTheoretical || key === 'funding_income_quote' ? ('end' as const) : undefined,
+              step: isSettlement || isTheoretical || key === 'funding_income_quote' ? ('end' as const) : undefined,
               lineStyle: {
                 width:
                   key === 'nav_change_after_fee_quote' ||
@@ -404,6 +426,7 @@ export function NavTimelineChart({
     symbolPoints,
     theoretical,
     fundingPoints,
+    settlement,
     fundingIsEstimate,
     strategyFunding,
     visibleSeries,

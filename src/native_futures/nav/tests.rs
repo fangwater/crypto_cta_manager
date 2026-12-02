@@ -38,6 +38,8 @@ fn fill(seq: i64, side: Side, offset: Offset, lots: i64, price: f64, time: i64) 
         price,
         received_us: time,
         commission_cny: Some(0.0),
+        archived_fee_rate: None,
+        provisional_commission_cny: None,
     }
 }
 fn prices() -> BTreeMap<(String, String), MarketPrices> {
@@ -574,7 +576,10 @@ fn trading_segments_merge_published_minutes_and_leave_recesses_out() {
     };
     // Two contracts: one trades minutes 1-3 and 10-11, the other 3-4.
     let markets = BTreeMap::from([
-        (("SHFE".to_owned(), "rb2701".to_owned()), prices(&[1, 2, 3, 10, 11])),
+        (
+            ("SHFE".to_owned(), "rb2701".to_owned()),
+            prices(&[1, 2, 3, 10, 11]),
+        ),
         (("SHFE".to_owned(), "hc2701".to_owned()), prices(&[3, 4])),
     ]);
     assert_eq!(
@@ -582,5 +587,82 @@ fn trading_segments_merge_published_minutes_and_leave_recesses_out() {
         vec![(at(0), at(4)), (at(9), at(11))]
     );
     // The window bounds both the minutes and the first segment start.
-    assert_eq!(trading_segments(&markets, at(2), at(10)), vec![(at(2), at(4)), (at(9), at(10))]);
+    assert_eq!(
+        trading_segments(&markets, at(2), at(10)),
+        vec![(at(2), at(4)), (at(9), at(10))]
+    );
+}
+
+#[test]
+fn archived_fills_reconcile_the_cut_and_keep_estimated_fees_in_their_window() {
+    let open = anchor();
+    let mut live = Anchor {
+        store_id: "successor".into(),
+        trades_key: 0,
+        snapshot_us: at() + 90_000_000,
+        positions: vec![position(Side::Buy, 1, 0, 107.0)],
+        ..open.clone()
+    };
+    let mut closed = fill(
+        4,
+        Side::Sell,
+        Offset::CloseToday,
+        1,
+        100.0,
+        at() + 60_000_000,
+    );
+    closed.commission_cny = None;
+    closed.archived_fee_rate = Some(reference::Fee {
+        per_lot: 2.0,
+        notional_rate: 0.001,
+    });
+    let history = history::History {
+        opening: open,
+        successor: live.clone(),
+        fills: vec![fill(3, Side::Buy, Offset::Open, 2, 105.0, at()), closed],
+    };
+    history.validate().unwrap();
+    let current = fill(
+        1,
+        Side::Sell,
+        Offset::CloseToday,
+        1,
+        110.0,
+        at() + 120_000_000,
+    );
+    let mut combined = vec![current.clone()];
+    let replay = history
+        .prepend(&live, &mut combined, at() + 180_000_000)
+        .unwrap();
+    let whole = report(&replay, &combined, &prices(), &BTreeMap::new()).unwrap();
+    assert_eq!(whole.fees.fill_count, 3);
+    assert_eq!(whole.fees.estimated_count, 1);
+    near(whole.fees.estimated_known_cny, 3.0);
+    near(whole.summary.unwrap().nav_after_fees_cny.unwrap(), -3.0);
+    let later = window(
+        &live,
+        &[current],
+        &prices().into_values().next().unwrap(),
+        live.snapshot_us,
+        at() + 180_000_000,
+    )
+    .unwrap();
+    assert_eq!(later.fees.fill_count, 1);
+    assert_eq!(later.fees.estimated_count, 0);
+    near(later.summary.unwrap().nav_after_fees_cny.unwrap(), 30.0);
+    let mut prefix = vec![];
+    history.prepend(&live, &mut prefix, at()).unwrap();
+    assert_eq!(prefix.len(), 1);
+    assert!(history.prepend(&live, &mut prefix, at()).is_err());
+    live.positions[0].today = 0;
+    live.positions[0].yesterday = 1;
+    assert!(!history.matches(&live));
+    assert!(
+        history::History {
+            successor: live,
+            ..history
+        }
+        .validate()
+        .is_err()
+    );
 }

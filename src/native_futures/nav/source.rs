@@ -91,6 +91,8 @@ pub fn fill(source_id: &str, trade: records::Trade) -> Fill {
         price: trade.price,
         received_us: trade.received_us,
         commission_cny: trade.commission_cny,
+        provisional_commission_cny: None,
+        archived_fee_rate: None,
     }
 }
 

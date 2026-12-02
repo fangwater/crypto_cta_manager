@@ -392,6 +392,7 @@ mod tests {
         assert_eq!(schedule.len(), 1);
         assert_eq!(schedule.keys().next().unwrap().0, execution);
         let sample = |timestamp_us, fee| Point {
+            settlement_income_cny: 0.0,
             timestamp_us,
             fees_cny: Some(fee),
             nav_before_fees_cny: 0.0,

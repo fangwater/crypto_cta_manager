@@ -9,6 +9,7 @@ pub mod reader;
 pub mod records;
 pub mod reference;
 pub mod reference_data;
+pub(crate) mod settlement;
 pub mod state;
 pub mod sync;
 pub mod web;

@@ -74,6 +74,7 @@ import type {
   NavSeriesKey,
   NavTotals,
   NativeNavFeeEvidence,
+  NativeSettlementIncome,
   SourceNavReport,
   TimelineChartMode,
   TimelineSnapshot,
@@ -120,6 +121,8 @@ const domesticSeriesOptions: NavSeriesKey[] = [
   'theoretical_native_vwap_after_fee_quote',
   'theoretical_native_twap5m_after_fee_quote',
   'theoretical_native_vwap5m_after_fee_quote',
+  'interest_cny',
+  'fee_rebate_cny',
 ]
 
 const ZERO_TOTALS: NavTotals = {
@@ -556,12 +559,16 @@ function NavPage() {
   const fundingValue = displayed.value
   const fundingIncome = displayed.income
   const hasFunding = displayed.kind !== 'unavailable'
+  const settlement = native && selectedSymbols === null ? timeline?.report.settlement : null
   const strategyChart = chartMode === 'strategies' || chartMode === 'strategyFunding'
   const fundingLabel = (key: NavSeriesKey) => {
     const label = navSeriesLabel(key, referenceForSeries(key, timeline?.theoretical)?.execution_model, native)
     return usesEstimatedFunding ? label.replace('Funding', '估算 Funding').replace('funding', '估算 funding') : label
   }
   const availableSeries = (key: NavSeriesKey) => {
+    if (key === 'interest_cny' || key === 'fee_rebate_cny') {
+      return pnlMode === 'account' && Boolean(settlement?.days.length)
+    }
     if (key.startsWith('theoretical_')) {
       const reference = referenceForSeries(key, timeline?.theoretical)
       if (native) return Boolean(reference?.points.length)
@@ -934,6 +941,7 @@ function NavPage() {
           evidence={noSymbolsSelected ? undefined : timeline?.report.fee_evidence}
           funds={dashboard?.accounts?.find(account => account.source_id === scope)?.account_funds}
         /> : dashboard && <LiquidityExecutionAnalysis totals={totals ?? ZERO_TOTALS} />}
+        {settlement && <SettlementIncomePanel value={settlement} accountNav={pnlMode === 'account'} />}
         {!noSymbolsSelected && timeline?.execution_slippage.map((value, index) => <ExecutionSlippagePanel key={index} value={value} model={timeline.theoretical[index]?.execution_model} />)}
         {!native && !noSymbolsSelected && <FundingPanel value={timeline?.funding} accountTotals={pnlMode === 'account'} selectedForNav={displayed.kind === 'actual'} />}
         {!native && !noSymbolsSelected && <FundingEstimatePanel value={estimate} />}
@@ -1022,6 +1030,7 @@ function NavPage() {
                   points={timeline.report.points}
                   theoretical={timeline.theoretical}
                   fundingPoints={fundingValue?.points}
+                  settlement={settlement ?? undefined}
                   fundingIsEstimate={usesEstimatedFunding}
                   strategyFunding={estimate?.strategies}
                   symbolPoints={timeline.report.symbol_points}
@@ -1437,6 +1446,22 @@ function NavPage() {
   )
 }
 
+function SettlementIncomePanel({ value, accountNav }: { value: NativeSettlementIncome; accountNav: boolean }) {
+  return <section className="chart-section" aria-label="账户结算收入">
+    <div className="panel-heading">
+      <h2>账户结算收入</h2>
+      <span className="generation-time">区间已归档 {value.days.length} 个交易日</span>
+    </div>
+    <div className="summary-strip nav-analysis-stats">
+      <AnalysisMetric label="利息收入" value={moneyWithUnit(value.interest_cny, 'CNY')} detail="结算单列示的利息返还" />
+      <AnalysisMetric label="手续费返还" value={moneyWithUnit(value.fee_rebate_cny, 'CNY')} detail="期货公司实际入账的手续费返还" />
+    </div>
+    <p className="chart-notice">{accountNav ? '账户净值包含已归档的两项收入。' : '两项收入归账户所有，策略收益单独计算。'}日结金额按交易日北京时间 18:00 展示。</p>
+    {value.missing_weekdays.length > 0 && <p className="chart-notice" role="status">以下工作日尚无结算单，区间金额仅含已归档记录。{value.missing_weekdays.join('、')}</p>}
+    {value.unclassified_days.length > 0 && <p className="chart-notice" role="status">以下交易日仍有待核实款项。{value.unclassified_days.join('、')}</p>}
+  </section>
+}
+
 function NativeCommissionAnalysis({ evidence, funds }: { evidence?: NativeNavFeeEvidence; funds?: DashboardAccount['account_funds'] }) {
   const amount = (count: number, total: number) => count > 0 ? `${money(total)} CNY` : '—'
   const commission = funds?.trading_day ? funds.trading_day_commission_cny : null
@@ -1449,8 +1474,9 @@ function NativeCommissionAnalysis({ evidence, funds }: { evidence?: NativeNavFee
       </div>
       <div className="summary-strip nav-analysis-stats">
         {commission != null && funds?.trading_day && <AnalysisMetric label="柜台交易日手续费" value={`${money(commission)} CNY`} detail={`交易日 ${funds.trading_day} · ${timestampUs(funds.observed_us)}`} />}
-        {evidence && evidence.actual_count > 0 && <AnalysisMetric label="区间逐笔实收" value={amount(evidence.actual_count, evidence.actual_known_cny)} detail={`${integer(evidence.actual_count)} 笔有柜台费用回报`} />}
-        {evidence && <AnalysisMetric label="区间费率估算" value={amount(evidence.rate_count ?? 0, evidence.rate_known_cny ?? 0)} detail={`${integer(evidence.rate_count ?? 0)} 笔按合约和开平费率估算（含已有实收，供对照）${evidence.estimated_count > 0 ? ` · 其中 ${integer(evidence.estimated_count)} 笔无柜台回报，按费率计入净值` : ''}`} />}
+        {evidence && evidence.actual_count > 0 && <AnalysisMetric label="区间逐笔实收" value={amount(evidence.actual_count, evidence.actual_known_cny)} detail={`${integer(evidence.actual_count)} 笔有柜台费用依据`} />}
+        {evidence && evidence.estimated_count > 0 && <AnalysisMetric label="区间暂估入账" value={amount(evidence.estimated_count, evidence.estimated_known_cny)} detail={`${integer(evidence.estimated_count)} 笔成交按暂估费用计入净值`} />}
+        {evidence && <AnalysisMetric label="区间费率估算" value={amount(evidence.rate_count ?? 0, evidence.rate_known_cny ?? 0)} detail={`${integer(evidence.rate_count ?? 0)} 笔按合约和开平费率估算，供对照`} />}
         {evidence && evidence.missing_count > 0 && <AnalysisMetric label="缺少费用依据" value={`${integer(evidence.missing_count)} 笔`} />}
       </div>
     </section>

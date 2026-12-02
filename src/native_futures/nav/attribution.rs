@@ -266,6 +266,8 @@ impl Replay {
                         price: fill.price,
                         received_us: at,
                         commission_cny: fill.commission_cny,
+                        provisional_commission_cny: None,
+                        archived_fee_rate: None,
                     })
                 })
                 .transpose()?;
@@ -285,6 +287,10 @@ impl Replay {
         self.moves = moves;
         self.positions.retain(|(_, key), _| selected.contains(key));
         Ok(())
+    }
+
+    pub(crate) fn fee_shares(&mut self) -> impl Iterator<Item = &mut Fill> {
+        self.moves.iter_mut().filter_map(|m| m.fill.as_mut())
     }
 
     fn available(&self, end: i64) -> BTreeSet<Market> {
@@ -702,6 +708,7 @@ impl Replay {
                 reason,
                 currency: "CNY",
                 valuation: "native_strategy_attribution_completed_minute_close",
+                settlement: None,
                 snapshot_us: Some(self.anchor.snapshot_us),
                 start_us: start,
                 end_us: end,
