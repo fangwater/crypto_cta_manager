@@ -849,7 +849,7 @@ function NavPage() {
           </div>
         </section>
 
-        {retainedRangeAdjusted && startMs != null && (
+        {!native && retainedRangeAdjusted && startMs != null && (
           <div className="chart-notice" role="status">
             30D 已按当前可查询范围对齐，实际与理论净值均从 {timestampUs(startMs * 1_000)} 计算。
           </div>
