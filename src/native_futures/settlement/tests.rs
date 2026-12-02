@@ -63,6 +63,20 @@ fn fill() -> Fill {
 }
 
 #[test]
+fn archived_income_stops_at_the_selected_day_and_distinguishes_zero_from_absence() {
+    let mut second = receipt();
+    second.trading_day = "20261123".into();
+    second.transfers[0].kind = Kind::FeeRebate;
+    let rows = [receipt(), second];
+    assert!(archived_income(&rows, Some("20261119")).is_none());
+    let first = archived_income(&rows, Some("20261122")).unwrap();
+    assert_eq!((first.interest_cny, first.fee_rebate_cny), (10., 0.));
+    assert_eq!(first.through_day, "20261120");
+    let latest = archived_income(&rows, None).unwrap();
+    assert_eq!((latest.interest_cny, latest.fee_rebate_cny), (10., 10.));
+}
+
+#[test]
 fn income_excludes_cash_contributions_and_unidentified_transfers_stay_unknown() {
     let mut r = receipt();
     r.validate("ctp_test", "20261120").unwrap();

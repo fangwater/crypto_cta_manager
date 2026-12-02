@@ -363,7 +363,11 @@ fn after_anchor<'a>(anchor: &Anchor, fills: &'a [Fill], end_us: i64) -> Vec<&'a 
 
 /// Long/short lots per contract after replaying the factual fills on the
 /// anchor's opening inventory with native open/close semantics.
-pub(crate) fn inventory(anchor: &Anchor, fills: &[Fill]) -> Result<BTreeMap<Market, (i64, i64)>> {
+pub(crate) fn inventory(
+    anchor: &Anchor,
+    fills: &[Fill],
+    at_us: i64,
+) -> Result<BTreeMap<Market, (i64, i64)>> {
     anchor.validate()?;
     let mut ledgers: BTreeMap<Market, MarketLedger> = BTreeMap::new();
     for p in &anchor.positions {
@@ -372,7 +376,7 @@ pub(crate) fn inventory(anchor: &Anchor, fills: &[Fill]) -> Result<BTreeMap<Mark
             .or_default()
             .seed(p, &anchor.trading_day);
     }
-    for fill in after_anchor(anchor, fills, i64::MAX) {
+    for fill in after_anchor(anchor, fills, at_us) {
         ensure!(
             fill.source_id == anchor.source_id && fill.trading_day >= anchor.trading_day,
             "成交属于其他账户或早于起始快照的交易日"

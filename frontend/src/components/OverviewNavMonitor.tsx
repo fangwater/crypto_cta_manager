@@ -8,6 +8,8 @@ import { ApiError, getNavMonitor, type NavMonitor } from '../api'
 import { isNativeFuturesVenue, money, quoteUnit } from '../format'
 import { isExternalOverview, type OverviewRow } from '../lib/accountOverview'
 import { accountVenueLabel } from '../lib/workspace'
+import { settlementSeries } from '../lib/settlementIncome'
+import type { SettlementSeriesKey } from '../types'
 import { routes } from '../lib/routes'
 import { Badge } from './ui/Badge'
 import { Button } from './ui/Button'
@@ -70,8 +72,15 @@ export function OverviewNavMonitor({ accounts, autoRefresh }: { accounts: Overvi
   </section>
 }
 
+type MonitorSeries = 'nav' | SettlementSeriesKey
+const seriesLabels = { nav: '累计净值变化', interest_cny: '累计利息收入', fee_rebate_cny: '累计手续费返还' } as const
+const seriesKeys = ['nav', 'interest_cny', 'fee_rebate_cny'] as const
+
 function AccountNavCard({ account, entry }: { account: OverviewRow; entry?: Entry }) {
+  const [selected, setSelected] = useState<MonitorSeries>('nav')
   const value = entry?.value
+  const income = value?.settlement
+  const series = selected !== 'nav' && income?.[selected] != null ? selected : 'nav'
   const latest = value?.points.at(-1)?.pnl_quote
   const previous = value?.points.at(-2)?.pnl_quote
   const change = latest != null && previous != null ? latest - previous : null
@@ -100,8 +109,14 @@ function AccountNavCard({ account, entry }: { account: OverviewRow; entry?: Entr
       </div>
       <div className="overview-nav-change"><span>本期变化</span><strong className={change == null || change === 0 ? 'text-muted' : change > 0 ? 'text-teal-700' : 'text-rose-600'}>{change == null ? '—' : `${change > 0 ? '+' : ''}${money(change)}`}</strong></div>
     </div>
+    {(income || account.settlement_archive) && <div className="overview-nav-series" role="group" aria-label="净值监控曲线">
+      {seriesKeys.map(key => <button key={key} type="button" aria-pressed={series === key}
+        disabled={key !== 'nav' && income?.[key] == null} onClick={() => setSelected(key)}>
+        {seriesLabels[key]}{key !== 'nav' && <strong>{income?.[key] == null ? '—' : money(income[key]) + ' CNY'}</strong>}
+      </button>)}
+    </div>}
     <div className="relative">
-      <AccountNavChart account={account} entry={entry} />
+      <AccountNavChart account={account} entry={entry} series={series} />
       {!hasPoints && <div className="absolute inset-0 flex items-center justify-center px-8 text-center text-xs text-muted" role="status">{notice ?? (loading ? '正在加载此账户历史' : '此账户暂无可用历史')}</div>}
     </div>
     <footer className="overview-nav-card-footer">
@@ -112,7 +127,7 @@ function AccountNavCard({ account, entry }: { account: OverviewRow; entry?: Entr
   </article>
 }
 
-function AccountNavChart({ account, entry }: { account: OverviewRow; entry?: Entry }) {
+function AccountNavChart({ account, entry, series }: { account: OverviewRow; entry?: Entry; series: MonitorSeries }) {
   const node = useRef<HTMLDivElement>(null)
   const chart = useRef<ReturnType<typeof echarts.init> | null>(null)
   useEffect(() => {
@@ -125,8 +140,11 @@ function AccountNavChart({ account, entry }: { account: OverviewRow; entry?: Ent
   }, [])
   useEffect(() => {
     if (!chart.current) return
-    const latest = entry?.value?.points.at(-1)?.pnl_quote ?? 0
-    const color = latest < 0 ? '#e05271' : '#0d9488'
+    const value = entry?.value
+    const data = series === 'nav' ? value?.points.map(p => [p.ts_ms, p.pnl_quote]) ?? []
+      : settlementSeries(series, value?.settlement?.days ?? [], value?.start_ms ?? 0, value?.end_ms ?? 0)
+    const latest = data.at(-1)?.[1] ?? 0
+    const color = series === 'interest_cny' ? '#047e9a' : series === 'fee_rebate_cny' ? '#ac4f80' : latest < 0 ? '#e05271' : '#0d9488'
     const tint = latest < 0 ? '224, 82, 113' : '13, 148, 136'
     chart.current.setOption({
       animation: false,
@@ -143,7 +161,7 @@ function AccountNavChart({ account, entry }: { account: OverviewRow; entry?: Ent
           if (!point?.value) return ''
           // Only formatted numeric data enters this HTML; account labels stay
           // in React's escaped card header.
-          return `<div class="overview-nav-tooltip-date">${fullTime.format(point.value[0])}</div><div class="overview-nav-tooltip-value"><span>累计变化</span><strong style="color:${color}">${point.value[1] > 0 ? '+' : ''}${money(point.value[1])}</strong></div>`
+          return `<div class="overview-nav-tooltip-date">${fullTime.format(point.value[0])}</div><div class="overview-nav-tooltip-value"><span>${seriesLabels[series]}</span><strong style="color:${color}">${point.value[1] > 0 ? '+' : ''}${money(point.value[1])}</strong></div>`
         },
         textStyle: { color: '#334155', fontSize: 12 },
       },
@@ -175,10 +193,10 @@ function AccountNavChart({ account, entry }: { account: OverviewRow; entry?: Ent
           { offset: 0, color: `rgba(${tint}, .18)` }, { offset: 1, color: `rgba(${tint}, .01)` },
         ]) },
         emphasis: { lineStyle: { width: 2.8 } },
-        data: entry?.value?.points.map(p => [p.ts_ms, p.pnl_quote]) ?? [],
+        data, step: series === 'nav' ? undefined : 'end',
         markLine: { silent: true, symbol: 'none', label: { show: false }, data: [{ yAxis: 0 }], lineStyle: { color: '#b8c7d7', width: 1, type: 'dashed' } },
       }],
     }, { replaceMerge: ['series'] })
-  }, [account.source_id, account.account, entry?.value, entry?.stale])
-  return <div ref={node} className="overview-nav-chart" data-nav-chart={account.source_id} role="img" aria-label={`${account.account} 独立累计净值变化曲线，时间为上海时间`} />
+  }, [account.source_id, account.account, entry?.value, entry?.stale, series])
+  return <div ref={node} className="overview-nav-chart" data-nav-chart={account.source_id} role="img" aria-label={`${account.account} ${seriesLabels[series]}曲线，时间为上海时间`} />
 }

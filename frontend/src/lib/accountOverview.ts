@@ -1,4 +1,4 @@
-import type { SourceSyncState } from '../types'
+import type { NativeArchivedIncome, SourceSyncState } from '../types'
 
 export interface OverviewRow extends SourceSyncState {
   source_id: string
@@ -33,6 +33,9 @@ export interface OverviewRow extends SourceSyncState {
   funds_as_of_ms?: number | null
   funds_status?: 'live' | 'historical' | null
   funds_historical_reason?: string | null
+  settlement_archive?: NativeArchivedIncome | null
+  settlement_interest_cny?: number | null
+  settlement_fee_rebate_cny?: number | null
   funds_trading_day?: string | null
   sdk_market_value?: number | null
 }

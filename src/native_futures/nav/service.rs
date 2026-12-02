@@ -154,14 +154,14 @@ pub(crate) async fn timeline(
 
 /// Value only through the minutes the provider has published: a later minute
 /// of an in-progress day is pending, not missing. The effective end is reported.
-pub(super) fn covered_end(prices: &BTreeMap<Market, MarketPrices>, end_us: i64) -> i64 {
+pub(crate) fn covered_end(prices: &BTreeMap<Market, MarketPrices>, end_us: i64) -> i64 {
     prices
         .values()
         .filter_map(|p| p.covered_through_us)
         .fold(end_us, i64::min)
 }
 
-pub(super) async fn prices(
+pub(crate) async fn prices(
     market: Option<&market_data::Feed>,
     markets: &BTreeSet<Market>,
     start_us: i64,

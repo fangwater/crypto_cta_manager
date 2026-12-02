@@ -75,6 +75,7 @@ import type {
   NavTotals,
   NativeNavFeeEvidence,
   NativeSettlementIncome,
+  NativeArchivedIncome,
   SourceNavReport,
   TimelineChartMode,
   TimelineSnapshot,
@@ -566,6 +567,7 @@ function NavPage() {
   const fundingIncome = displayed.income
   const hasFunding = displayed.kind !== 'unavailable'
   const settlement = native && selectedSymbols === null ? timeline?.report.settlement : null
+  const account = dashboard?.accounts?.find(item => item.source_id === scope)
   const strategyChart = chartMode === 'strategies' || chartMode === 'strategyFunding'
   const fundingLabel = (key: NavSeriesKey) => {
     const label = navSeriesLabel(key, referenceForSeries(key, timeline?.theoretical)?.execution_model, native)
@@ -847,9 +849,6 @@ function NavPage() {
           </div>
         </section>
 
-        {native && timeline && awaitingMinutePrices(timeline.report) && (
-          <p className="chart-notice" role="status">净值已计算至 {timestampUs(timeline.report.end_ts_us)}，后续分钟行情尚待确认。页面每分钟复核一次。</p>
-        )}
         {retainedRangeAdjusted && startMs != null && (
           <div className="chart-notice" role="status">
             30D 已按当前可查询范围对齐，实际与理论净值均从 {timestampUs(startMs * 1_000)} 计算。
@@ -946,11 +945,13 @@ function NavPage() {
           </div>
         </section>
 
+        {native && selectedSymbols === null && (settlement || account?.settlement_archive) && <SettlementIncomePanel
+          value={settlement} archive={account?.settlement_archive} accountNav={pnlMode === 'account'}
+        />}
         {native ? <NativeCommissionAnalysis
           evidence={noSymbolsSelected ? undefined : timeline?.report.fee_evidence}
-          funds={dashboard?.accounts?.find(account => account.source_id === scope)?.account_funds}
+          funds={account?.account_funds}
         /> : dashboard && <LiquidityExecutionAnalysis totals={totals ?? ZERO_TOTALS} />}
-        {settlement && <SettlementIncomePanel value={settlement} accountNav={pnlMode === 'account'} />}
         {!noSymbolsSelected && timeline?.execution_slippage.map((value, index) => <ExecutionSlippagePanel key={index} value={value} model={timeline.theoretical[index]?.execution_model} />)}
         {!native && !noSymbolsSelected && <FundingPanel value={timeline?.funding} accountTotals={pnlMode === 'account'} selectedForNav={displayed.kind === 'actual'} />}
         {!native && !noSymbolsSelected && <FundingEstimatePanel value={estimate} />}
@@ -1455,19 +1456,21 @@ function NavPage() {
   )
 }
 
-function SettlementIncomePanel({ value, accountNav }: { value: NativeSettlementIncome; accountNav: boolean }) {
+function SettlementIncomePanel({ value, archive, accountNav }: {
+  value?: NativeSettlementIncome | null; archive?: NativeArchivedIncome | null; accountNav: boolean
+}) {
   return <section className="chart-section" aria-label="账户结算收入">
     <div className="panel-heading">
       <h2>账户结算收入</h2>
-      <span className="generation-time">区间已归档 {value.days.length} 个交易日</span>
+      {archive && <span className="generation-time">累计至交易日 {archive.through_day}</span>}
     </div>
     <div className="summary-strip nav-analysis-stats">
-      <AnalysisMetric label="利息收入" value={moneyWithUnit(value.interest_cny, 'CNY')} detail="结算单列示的利息返还" />
-      <AnalysisMetric label="手续费返还" value={moneyWithUnit(value.fee_rebate_cny, 'CNY')} detail="期货公司实际入账的手续费返还" />
+      <AnalysisMetric label="累计利息收入" value={moneyWithUnit(archive?.interest_cny, 'CNY')} detail={`所选区间 ${moneyWithUnit(value?.interest_cny, 'CNY')}`} />
+      <AnalysisMetric label="累计手续费返还" value={moneyWithUnit(archive?.fee_rebate_cny, 'CNY')} detail={`所选区间 ${moneyWithUnit(value?.fee_rebate_cny, 'CNY')}`} />
     </div>
-    <p className="chart-notice">{accountNav ? '账户净值包含已归档的两项收入。' : '两项收入归账户所有，策略收益单独计算。'}日结金额按交易日北京时间 18:00 展示。</p>
-    {value.missing_weekdays.length > 0 && <p className="chart-notice" role="status">以下工作日尚无结算单，区间金额仅含已归档记录。{value.missing_weekdays.join('、')}</p>}
-    {value.unclassified_days.length > 0 && <p className="chart-notice" role="status">以下交易日仍有待核实款项。{value.unclassified_days.join('、')}</p>}
+    <p className="chart-notice">{accountNav ? '所选区间内已入账的收入计入账户净值。' : '两项收入归账户所有，策略收益单独计算。'}日结金额按交易日北京时间 18:00 展示。</p>
+    {!!value?.missing_weekdays.length && <p className="chart-notice" role="status">以下工作日尚无结算单，区间金额仅含已归档记录。{value.missing_weekdays.join('、')}</p>}
+    {!!value?.unclassified_days.length && <p className="chart-notice" role="status">以下交易日仍有待核实款项。{value.unclassified_days.join('、')}</p>}
   </section>
 }
 

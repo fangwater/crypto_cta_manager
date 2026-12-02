@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     account_overview::{OverviewAlertSettings, OverviewRow},
     native_futures::funds::{self, BrokerFunds, DailyEquity},
+    native_futures::settlement::{self, ArchivedIncome},
     postgres,
 };
 use axum::extract::Query;
@@ -72,7 +73,14 @@ struct Holdings {
     cut: NavCut,
     anchor_us: i64,
     rows: BTreeMap<nav::Market, (i64, i64)>,
-    notionals: Option<(f64, f64)>,
+    valuation: Option<PositionValue>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PositionValue {
+    at_us: i64,
+    long: f64,
+    short: f64,
 }
 
 #[derive(Clone, Default)]
@@ -87,6 +95,8 @@ pub(super) struct Sample {
     nav: Option<CachedNav>,
     /// Latest validated broker funds relay; kept when a later query fails.
     funds: Option<funds::Observation>,
+    /// First broker observation witnessed for the current trading day.
+    funds_day_start: Option<(String, i64)>,
     /// Trading day and query time of the last persisted daily observation.
     funds_saved: Option<(String, i64)>,
 }
@@ -105,6 +115,15 @@ impl Sample {
             None
         };
         Some(PositionDisplay { holdings, reason })
+    }
+
+    // Use actual broker trading-day observations on both sides of the mark,
+    // including across night sessions, before attaching it to a dated equity row.
+    fn daily_value(&self, funds: &BrokerFunds) -> Option<PositionValue> {
+        let value = self.holdings.as_ref()?.valuation?;
+        let (day, start) = self.funds_day_start.as_ref()?;
+        (day == &funds.trading_day && (*start..=funds.observed_us).contains(&value.at_us))
+            .then_some(value)
     }
 
     fn position_reason(&self, position: Option<PositionDisplay<'_>>) -> Option<&'static str> {
@@ -186,6 +205,24 @@ pub(in super::super) fn start_observing(service: &Service) {
                 }
                 sample.nav = nav;
                 if let Some(broker) = broker {
+                    if let Some(account) = &broker.account
+                        && sample
+                            .funds_day_start
+                            .as_ref()
+                            .is_none_or(|(day, _)| day != &account.trading_day)
+                    {
+                        let saved = saved_equity(&service, &id).await;
+                        let start = saved
+                            .last()
+                            .filter(|row| row.funds.trading_day == account.trading_day)
+                            .map_or(account.observed_us, |row| {
+                                row.positions_at_us
+                                    .unwrap_or(row.funds.observed_us)
+                                    .min(row.funds.observed_us)
+                                    .min(account.observed_us)
+                            });
+                        sample.funds_day_start = Some((account.trading_day.clone(), start));
+                    }
                     sample.funds = Some(broker);
                 }
                 save_funds(&service, &id, &mut sample).await;
@@ -244,16 +281,13 @@ async fn save_funds(s: &Service, id: &str, sample: &mut Sample) {
     if !due {
         return;
     }
-    let notionals = sample
-        .holdings
-        .as_ref()
-        .and_then(|h| h.notionals.map(|n| (n, h.cut.at_us)));
+    let valuation = sample.daily_value(account);
     let row = DailyEquity {
         source_id: id.into(),
         funds: account.clone(),
-        long_notional: notionals.map(|((long, _), _)| long),
-        short_notional: notionals.map(|((_, short), _)| short),
-        positions_at_us: notionals.map(|(_, at)| at),
+        long_notional: valuation.map(|v| v.long),
+        short_notional: valuation.map(|v| v.short),
+        positions_at_us: valuation.map(|v| v.at_us),
     };
     match funds::store::upsert(&s.pool, &row).await {
         Ok(()) => sample.funds_saved = Some((account.trading_day.clone(), account.observed_us)),
@@ -316,44 +350,69 @@ fn collection(snapshot: &reader::Snapshot) -> (&'static str, Option<&'static str
 async fn holdings(s: &Service, id: &str, sample: &Sample) -> Option<Holdings> {
     let cut = sample.nav_cut?;
     let anchor = nav::store::load(&s.pool, id, cut.at_us).await.ok()??;
-    if let Some(previous) = sample
-        .holdings
-        .as_ref()
-        .filter(|h| h.cut == cut && h.anchor_us == anchor.snapshot_us)
-    {
+    if let Some(previous) = sample.holdings.as_ref().filter(|h| {
+        h.cut == cut
+            && h.anchor_us == anchor.snapshot_us
+            && h.valuation.is_some_and(|v| v.at_us == cut.at_us)
+    }) {
         return Some(previous.clone());
     }
     let read = anchor.clone();
-    let rows = with_nav_source(s, id, move |source, db, _| {
+    let (fills, rows) = with_nav_source(s, id, move |source, db, through| {
+        anyhow::ensure!(through >= cut.at_us, "执行记录覆盖已变更");
         let fills = nav::source::fills(source, db, &read, cut.at_us)?;
-        nav::inventory(&read, &fills)
+        let rows = nav::inventory(&read, &fills, cut.at_us)?;
+        Ok((fills, rows))
     })
     .await
     .ok()?
     .ok()?;
-    let mut notionals = Some((0.0, 0.0));
-    // Concurrent per contract; the feed's own permits bound the provider load.
-    let values = futures_util::future::join_all(rows.keys().map(|(venue, contract)| async {
-        let prices = s
-            .market_data
-            .as_ref()?
-            .nav_prices(venue, contract, cut.at_us, cut.at_us, false)
-            .await
-            .ok()?;
-        Some(prices.mark(cut.at_us).ok()? * prices.multiplier)
-    }))
-    .await;
-    for ((long, short), value) in rows.values().zip(values) {
-        notionals = notionals
-            .zip(value)
-            .map(|((l, s), lot)| (l + *long as f64 * lot, s + *short as f64 * lot));
-    }
+    let valuation = value_holdings(s, &anchor, &fills, &rows, cut.at_us)
+        .await
+        .ok();
     Some(Holdings {
         cut,
         anchor_us: anchor.snapshot_us,
         rows,
-        notionals: notionals.and_then(|(long, short)| finite_notionals(long, short)),
+        valuation,
     })
+}
+
+// A close after the price watermark can bring a previously held contract back
+// into the valuation. Load its marks and replay again if its watermark is earlier.
+async fn value_holdings(
+    s: &Service,
+    anchor: &nav::Anchor,
+    fills: &[nav::Fill],
+    current: &BTreeMap<nav::Market, (i64, i64)>,
+    mut at_us: i64,
+) -> anyhow::Result<PositionValue> {
+    let mut prices = BTreeMap::new();
+    let mut rows = std::borrow::Cow::Borrowed(current);
+    loop {
+        let missing = rows
+            .keys()
+            .filter(|m| !prices.contains_key(*m))
+            .cloned()
+            .collect();
+        prices
+            .extend(nav::service::prices(s.market_data.as_deref(), &missing, at_us, at_us).await?);
+        let covered = nav::service::covered_end(&prices, at_us);
+        if covered == at_us {
+            let (mut long, mut short) = (0., 0.);
+            for (market, &(buy, sell)) in rows.iter() {
+                let p = &prices[market];
+                let value = p.mark(at_us)? * p.multiplier;
+                long += buy as f64 * value;
+                short += sell as f64 * value;
+            }
+            let (long, short) = finite_notionals(long, short).context("持仓估值超出范围")?;
+            return Ok(PositionValue { at_us, long, short });
+        }
+        anyhow::ensure!(covered >= anchor.snapshot_us, "行情尚未覆盖持仓快照");
+        at_us = covered;
+        rows = std::borrow::Cow::Owned(nav::inventory(anchor, fills, at_us)?);
+    }
 }
 
 fn finite_notionals(long: f64, short: f64) -> Option<(f64, f64)> {
@@ -542,6 +601,12 @@ fn with_current(mut rows: Vec<DailyEquity>, current: Option<DailyEquity>) -> Vec
     match rows.last_mut() {
         Some(last) if last.funds.trading_day == current.funds.trading_day => {
             if current.funds.observed_us >= last.funds.observed_us {
+                let mut current = current;
+                if last.positions_at_us > current.positions_at_us {
+                    current.long_notional = last.long_notional;
+                    current.short_notional = last.short_notional;
+                    current.positions_at_us = last.positions_at_us;
+                }
                 *last = current;
             }
         }
@@ -592,6 +657,7 @@ struct NativeOverviewRow {
     funds_as_of_ms: Option<i64>,
     funds_historical_reason: Option<&'static str>,
     funds_trading_day: Option<String>,
+    settlement_archive: Option<ArchivedIncome>,
     settlement_interest_cny: Option<f64>,
     settlement_fee_rebate_cny: Option<f64>,
 }
@@ -628,15 +694,18 @@ pub(super) async fn overview(
         };
         dates.extend(settled.iter().filter_map(|r| dashed(&r.trading_day)));
         let current = current_funds(&sample, &saved, now_us);
-        let live_notionals = position.and_then(|obs| obs.holdings.notionals);
+        let live_value = position.and_then(|obs| obs.holdings.valuation);
         let days = with_current(
             saved,
-            current.as_ref().map(|current| DailyEquity {
-                source_id: source.id.clone(),
-                funds: current.funds.clone(),
-                long_notional: live_notionals.map(|(long, _)| long),
-                short_notional: live_notionals.map(|(_, short)| short),
-                positions_at_us: position.map(|obs| obs.holdings.cut.at_us),
+            current.as_ref().map(|current| {
+                let valuation = sample.daily_value(&current.funds);
+                DailyEquity {
+                    source_id: source.id.clone(),
+                    funds: current.funds.clone(),
+                    long_notional: valuation.map(|v| v.long),
+                    short_notional: valuation.map(|v| v.short),
+                    positions_at_us: valuation.map(|v| v.at_us),
+                }
             }),
         );
         dates.extend(anchors.iter().filter_map(|a| dashed(&a.trading_day)));
@@ -661,6 +730,7 @@ pub(super) async fn overview(
             funds_as_of_ms: None,
             funds_historical_reason: None,
             funds_trading_day: None,
+            settlement_archive: settlement::archived_income(&settled, selected_day.as_deref()),
             settlement_interest_cny: None,
             settlement_fee_rebate_cny: None,
         };
@@ -671,11 +741,34 @@ pub(super) async fn overview(
                 .last()
                 .filter(|d| d.funds.trading_day == *day);
             let anchor = anchors.iter().find(|a| a.trading_day == *day);
-            let (notionals, at) = match (daily, anchor) {
-                (Some(d), _) if d.positions_at_us.is_some() => {
+            let statement_for_day = settled.iter().find(|r| r.trading_day == *day);
+            let (notionals, at) = match (daily, anchor, statement_for_day) {
+                (Some(d), _, _) if d.positions_at_us.is_some() => {
                     (d.long_notional.zip(d.short_notional), d.positions_at_us)
                 }
-                (_, Some(anchor)) => (anchor_notionals(anchor), Some(anchor.snapshot_us)),
+                (_, Some(anchor), _) => (anchor_notionals(anchor), Some(anchor.snapshot_us)),
+                (_, _, Some(receipt)) => {
+                    let at = receipt.posting_us()?;
+                    let report = nav_report(
+                        &s,
+                        &source.id,
+                        NavQuery {
+                            start_ms: at / 1000,
+                            end_ms: at / 1000,
+                            max_points: Some(2),
+                        },
+                    )
+                    .await
+                    .ok()
+                    .filter(|r| r.ready && r.end_us == at);
+                    let amounts = report.and_then(|r| {
+                        finite_notionals(
+                            r.markets.iter().map(|m| m.long_value_cny).sum(),
+                            r.markets.iter().map(|m| m.short_value_cny).sum(),
+                        )
+                    });
+                    (amounts, amounts.map(|_| at))
+                }
                 _ => (None, None),
             };
             if let Some((long, short)) = notionals {
@@ -701,12 +794,20 @@ pub(super) async fn overview(
                 "所选交易日没有可验证的持仓"
             });
         } else {
-            if let Some((long, short)) = live_notionals {
-                row.long_position = Some(long);
-                row.short_position = Some(short);
-                row.net_position = Some(long - short);
+            let stored = days.last().and_then(|d| {
+                Some(PositionValue {
+                    at_us: d.positions_at_us?,
+                    long: d.long_notional?,
+                    short: d.short_notional?,
+                })
+            });
+            let value = live_value.into_iter().chain(stored).max_by_key(|v| v.at_us);
+            if let Some(v) = value {
+                row.long_position = Some(v.long);
+                row.short_position = Some(v.short);
+                row.net_position = Some(v.long - v.short);
             }
-            row.date_ms = position.map(|obs| obs.holdings.cut.at_us / 1000);
+            row.date_ms = value.map(|v| v.at_us / 1000);
             if let Some(current) = &current {
                 apply_funds(&mut row, &current.funds, funds::drawdown(&days));
                 native.funds_status = Some(current.status());
@@ -716,9 +817,23 @@ pub(super) async fn overview(
             }
             row.collection_status = Some(sample.collection().into());
             native.collection_status_reason = sample.collection_reason;
-            native.position_status = position.map(PositionDisplay::status);
-            native.position_as_of_ms = position.map(|obs| obs.holdings.cut.at_us / 1000);
-            native.position_historical_reason = sample.position_reason(position);
+            native.position_as_of_ms = value.map(|v| v.at_us / 1000);
+            native.position_historical_reason = match (value, position) {
+                (Some(v), Some(p)) if p.holdings.cut.at_us == v.at_us => p.reason,
+                (Some(_), _) => Some("最近一次持仓与已完成分钟行情的共同估值时刻"),
+                (None, _) => Some(
+                    sample
+                        .position_reason(position)
+                        .unwrap_or("缺少持仓估值行情"),
+                ),
+            };
+            native.position_status = value.map(|_| {
+                if native.position_historical_reason.is_some() {
+                    "historical"
+                } else {
+                    "live"
+                }
+            });
         }
         let statement = match &selected_day {
             Some(day) => settled.iter().find(|r| r.trading_day == *day),
@@ -819,6 +934,11 @@ pub(super) async fn dashboard(
             .filter(|obs| obs.reason.is_some())
             .map(PositionDisplay::count);
         let position_reason = sample.position_reason(position);
+        let settlement_archive = if s.config.settlement_writers_hash.contains_key(id) {
+            settlement::archived_income(&settlement::daily_summaries(&s.pool, id).await?, None)
+        } else {
+            None
+        };
         let saved = saved_equity(&s, id).await;
         let funds = current_funds(&sample, &saved, now);
         let portfolio = crate::native_futures::netting::store::load(&s.pool, id).await?;
@@ -861,6 +981,7 @@ pub(super) async fn dashboard(
             "access_level": if can_configure { "configure" } else { "view" },
             "can_edit_alias": can_configure, "display_alias": aliases.get(id),
             "open_position_symbol_count": current_position_count,
+            "settlement_archive": settlement_archive,
             "recent_position_symbol_count": recent_position_count,
             "position_status": position.map(PositionDisplay::status),
             "position_observed_ts_us": position.map(|obs| obs.holdings.cut.at_us),

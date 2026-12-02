@@ -350,14 +350,18 @@ fn inventory_replays_fills_after_the_cut_with_native_close_semantics() {
     let before_cut = fill(1, Side::Buy, Offset::Open, 5, 101.0, at());
     let close = fill(2, Side::Sell, Offset::CloseYesterday, 2, 102.0, at() + 1);
     let short = fill(3, Side::Sell, Offset::Open, 1, 102.0, at() + 2);
-    let rows = inventory(&a, &[before_cut, close, short]).unwrap();
+    let fills = [before_cut, close, short];
+    let rows = inventory(&a, &fills, at() + 2).unwrap();
+    let key = ("SHFE".into(), "cu2612".into());
+    assert_eq!(inventory(&a, &fills, at()).unwrap()[&key], (3, 0));
+    assert_eq!(inventory(&a, &fills, at() + 1).unwrap()[&key], (1, 0));
     assert_eq!(
         rows,
         BTreeMap::from([(("SHFE".into(), "cu2612".into()), (1, 1))])
     );
     let today = fill(4, Side::Sell, Offset::CloseYesterday, 1, 102.0, at() + 3);
     let close = fill(2, Side::Sell, Offset::CloseYesterday, 2, 102.0, at() + 1);
-    assert!(inventory(&a, &[close, today]).is_err());
+    assert!(inventory(&a, &[close, today], at() + 3).is_err());
 }
 
 fn local(text: &str) -> i64 {

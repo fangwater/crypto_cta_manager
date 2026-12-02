@@ -15,6 +15,11 @@
 .overview-nav-number svg { opacity: .65; flex-shrink: 0; }
 .overview-nav-change { display: grid; gap: 6px; padding-bottom: 4px; text-align: right; font-size: 11px; color: #94a3b8; font-variant-numeric: tabular-nums; }
 .overview-nav-change strong { font-size: 14px; font-weight: 600; }
+.overview-nav-series { display: flex; flex-wrap: wrap; align-items: stretch; gap: 6px; margin: 14px 16px 0; }
+.overview-nav-series button { padding: 5px 9px; border: 1px solid #e4e8ef; border-radius: 6px; color: #475569; font-size: 11px; text-align: left; }
+.overview-nav-series button[aria-pressed=true] { background: #eef2ff; color: #4338ca; border-color: #a5b4fc; }
+.overview-nav-series button:disabled { color: #94a3b8; }
+.overview-nav-series strong { display: block; font-variant-numeric: tabular-nums; }
 .overview-nav-chart { height: 256px; width: 100%; }
 .overview-nav-card-footer { display: grid; gap: 8px; padding: 14px 24px 18px; border-top: 1px solid #f0f3f7; background: #fcfdfe; font-size: 10px; line-height: 1.6; color: #8491a4; }
 .overview-nav-period { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 14px; font-variant-numeric: tabular-nums; }

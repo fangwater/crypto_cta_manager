@@ -344,6 +344,33 @@ pub async fn daily_summaries(pool: &PgPool, id: &str) -> Result<Vec<Receipt>> {
         .bind(id).fetch_all(pool).await?;
     Ok(rows.into_iter().map(|(Json(r),)| r).collect())
 }
+/// Subtotals over the latest archived receipt for each included trading day.
+#[derive(Debug, Serialize)]
+pub struct ArchivedIncome {
+    pub through_day: String,
+    pub interest_cny: f64,
+    pub fee_rebate_cny: f64,
+}
+
+pub fn archived_income(rows: &[Receipt], day: Option<&str>) -> Option<ArchivedIncome> {
+    let count = day.map_or(rows.len(), |day| {
+        rows.partition_point(|r| r.trading_day.as_str() <= day)
+    });
+    let rows = &rows[..count];
+    let through_day = rows.last()?.trading_day.clone();
+    let total = |kind| {
+        rows.iter()
+            .map(|r| i128::from(r.net_transfer(kind)))
+            .sum::<i128>() as f64
+            / 100.
+    };
+    Some(ArchivedIncome {
+        through_day,
+        interest_cny: total(Kind::Interest),
+        fee_rebate_cny: total(Kind::FeeRebate),
+    })
+}
+
 /// Conservative about missing weekdays, like the daily funds monitor.
 pub fn drawdown(rows: &[Receipt], live: Option<&super::funds::BrokerFunds>) -> Option<f64> {
     use chrono::Datelike;

@@ -88,6 +88,7 @@ pub(super) async fn nav_monitor(
     body(json!({
         "source_id": id, "start_ms": start, "end_ms": report.as_ref().map(|r| r.end_us / 1000),
         "generated_at_ms": now, "interval_hours": 4, "valuation": "native_lot_fifo_completed_minute_close",
+        "settlement": report.as_ref().and_then(|r| r.settlement.as_ref()),
         "funding": "not_applicable", "complete": complete, "loading": loading, "unavailable_reason": reason,
         "points": report.iter().flat_map(|r| &r.points).filter_map(|p| Some(json!({
             "ts_ms": p.timestamp_us / 1000, "pnl_quote": p.nav_after_fees_cny?,

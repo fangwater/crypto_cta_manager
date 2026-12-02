@@ -195,11 +195,13 @@ pub mod store {
              VALUES($1,$2,$3,$4,$5,$6,$7)
              ON CONFLICT (source_id,trading_day) DO UPDATE SET
                observed_us=excluded.observed_us, funds=excluded.funds,
-               long_notional=CASE WHEN excluded.positions_at_us IS NULL
+               long_notional=CASE WHEN excluded.positions_at_us IS NULL OR
+                 cn_futures_account_equity_daily.positions_at_us > excluded.positions_at_us
                  THEN cn_futures_account_equity_daily.long_notional ELSE excluded.long_notional END,
-               short_notional=CASE WHEN excluded.positions_at_us IS NULL
+               short_notional=CASE WHEN excluded.positions_at_us IS NULL OR
+                 cn_futures_account_equity_daily.positions_at_us > excluded.positions_at_us
                  THEN cn_futures_account_equity_daily.short_notional ELSE excluded.short_notional END,
-               positions_at_us=COALESCE(excluded.positions_at_us,
+               positions_at_us=GREATEST(excluded.positions_at_us,
                  cn_futures_account_equity_daily.positions_at_us),
                updated_at=now()
              WHERE excluded.observed_us >= cn_futures_account_equity_daily.observed_us",

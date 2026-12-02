@@ -86,10 +86,25 @@ fn holdings_and_cached_nav_are_current_only_for_the_same_cut() -> Result<()> {
         cut,
         anchor_us: now - 1,
         rows: BTreeMap::from([(("SHFE".into(), "cu2612".into()), (1, 0))]),
-        notionals: Some((500.0, 0.0)),
+        valuation: Some(PositionValue {
+            at_us: cut.at_us,
+            long: 500.,
+            short: 0.,
+        }),
     });
     let position = sample.position().context("holdings")?;
     assert_eq!((position.status(), position.count()), ("live", 1));
+
+    let broker_day = broker("20261117", cut.at_us + 1, 1., 1.);
+    sample.funds_day_start = Some(("20261117".into(), cut.at_us + 1));
+    assert!(sample.daily_value(&broker_day).is_none());
+    sample.funds_day_start = Some(("20261117".into(), cut.at_us - 1));
+    assert_eq!(sample.daily_value(&broker_day).unwrap().at_us, cut.at_us);
+    assert!(
+        sample
+            .daily_value(&broker("20261118", cut.at_us + 2, 1., 1.))
+            .is_none()
+    );
 
     let later = Sample {
         nav_cut: Some(NavCut {

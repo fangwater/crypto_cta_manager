@@ -2,7 +2,7 @@ import { fetchTimeline } from './lib/timelineRequest'
 import { ApiError, parseApiError } from './lib/apiError'
 export { ApiError } from './lib/apiError'
 import type { TimelinePayload } from './lib/timelineProto'
-import type { TimelineOverlay } from './types'
+import type { NativeSettlementIncome, TimelineOverlay } from './types'
 import type { AccountOverview } from './lib/accountOverview'
 import { normalizeTargetMap } from './lib/targetPositions'
 import { normalizeAcquisitionCost } from './lib/acquisitionCostResponse'
@@ -844,6 +844,7 @@ export function getAccountOverview(date: string, signal?: AbortSignal) {
 }
 
 export interface NavMonitor {
+  settlement?: NativeSettlementIncome | null
   source_id: string
   start_ms: number | null
   end_ms: number | null

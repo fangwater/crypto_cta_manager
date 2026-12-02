@@ -14,7 +14,6 @@ import type {
   FundingNavPoint,
   FundingNavSeriesKey,
   NativeSettlementIncome,
-  SettlementSeriesKey,
   NavSeriesKey,
   NavTimelinePoint,
   StrategyNavTimeline,
@@ -26,6 +25,7 @@ import type {
 } from '../types'
 import { fundingMoney, strategyLabel, UI_FONT_SANS } from '../format'
 import { strategyFundingPoints } from '../lib/fundingPresentation'
+import { settlementSeries } from '../lib/settlementIncome'
 import { marketLabel } from '../lib/nativeContract'
 
 echarts.use([
@@ -138,19 +138,6 @@ function isTheoreticalSeries(key: NavSeriesKey) {
   return key.startsWith('theoretical_')
 }
 
-function settlementSeries(key: SettlementSeriesKey, days: NativeSettlementIncome['days'], points: NavTimelinePoint[]) {
-  if (!days.length || !points.length) return []
-  const data = [[points[0].ts_us / 1000, 0]]
-  let cents = 0
-  for (const day of days) {
-    cents += Math.round(day[key] * 100)
-    data.push([day.posting_us / 1000, cents / 100])
-  }
-  const end = points[points.length - 1].ts_us / 1000
-  if (end > data[data.length - 1][0]) data.push([end, cents / 100])
-  return data
-}
-
 function money(value: number) {
   return value.toLocaleString('en-US', {
     minimumFractionDigits: 2,
@@ -251,7 +238,7 @@ export function NavTimelineChart({
             const isTheoretical = isTheoreticalSeries(key)
             const isSettlement = key === 'interest_cny' || key === 'fee_rebate_cny'
             const data = isSettlement
-              ? settlementSeries(key, settlement?.days ?? [], points)
+              ? settlementSeries(key, settlement?.days ?? [], (points[0]?.ts_us ?? 0) / 1000, (points.at(-1)?.ts_us ?? 0) / 1000)
               : isTheoretical
               ? (reference?.points ?? []).map((point) => [
                   point.ts_us / 1_000,

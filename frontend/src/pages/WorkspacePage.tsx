@@ -11,9 +11,10 @@ import { accountVenueLabel } from '../lib/workspace'
 import { overviewAlertCount, overviewTotal, isExternalOverview, nativeSourceStatus, type OverviewRow } from '../lib/accountOverview'
 import './workspace.css'
 
-type ValueKey = 'yesterday_equity' | 'equity' | 'today_profit' | 'profit_percent' | 'long_position' | 'short_position' | 'long_leverage' | 'short_leverage' | 'net_position' | 'max_drawdown_15d_percent' | 'margin' | 'margin_percent' | 'date_ms' | 'queried_at_ms'
+type ValueKey = 'settlement_interest_cny' | 'settlement_fee_rebate_cny' | 'yesterday_equity' | 'equity' | 'today_profit' | 'profit_percent' | 'long_position' | 'short_position' | 'long_leverage' | 'short_leverage' | 'net_position' | 'max_drawdown_15d_percent' | 'margin' | 'margin_percent' | 'date_ms' | 'queried_at_ms'
 type SortKey = 'account' | ValueKey
-const columns: { key: ValueKey; label: string; digits?: number; reason: string }[] = [
+type Column = { key: ValueKey; label: string; digits?: number; reason: string }
+const accountColumns: Column[] = [
   { key: 'yesterday_equity', label: '昨日权益', reason: '上海时间零点权益尚在按账户净值重算，或账户历史不足' },
   { key: 'equity', label: '权益', reason: '尚未收到账户权益' },
   { key: 'today_profit', label: '今日盈利', reason: '缺少当日或昨日权益，无法计算今日盈利' },
@@ -29,6 +30,22 @@ const columns: { key: ValueKey; label: string; digits?: number; reason: string }
   { key: 'date_ms', label: '日期', reason: '尚未收到权益数据时间' },
   { key: 'queried_at_ms', label: '查询时间', reason: '尚未查询' },
 ]
+function overviewColumns(native: boolean, dated: boolean): Column[] {
+  if (!native) return accountColumns
+  const period = dated ? '当日' : '累计'
+  const reason = dated ? '所选交易日尚无结算单' : '尚无已归档结算单'
+  return [...accountColumns.slice(0, 4),
+    { key: 'settlement_interest_cny', label: period + '利息收入', reason },
+    { key: 'settlement_fee_rebate_cny', label: period + '手续费返还', reason },
+    ...accountColumns.slice(4)]
+}
+
+function columnValue(row: OverviewRow, key: ValueKey, dated: boolean) {
+  if (!dated && key === 'settlement_interest_cny') return row.settlement_archive?.interest_cny
+  if (!dated && key === 'settlement_fee_rebate_cny') return row.settlement_archive?.fee_rebate_cny
+  return row[key]
+}
+
 const dateTime = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
 const number = (value: number | null, currency = '') => value === null ? '—' : [money(value), currency].filter(Boolean).join(' ')
 const sideClass = (key: SortKey) => key === 'long_position' || key === 'long_leverage' ? 'overview-long' : key === 'short_position' || key === 'short_leverage' ? 'overview-short' : ''
@@ -44,13 +61,15 @@ export function WorkspacePage() {
   const [hidden, setHidden] = useState<Set<string>>(new Set())
   const [sort, setSort] = useState<{ key: SortKey; descending: boolean }>({ key: 'account', descending: false })
   const accounts = data?.accounts ?? []
+  const columns = overviewColumns(accounts.some(row => row.quote_currency === 'CNY'), Boolean(date))
   const venues = [...new Set(accounts.map(account => account.venue))].sort()
   const rows = accounts.filter(account => !hidden.has(account.source_id)
     && (kind === 'all' || (account.account_kind || 'cta') === kind)
     && (venue === 'all' || account.venue === venue)
     && `${account.account} ${account.source_id}`.toLowerCase().includes(search.trim().toLowerCase()))
     .sort((a, b) => {
-      const av = a[sort.key], bv = b[sort.key]
+      const value = (row: OverviewRow) => sort.key === 'account' ? row.account : columnValue(row, sort.key, Boolean(date))
+      const av = value(a), bv = value(b)
       if (av == null) return bv == null ? 0 : 1
       if (bv == null) return -1
       const comparison = typeof av === 'string' && typeof bv === 'string' ? av.localeCompare(bv, 'zh-CN', { numeric: true }) : Number(av) - Number(bv)
@@ -101,7 +120,7 @@ export function WorkspacePage() {
       <div className="overview-table-scroll" tabIndex={0} role="region" aria-label="账户监控数据表，可横向滚动" aria-busy={refreshing || data?.loading}>
         <table className="overview-table">
           <thead><tr><th scope="col" className="overview-index">#</th>{sortColumn('account', '账号')}{columns.map(column => sortColumn(column.key, column.label))}</tr></thead>
-          <tbody>{!data && !error ? Array.from({ length: 6 }, (_, index) => <tr key={index} className="overview-skeleton" aria-hidden="true">{Array.from({ length: 16 }, (_, col) => <td key={col}><span /></td>)}</tr>) : rows.map((row, index) => <AccountRow key={row.source_id} row={row} index={index} />)}</tbody>
+          <tbody>{!data && !error ? Array.from({ length: 6 }, (_, index) => <tr key={index} className="overview-skeleton" aria-hidden="true">{Array.from({ length: columns.length + 2 }, (_, col) => <td key={col}><span /></td>)}</tr>) : rows.map((row, index) => <AccountRow key={row.source_id} row={row} index={index} columns={columns} dated={Boolean(date)} />)}</tbody>
         </table>
         {data && rows.length === 0 && <div className="overview-empty">没有匹配的账户</div>}
       </div>
@@ -113,7 +132,7 @@ function Summary({ label, value, title, warn }: { label: string; value: string; 
   return <div className={`overview-stat ${warn ? 'warn' : ''}`} title={title}><p>{label}</p><strong>{value}</strong></div>
 }
 
-function AccountRow({ row, index }: { row: OverviewRow; index: number }) {
+function AccountRow({ row, index, columns, dated }: { row: OverviewRow; index: number; columns: Column[]; dated: boolean }) {
   const unpricedAssets = row.position_unpriced_assets ?? []
   const status = row.venue === 'ctp' || row.venue === 'yida'
     ? nativeSourceStatus(row.collection_status === 'historical' ? { collection_status: 'historical' } : row)
@@ -130,7 +149,7 @@ function AccountRow({ row, index }: { row: OverviewRow; index: number }) {
     </th>
     {columns.map(column => {
       const indicativeEquity = column.key === 'equity' && row.equity == null && row.sdk_market_value != null
-      const value = indicativeEquity ? row.sdk_market_value : row[column.key]
+      const value = indicativeEquity ? row.sdk_market_value : columnValue(row, column.key, dated)
       const time = column.key === 'date_ms' || column.key === 'queried_at_ms'
       const profit = column.key === 'today_profit' || column.key === 'profit_percent'
       const partialPosition = positionNotice && ['long_position', 'short_position', 'long_leverage', 'short_leverage', 'net_position'].includes(column.key)
@@ -154,7 +173,7 @@ function AccountRow({ row, index }: { row: OverviewRow; index: number }) {
         'SDK 估值', '行情时间未核验', row.funds_trading_day ? `交易日 ${row.funds_trading_day}` : undefined,
         historicalFunds ? row.funds_historical_reason ?? '历史资金观察' : undefined,
       ].filter(Boolean).join(' · ') : undefined
-      const positionCell = row.position_status && ['long_position', 'short_position', 'net_position'].includes(column.key)
+      const positionCell = row.position_status && ['long_position', 'short_position', 'long_leverage', 'short_leverage', 'net_position'].includes(column.key)
       const positionTitle = positionCell && row.position_as_of_ms != null
         ? [`持仓截至 ${dateTime.format(row.position_as_of_ms)}`, row.position_historical_reason,
           value == null ? '估值不可用' : undefined].filter(Boolean).join(' · ')
@@ -170,6 +189,7 @@ function AccountRow({ row, index }: { row: OverviewRow; index: number }) {
           : undefined)
       return <td key={column.key} className={className} title={title}>
         {side && value != null ? <span className={`overview-side-value ${side}`}>{formatted}</span> : formatted}
+        {!dated && column.key.startsWith('settlement_') && row.settlement_archive && <small className="block text-muted">结算至 {row.settlement_archive.through_day}</small>}
         {ltpMargin && column.key === 'margin' && value != null && <span className="block text-[10px] text-muted">LTP 占用</span>}
         {partialPosition && value != null && <sup aria-label="仅已定价持仓">*</sup>}
       </td>

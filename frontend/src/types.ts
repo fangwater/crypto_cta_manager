@@ -98,6 +98,7 @@ export interface SourceSyncState {
 }
 
 export interface DashboardAccount extends SourceSyncState {
+  settlement_archive?: NativeArchivedIncome | null
   execution_sources?: DashboardAccount[]
   source_id: string
   /** Manager display name. Uses alias when configured. */
@@ -403,6 +404,12 @@ export interface NativeNavFeeEvidence {
   rate_count?: number
   rate_known_cny?: number
   rate_volume_cny?: number
+}
+
+export interface NativeArchivedIncome {
+  through_day: string
+  interest_cny: number
+  fee_rebate_cny: number
 }
 
 export interface NativeSettlementIncome {
