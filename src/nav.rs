@@ -4735,6 +4735,92 @@ mod tests {
     }
 
     #[test]
+    fn rapidx_uniform_role_rewrite_reprices_one_fill_in_daily_fifo() {
+        use crate::model::FillLiquidity;
+
+        let temp = tempfile::tempdir().unwrap();
+        let exec = temp.path().join("exec");
+        let mut source = source_at("trade01", &exec, 0.0);
+        source.maker_fee_rate = Some(-0.0001);
+        source.taker_fee_rate = Some(0.0005);
+        let config = app_config(vec![source.clone()]);
+        let db = open_uniform_orders_db(&exec);
+        let cf = db.cf_handle(UNIFORM_ORDERS_CF).unwrap();
+        let key = b"00000000000000900000";
+        let bytes = include_bytes!("testdata/rapidx_uniform.bin");
+        let fill = decode_uniform_order(key, bytes).unwrap();
+        assert_eq!(fill.record_key, "00000000000000090000:execution:a");
+        assert_eq!(fill.event_ts_us, 90_000);
+        assert_eq!(fill.update_ts_us, 100_000);
+        assert_eq!(fill.from_key_text, "batch_exec:alpha");
+        assert_eq!(fill.fill_liquidity, Some(FillLiquidity::Maker));
+        assert_close(fill.price, 100.0);
+        assert_close(fill.amount_update, 1.0);
+        db.put_cf(cf, key, bytes).unwrap();
+
+        let manager = crate::manager_db::ManagerDb::open(&temp.path().join("manager")).unwrap();
+        let daily = Arc::new(daily::DailyFifoStore::open(manager).unwrap());
+        let now = 10 * crate::funding_daily::DAY_US;
+        let build = |store: &mut NavHistoryStore, previous: Option<&NavTimelineCache>| {
+            NavTimelineCache::refresh_daily(
+                config.clone(),
+                Arc::default(),
+                Arc::default(),
+                &BTreeMap::new(),
+                store,
+                previous,
+                daily.clone(),
+                now,
+            )
+            .unwrap()
+        };
+        let mut store = NavHistoryStore::default();
+        let first = build(&mut store, None);
+        let request = timeline_request(90_000, now, vec![source.id.clone()], vec![]);
+        let report = first.rebuild(request.clone(), true).unwrap();
+        assert_eq!(report.summary.fill_count, 1);
+        assert_close(report.summary.estimated_trading_fee_quote, -0.01);
+
+        // Skip the fixed record fields, both variable-length strings, and the 83-byte signal BBO.
+        let role_offset = 8
+            + 2
+            + fill.symbol.len()
+            + 7 * 8
+            + 3
+            + 4 * 8
+            + 1
+            + 4
+            + fill.from_key.len()
+            + 2
+            + fill.bbo_spread.len()
+            + 83;
+        let mut updated = bytes.to_vec();
+        assert_eq!(updated[role_offset], 1);
+        updated[role_offset] = 2;
+        let mut batch = rocksdb::WriteBatch::default();
+        batch.put_cf(cf, key, &updated);
+        batch.put(b"uniform_orders_revision", 1_u64.to_be_bytes());
+        db.write(batch).unwrap();
+        let second = build(&mut store, Some(&first));
+        let report = second.rebuild(request, true).unwrap();
+        assert_eq!(report.summary.fill_count, 1);
+        assert_close(report.summary.estimated_trading_fee_quote, 0.05);
+
+        let provenance_offset = role_offset + 1;
+        let mut provenance: serde_json::Value =
+            serde_json::from_slice(&bytes[provenance_offset + 4..]).unwrap();
+        provenance["legacy_role_absent"] = true.into();
+        provenance["legacy_report_role"] = 2.into();
+        let provenance = serde_json::to_vec(&provenance).unwrap();
+        let mut legacy = bytes[..provenance_offset].to_vec();
+        legacy.extend_from_slice(&(provenance.len() as u32).to_le_bytes());
+        legacy.extend_from_slice(&provenance);
+        let legacy = decode_uniform_order(key, &legacy).unwrap();
+        assert_eq!(legacy.fill_liquidity, Some(FillLiquidity::Taker));
+        assert_eq!(legacy.record_key, fill.record_key);
+    }
+
+    #[test]
     fn fill_only_maintenance_history_preserves_fifo_and_allocation() {
         let temp = tempfile::tempdir().unwrap();
         let mut source = source("trade01", Some(-0.0001));
