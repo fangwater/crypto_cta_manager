@@ -61,6 +61,21 @@ class JpMetaPublishLayoutTests(unittest.TestCase):
         self.assertIn("location /exec_trade04/", snippet)
         self.assertIn("location /exec_trade04/config/", snippet)
         self.assertIn("auth_request /manager-auth/exec_trade04;", snippet)
+        # Live JP gateway prefixes; reinstalling the snippet must not drop any of them.
+        for prefix, source_id in (
+            ("trade06", "binance_exec_rx01"),
+            ("trade07", "binance_exec_rx03"),
+            ("okex01", "okex_exec_trade01"),
+            ("binance_spread01", "binance_exec_spread01"),
+            ("trade11", "binance_exec_sbh11"),
+            ("trade12", "binance_exec_sbh12"),
+            ("trade27", "binance_exec_lgq_rx02_27"),
+        ):
+            self.assertIn(f"location /exec_{prefix}/ {{", snippet)
+            self.assertIn(f"location /exec_{prefix}/config/ {{", snippet)
+            block = snippet.split(f"location = /manager-auth/exec_{prefix} {{", 1)[1]
+            self.assertIn(f"X-CTA-Source-ID {source_id};", block.split("}", 1)[0])
+        self.assertNotIn("/exec_trade05", snippet)
 
     def test_el01_layout_stays_on_el01_paths(self) -> None:
         toml = (EL01 / "cta-manager.toml").read_text(encoding="utf-8")
