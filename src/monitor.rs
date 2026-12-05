@@ -511,10 +511,12 @@ async fn check_once(
 }
 
 fn check_market(config: &AppConfig, market: &MarketFeed, now_us: i64) -> Vec<MonitorIssue> {
+    // Same source filter as the MarketFeed subscriptions: a venue that is never subscribed
+    // must not be reported as a stale feed.
     let venues = config
         .sources
         .iter()
-        .filter(|source| source.enabled)
+        .filter(|source| source.enabled && source.monitor_enabled)
         .flat_map(|source| {
             crate::exec_routing::markets(source).unwrap_or_else(|_| vec![source.venue.clone()])
         })
@@ -2477,6 +2479,19 @@ mod tests {
             check_market(&config, &feed, now)[0].key,
             "market:binance-futures:bbo:global"
         );
+    }
+
+    #[test]
+    fn unmonitored_source_venue_is_not_checked_for_market_feed() {
+        let mut config = market_test_config(&["BTCUSDT"]);
+        let mut okx = test_source("okex-futures");
+        okx.id = "okex_exec".into();
+        okx.monitor_enabled = false;
+        config.sources.push(okx);
+        let feed = MarketFeed::default();
+        let now = unix_time_us();
+        insert_quote(&feed, "binance-futures", "BTCUSDT", now);
+        assert!(check_market(&config, &feed, now).is_empty());
     }
 
     #[test]
