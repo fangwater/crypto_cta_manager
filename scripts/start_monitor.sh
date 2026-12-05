@@ -40,8 +40,16 @@ if [[ -x "${SCRIPT_DIR}/stop_monitor.sh" ]]; then
     "${SCRIPT_DIR}/stop_monitor.sh"
 fi
 
+# The monitor opens every source's RocksDB read-only each round; the 1024 default of an
+# ssh shell runs out ("Too many open files"). Raise the soft limit up to the hard limit.
+NOFILE="${CTA_MONITOR_NOFILE:-65536}"
+if ! [[ "$NOFILE" =~ ^[0-9]+$ ]]; then
+    echo "[ERROR] CTA_MONITOR_NOFILE must be a number: $NOFILE" >&2
+    exit 1
+fi
+
 quote() { printf '%q' "$1"; }
-cmd="set -a; if [[ -f $(quote "$ENV_FILE") ]]; then source $(quote "$ENV_FILE"); fi; set +a; exec $(quote "$BIN_PATH") --config $(quote "$CONFIG_PATH")"
+cmd="ulimit -n ${NOFILE} 2>/dev/null || ulimit -n \$(ulimit -Hn); set -a; if [[ -f $(quote "$ENV_FILE") ]]; then source $(quote "$ENV_FILE"); fi; set +a; exec $(quote "$BIN_PATH") --config $(quote "$CONFIG_PATH")"
 
 echo "[INFO] starting ${PROC_NAME} under pmdaemon"
 "$PMDAEMON_BIN" start /bin/bash \
