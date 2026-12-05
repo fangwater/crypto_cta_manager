@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use iceoryx2::prelude::*;
@@ -26,6 +26,14 @@ const BYBIT_UNIFIED_SCOPE: u32 = 13;
 const EVENT_HEADER_LEN: usize = 12;
 const ACCOUNT_RISK_ACTUAL_EQUITY_OFFSET: usize = 4 + 8 + 8;
 const ACCOUNT_RISK_MARGIN_RATIO_OFFSET: usize = 4 + 8 + 8 * 4;
+/// Reopen the service when it has had no publisher this long: account_monitor exited or the
+/// service was recreated, so this subscriber may be attached to a segment nobody publishes to.
+const NO_PUBLISHER_RESUBSCRIBE: Duration = Duration::from_secs(30);
+/// Reopen the service when nothing arrived this long. account_monitor publishes snapshots well
+/// within the 45 s freshness window, so silence means a stale segment (e.g. one still holding an
+/// orphaned publisher slot) rather than a quiet account.
+const NO_SAMPLE_RESUBSCRIBE: Duration = Duration::from_secs(120);
+const LIVENESS_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LiveEquitySnapshot {
@@ -307,19 +315,74 @@ fn run_subscriber(
         .with_context(|| format!("failed to subscribe to {service_name}"))?;
     info!(source_id, service_name, "account monitor IPC subscribed");
     let mut wallet_assets = WalletAssetAccumulator::default();
+    let mut liveness = SubscriptionLiveness::new(Instant::now());
 
     loop {
         match subscriber.receive() {
             Ok(Some(sample)) => {
+                liveness.on_sample(Instant::now());
                 let payload = sample.payload();
                 if let Ok(mut guard) = snapshots.write() {
                     let state = guard.entry(source_id.to_string()).or_default();
                     apply_account_message(state, &mut wallet_assets, venue, service_name, payload);
                 }
             }
-            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                let now = Instant::now();
+                if liveness.check_due(now) {
+                    let publishers = service.dynamic_config().number_of_publishers();
+                    if let Some(reason) = liveness.on_check(now, publishers) {
+                        // Dropping node/subscriber here lets subscribe_loop reopen the service by
+                        // name, attaching to whatever account_monitor currently publishes on.
+                        bail!("{reason}; reopening account monitor IPC (publishers={publishers})");
+                    }
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
             Err(error) => bail!("account IPC receive failed: {error}"),
         }
+    }
+}
+
+/// Decides when a subscription is attached to a dead or recreated account_monitor service.
+#[derive(Debug, Clone, Copy)]
+struct SubscriptionLiveness {
+    last_sample: Instant,
+    last_publisher: Instant,
+    next_check: Instant,
+}
+
+impl SubscriptionLiveness {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_sample: now,
+            last_publisher: now,
+            next_check: now,
+        }
+    }
+
+    fn on_sample(&mut self, now: Instant) {
+        self.last_sample = now;
+        self.last_publisher = now;
+    }
+
+    fn check_due(&self, now: Instant) -> bool {
+        now >= self.next_check
+    }
+
+    /// Returns why the subscription should be reopened, if it should.
+    fn on_check(&mut self, now: Instant, publishers: usize) -> Option<&'static str> {
+        self.next_check = now + LIVENESS_CHECK_INTERVAL;
+        if publishers > 0 {
+            self.last_publisher = now;
+        }
+        if now.duration_since(self.last_publisher) >= NO_PUBLISHER_RESUBSCRIBE {
+            return Some("no account_monitor publisher");
+        }
+        if now.duration_since(self.last_sample) >= NO_SAMPLE_RESUBSCRIBE {
+            return Some("no account sample received");
+        }
+        None
     }
 }
 
@@ -636,6 +699,37 @@ pub fn encode_wallet_event(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn liveness_reopens_without_publisher_or_samples() {
+        let t0 = Instant::now();
+        let mut live = SubscriptionLiveness::new(t0);
+        assert_eq!(live.on_check(t0 + Duration::from_secs(10), 1), None);
+        // Publisher present but nothing arrives: stale segment after 120 s.
+        assert_eq!(
+            live.on_check(t0 + NO_SAMPLE_RESUBSCRIBE, 1),
+            Some("no account sample received")
+        );
+
+        let mut live = SubscriptionLiveness::new(t0);
+        live.on_sample(t0 + Duration::from_secs(5));
+        assert_eq!(live.on_check(t0 + Duration::from_secs(20), 0), None);
+        // No publisher for 30 s since the last one was seen.
+        assert_eq!(
+            live.on_check(t0 + Duration::from_secs(5) + NO_PUBLISHER_RESUBSCRIBE, 0),
+            Some("no account_monitor publisher")
+        );
+
+        // Healthy: samples keep both clocks fresh.
+        let mut live = SubscriptionLiveness::new(t0);
+        for second in 1..300 {
+            let now = t0 + Duration::from_secs(second);
+            live.on_sample(now);
+            assert_eq!(live.on_check(now, 1), None);
+        }
+        assert!(!live.check_due(t0 + Duration::from_secs(299)));
+    }
+
     use super::*;
 
     #[test]
