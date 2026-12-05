@@ -129,10 +129,22 @@ pub struct OrderUpdateEvent {
 
 pub fn decode_trade_update(key: &[u8], payload: &[u8]) -> Result<TradeUpdateEvent> {
     let (event, extension) = decode_trade_update_record(key, payload)?;
-    if extension.is_some() {
+    if extension.is_some_and(|extension| !is_legacy_crypto_fill_extension(&extension)) {
         bail!("crypto trade update payload carries a domestic record extension");
     }
     Ok(event)
+}
+
+/// Exec builds from 2026-11-26 until the fix stored OKX `fillSz` as an extension
+/// holding only `last_filled_quantity` on crypto trade updates. That fact is
+/// redundant with the cumulative quantity, so those records stay readable.
+fn is_legacy_crypto_fill_extension(extension: &RecordExtension) -> bool {
+    extension.last_filled_quantity.is_some()
+        && *extension
+            == RecordExtension {
+                last_filled_quantity: extension.last_filled_quantity,
+                ..RecordExtension::default()
+            }
 }
 
 /// Domestic trade update: the crypto layout followed by the record extension.
@@ -707,5 +719,26 @@ mod tests {
         unknown.push(1 << 6);
         assert!(decode_native_trade_update(key, &unknown).is_err());
         assert_eq!(venue_name(67), "DceFutures");
+    }
+
+    #[test]
+    fn crypto_decoder_accepts_legacy_okx_fill_size_tail_only() {
+        let key = b"00000000000000001000";
+        let mut trade = trade_fixture();
+        RecordExtension {
+            last_filled_quantity: Some(2.2),
+            ..Default::default()
+        }
+        .encode(&mut trade);
+        assert_eq!(decode_trade_update(key, &trade).unwrap().venue_code, 65);
+
+        let mut domestic = trade_fixture();
+        RecordExtension {
+            last_filled_quantity: Some(2.2),
+            trade_id: Some("9".into()),
+            ..Default::default()
+        }
+        .encode(&mut domestic);
+        assert!(decode_trade_update(key, &domestic).is_err());
     }
 }
