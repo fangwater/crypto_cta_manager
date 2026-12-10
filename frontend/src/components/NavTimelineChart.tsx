@@ -26,6 +26,7 @@ import type {
 import { fundingMoney, strategyLabel, UI_FONT_SANS } from '../format'
 import { strategyFundingPoints } from '../lib/fundingPresentation'
 import { settlementSeries } from '../lib/settlementIncome'
+import { clipToComparison, navComparisonEndUs } from '../lib/navComparison'
 import { marketLabel } from '../lib/nativeContract'
 
 echarts.use([
@@ -138,6 +139,21 @@ function isTheoreticalSeries(key: NavSeriesKey) {
   return key.startsWith('theoretical_')
 }
 
+/** Theoretical references drawn by the visible portfolio series. */
+export function visibleReferences(visibleSeries: NavSeriesKey[], references: TheoreticalNavTimeline[] = []) {
+  return [...new Set(visibleSeries.filter(isTheoreticalSeries).map((key) => referenceForSeries(key, references)))]
+    .filter((reference): reference is TheoreticalNavTimeline => reference != null)
+}
+
+/** Shared actual/theoretical endpoint while a reference curve is drawn. */
+export function portfolioComparisonEndUs(
+  points: NavTimelinePoint[],
+  visibleSeries: NavSeriesKey[],
+  references: TheoreticalNavTimeline[] = [],
+) {
+  return navComparisonEndUs(points, visibleReferences(visibleSeries, references))
+}
+
 function money(value: number) {
   return value.toLocaleString('en-US', {
     minimumFractionDigits: 2,
@@ -230,6 +246,10 @@ export function NavTimelineChart({
     })
     const fundingOnly = mode === 'strategyFunding'
     const plottedStrategyPaths = new Set<string>()
+    // With a reference curve, every portfolio line ends at the same timestamp so
+    // the visible gap never includes price moves after the last complete window.
+    const comparisonEnd = mode === 'portfolio' ? portfolioComparisonEndUs(points, visibleSeries, theoretical) : null
+    const actualPoints = clipToComparison(points, comparisonEnd)
     const series =
       mode === 'portfolio'
         ? visibleSeries.map((key) => {
@@ -238,17 +258,17 @@ export function NavTimelineChart({
             const isTheoretical = isTheoreticalSeries(key)
             const isSettlement = key === 'interest_cny' || key === 'fee_rebate_cny'
             const data = isSettlement
-              ? settlementSeries(key, settlement?.days ?? [], (points[0]?.ts_us ?? 0) / 1000, (points.at(-1)?.ts_us ?? 0) / 1000)
+              ? settlementSeries(key, settlement?.days ?? [], (actualPoints[0]?.ts_us ?? 0) / 1000, (actualPoints.at(-1)?.ts_us ?? 0) / 1000)
               : isTheoretical
-              ? (reference?.points ?? []).map((point) => [
+              ? clipToComparison(reference?.points ?? [], comparisonEnd).map((point) => [
                   point.ts_us / 1_000,
                   key.endsWith('after_fee_quote')
                     ? point.nav_change_after_fee_quote
                     : point.nav_change_before_fee_quote,
                 ])
               : key === 'funding_income_quote' || key.startsWith('total_nav_')
-                ? (fundingPoints ?? []).map((point) => [point.ts_us / 1_000, point[key as FundingNavSeriesKey]])
-                : points.map((point) => [
+                ? clipToComparison(fundingPoints ?? [], comparisonEnd).map((point) => [point.ts_us / 1_000, point[key as FundingNavSeriesKey]])
+                : actualPoints.map((point) => [
                   point.ts_us / 1_000,
                   point[key as ActualNavSeriesKey],
                 ])

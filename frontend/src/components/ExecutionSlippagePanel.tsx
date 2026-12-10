@@ -7,7 +7,7 @@ export function ExecutionSlippagePanel({ value, model }: { value?: ExecutionSlip
   if (!value) return null
   const bps = (n: number | null) => n == null ? '--' : `${n.toFixed(2)} bps`
   return <section className="chart-section" aria-label="净值差滑点">
-    <div className="panel-heading"><h2>{theoreticalExecutionLabel(model)} · 净值差滑点</h2></div>
+    <div className="panel-heading"><h2>{theoreticalExecutionLabel(model)} · 净值差滑点</h2>{value.end_ts_us != null && <span className="generation-time">比较截至 {timestampUs(value.end_ts_us)}</span>}</div>
     <div className="summary-strip nav-analysis-stats">
       <AnalysisMetric label="费前滑点" value={bps(value.before_fee_bps)} detail={`净值差 ${value.before_fee_gap_quote == null ? '--' : money(value.before_fee_gap_quote)} 报价币`} />
       <AnalysisMetric label="费后滑点" value={bps(value.after_fee_bps)} detail={`净值差 ${value.after_fee_gap_quote == null ? '--' : money(value.after_fee_gap_quote)} 报价币`} />

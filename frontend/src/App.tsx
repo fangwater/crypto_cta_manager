@@ -43,6 +43,7 @@ import {
   NavTimelineChart,
   navSeriesMeta,
   navSeriesLabel,
+  portfolioComparisonEndUs,
   referenceForSeries,
 } from './components/NavTimelineChart'
 import { PositionLeverageChart } from './components/PositionLeverageChart'
@@ -612,6 +613,9 @@ function NavPage() {
       : seriesOptions.filter((key) => !key.startsWith('theoretical_'))
   ).filter(availableSeries)
   const portfolioVisibleSeries = visibleSeries.filter((key) => portfolioSeriesOptions.includes(key))
+  const chartComparisonEndUs = timeline && chartMode === 'portfolio' && !noSymbolsSelected
+    ? portfolioComparisonEndUs(timeline.report.points, portfolioVisibleSeries, timeline.theoretical)
+    : null
   const totals = noSymbolsSelected
     ? ZERO_TOTALS
     : (timeline?.report.summary ?? null)
@@ -1050,6 +1054,9 @@ function NavPage() {
           {timeline?.theoretical.map((reference, index) => reference.unavailable_reason && <div key={index} className="chart-notice" role="status">{theoreticalExecutionLabel(reference.execution_model)}：{reference.unavailable_reason}</div>)}
           {timeline?.theoretical[0]?.latest_point_ts_us != null && timeline.theoretical[0].latest_point_ts_us < timeline.report.end_ts_us && (
             <div className="chart-notice" role="status">{theoreticalExecutionLabel(timeline.theoretical[0].execution_model)} 的最新 {timeline.theoretical[0].execution_window_secs / 60} 分钟窗口尚未结束，该参考曲线截至 {timestampUs(timeline.theoretical[0].latest_point_ts_us)}。</div>
+          )}
+          {chartComparisonEndUs != null && timeline && chartComparisonEndUs < timeline.report.end_ts_us && (
+            <div className="chart-notice" role="status">理论与实际曲线对比截至 {timestampUs(chartComparisonEndUs)}（两条曲线最后的共同时间点），图中实际曲线同步截止；区间最新实际值见上方汇总。</div>
           )}
           {Boolean(timeline?.theoretical[0]?.zero_volume_skipped_sample_count) && <div className="chart-notice" role="status">跳过 {timeline?.theoretical[0]?.zero_volume_skipped_sample_count} 个无成交分钟样本，{timeline?.theoretical[0]?.execution_model === 'vwap3m' ? '其余分钟按市场成交量占比分配理论数量。' : '其余分钟按账户理论执行规则分配数量。'}</div>}
           {timeline?.theoretical[0]?.execution_model === 'twap5m' && Boolean(timeline?.theoretical[0]?.zero_volume_fallback_sample_count) && (
