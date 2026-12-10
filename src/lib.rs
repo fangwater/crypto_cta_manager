@@ -16,6 +16,7 @@ pub mod funding_rates;
 pub mod kline;
 pub mod managed_accounts;
 pub mod manager_db;
+pub mod manager_ledger;
 pub mod market_data;
 pub mod market_rules;
 pub mod model;

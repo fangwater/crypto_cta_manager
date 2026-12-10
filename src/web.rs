@@ -4243,6 +4243,20 @@ async fn refresh_dashboard_cache(state: &WebState) -> Result<()> {
             duration_ms = build.dashboard.generation_duration_ms,
             "refreshed CTA dashboard"
         );
+        if let Some(path) = state.config.monitor.manager_ledger_path.clone() {
+            // The Exec RocksDB fill scan started after `attempted_at_us`.
+            let snapshot = crate::manager_ledger::ManagerLedgerSnapshot {
+                schema_version: crate::manager_ledger::SCHEMA_VERSION,
+                generated_at_us: unix_now_us(),
+                history_through_us: attempted_at_us,
+                sources: build.nav_timelines.ledger_positions(),
+            };
+            match tokio::task::spawn_blocking(move || snapshot.write_atomic(&path)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => warn!(error = ?error, "failed to write Manager ledger snapshot"),
+                Err(error) => warn!(error = ?error, "Manager ledger snapshot task failed"),
+            }
+        }
     }
     state.cache.write().await.complete(build)
 }

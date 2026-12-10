@@ -53,6 +53,13 @@ execution_grace_secs = 30
 recent_order_records = 2000
 position_tolerance = 0.00000001
 position_residual_usdt = 50
+# Enable after cta_web and cta_monitor both run a build with the ledger
+# drift check; cta_web writes this file and cta_monitor only reads it.
+# manager_ledger_path = "/home/el01/crypto_cta_manager/run/manager-ledger.json"
+ledger_drift_usdt = 200
+ledger_drift_grace_secs = 900
+unmatched_fill_grace_secs = 60
+unmatched_fill_window_secs = 3600
 host_tag = "el01"
 # sk traded pairs: alert when none of them delivered a new BBO within
 # market_stale_secs. Empty means check the venue feed for any fresh BBO.

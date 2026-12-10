@@ -284,6 +284,33 @@ webhook requests with exponential backoff. Notifications are sent on state
 transitions, repeated at `repeat_alert_secs`, and followed by a recovery notice;
 the monitor does not send every poll.
 
+Two checks guard Manager's fill-derived ledgers against Exec:
+
+- Unmatched fills: a positive-cumulative fill recorded in the Exec
+  `trade_updates_unmatched` column family alerts (`orders:unmatched-fill`) when
+  the recent `uniform_orders` window has no rows of the same client order id,
+  or an external forced-close row naming its exchange order id, carrying at
+  least that quantity as positive `amount_update` increments. Records younger
+  than `unmatched_fill_grace_secs` (default 60) or older than
+  `unmatched_fill_window_secs` (default 3600) are not judged, so the alert
+  recovers after the condition stops. It reuses the monitor's existing
+  read-only newest-`recent_order_records` scan.
+- Ledger drift: with `monitor.manager_ledger_path` set, `cta_web` atomically
+  writes its current account and named-strategy FIFO quantities (inverse
+  venues omitted; strategies omitted when an account opening inventory has no
+  strategy anchor) after each dashboard refresh, and `cta_monitor` compares
+  them per symbol with Viz `account_position_qty` and per strategy and symbol
+  with Viz `current_qty`. A symbol is compared only when the Viz snapshot is
+  fresh and `position_ready`, every row of the symbol is execution-complete
+  with no live order quantity, and Manager's history scan started after the
+  monitor first saw those settled Exec quantities. A difference above
+  `ledger_drift_usdt` (default 200) that persists for `ledger_drift_grace_secs`
+  (default 900) alerts once per source and level
+  (`ledger:account-drift`/`ledger:strategy-drift`); unsettled or missing
+  evidence keeps the drift without recovering it. A missing ledger file or one
+  older than the grace alerts as `ledger:snapshot`/`ledger:stale`. Fix a
+  confirmed drift with an audited allocation correction (`nav_allocation_reconcile`).
+
 Long alert messages are truncated at a UTF-8 character boundary before sending,
 so a burst of Chinese order/position alerts cannot panic the monitor. This fix
 was published independently to el01 on 2026-10-18; monitor recovery did not

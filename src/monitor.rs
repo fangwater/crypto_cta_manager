@@ -26,6 +26,8 @@ use crate::redis_runtime::{ExecTargetSnapshot, RedisRuntime};
 use crate::rocks_source::{RawRocksRecord, latest_column_families, with_read_only_source};
 use crate::viz_snapshot::{ExecStateSnapshot, VizSnapshotClient};
 
+mod ledger_drift;
+
 const RECENT_COLUMN_FAMILIES: [&str; 5] = [
     "uniform_orders",
     ORDER_UPDATES_CF,
@@ -350,6 +352,7 @@ pub async fn run(
         .transpose()?;
     let mut tracker = AlertTracker::default();
     let mut not_ready = NotReadyTracker::default();
+    let mut ledger_drift = ledger_drift::LedgerDriftTracker::default();
     let mut heartbeat = [
         (
             NoticeChannel::Market,
@@ -370,6 +373,7 @@ pub async fn run(
             &viz,
             &redis,
             &mut not_ready,
+            &mut ledger_drift,
             position_check_disabled_sources,
         )
         .await;
@@ -472,10 +476,13 @@ async fn check_once(
     viz: &VizSnapshotClient,
     redis: &RedisRuntime,
     not_ready: &mut NotReadyTracker,
+    ledger_drift: &mut ledger_drift::LedgerDriftTracker,
     position_check_disabled_sources: &BTreeSet<String>,
 ) -> Vec<MonitorIssue> {
     let now_us = unix_time_us();
     let mut issues = check_market(config, market, now_us);
+    let (manager_ledger, ledger_issue) = ledger_drift::load_manager_ledger(&config.monitor, now_us);
+    issues.extend(ledger_issue);
     let mut tasks = JoinSet::new();
     for source in sources {
         let check_position = !position_check_disabled_sources.contains(&source.id);
@@ -495,6 +502,15 @@ async fn check_once(
                     result.checked_at_us,
                 ) {
                     issues.push(not_ready_issue);
+                }
+                if config.monitor.manager_ledger_path.is_some() {
+                    issues.extend(ledger_drift.observe(
+                        &result.source,
+                        &config.monitor,
+                        result.snapshot.as_ref(),
+                        manager_ledger.as_ref(),
+                        result.checked_at_us,
+                    ));
                 }
                 issues.extend(result.issues);
             }
@@ -933,6 +949,7 @@ fn check_orders(
             format!("订单事件最近窗口有 {decode_failures} 条无法解码记录"),
         ));
     }
+    issues.extend(check_unmatched_fills(source, monitor, records, now_us));
 
     for (event, record) in latest_orders.values() {
         if is_terminal_order_status(&event.status)
@@ -992,6 +1009,115 @@ fn check_orders(
     }
 
     issues
+}
+
+fn record_key_ts_us(key: &[u8]) -> Option<i64> {
+    let digits = key.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    std::str::from_utf8(&key[..digits]).ok()?.parse().ok()
+}
+
+/// Exchange fills Exec could persist only to `trade_updates_unmatched` never
+/// reach `uniform_orders`, so Manager's FIFO ledgers silently miss them. A fill
+/// is covered when recent `uniform_orders` rows of the same client order id,
+/// or an external forced-close row naming its exchange order id, already carry
+/// at least its cumulative quantity as positive `amount_update` increments.
+fn check_unmatched_fills(
+    source: &SourceConfig,
+    monitor: &MonitorConfig,
+    records: &BTreeMap<String, Vec<RawRocksRecord>>,
+    now_us: i64,
+) -> Option<MonitorIssue> {
+    let uniform = records
+        .get("uniform_orders")
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    // A truncated newest-N window only proves coverage from its oldest key on.
+    let covered_from_us = if uniform.len() >= monitor.recent_order_records {
+        uniform
+            .iter()
+            .filter_map(|record| record_key_ts_us(&record.key))
+            .min()
+            .unwrap_or(i64::MAX)
+    } else {
+        i64::MIN
+    };
+    let mut filled_by_client = HashMap::<i64, f64>::new();
+    let mut filled_by_exchange = HashMap::<i64, f64>::new();
+    for record in uniform {
+        let Ok(event) = decode_uniform_order(&record.key, &record.value) else {
+            continue;
+        };
+        if !(event.amount_update > 0.0) {
+            continue;
+        }
+        if event.client_order_id != 0 {
+            *filled_by_client.entry(event.client_order_id).or_default() += event.amount_update;
+        }
+        if let Some(order_id) = event
+            .from_key_text
+            .split(':')
+            .find_map(|part| part.strip_prefix("order="))
+            .and_then(|id| id.parse::<i64>().ok())
+        {
+            *filled_by_exchange.entry(order_id).or_default() += event.amount_update;
+        }
+    }
+    let window_start = now_us.saturating_sub(seconds_to_us(monitor.unmatched_fill_window_secs));
+    let settled_before = now_us.saturating_sub(seconds_to_us(monitor.unmatched_fill_grace_secs));
+    let mut uncovered = Vec::new();
+    for record in records
+        .get(TRADE_UPDATES_UNMATCHED_CF)
+        .into_iter()
+        .flatten()
+    {
+        let Ok(event) = decode_trade_update(&record.key, &record.value) else {
+            continue; // Counted by the decode-failure issue.
+        };
+        if !(event.cumulative_filled_quantity > 0.0)
+            || event.record_ts_us < window_start.max(covered_from_us)
+            || event.record_ts_us > settled_before
+        {
+            continue;
+        }
+        let tolerance = event.cumulative_filled_quantity * 1e-9;
+        let covered = |filled: &HashMap<i64, f64>, id: i64| {
+            id != 0
+                && filled
+                    .get(&id)
+                    .is_some_and(|qty| *qty + tolerance >= event.cumulative_filled_quantity)
+        };
+        if !covered(&filled_by_client, event.client_order_id)
+            && !covered(&filled_by_exchange, event.order_id)
+        {
+            uncovered.push(event);
+        }
+    }
+    let latest = uncovered.iter().map(|event| event.record_ts_us).max()?;
+    let orders = uncovered
+        .iter()
+        .map(|event| (event.client_order_id, event.order_id))
+        .collect::<BTreeSet<_>>();
+    let symbols = uncovered
+        .iter()
+        .map(|event| event.symbol.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let latest_text = DateTime::<Utc>::from_timestamp_micros(latest)
+        .map(|time| time.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .unwrap_or_else(|| latest.to_string());
+    Some(issue(
+        "orders",
+        "unmatched-fill",
+        source,
+        format!(
+            "最近 {} 秒有 {} 条成交只写入 {TRADE_UPDATES_UNMATCHED_CF}（{} 个订单，{}），uniform_orders 无对应成交，Manager 仓位将缺失这些成交；最新记录 {latest_text}",
+            monitor.unmatched_fill_window_secs,
+            uncovered.len(),
+            orders.len(),
+            summarize_symbols(&symbols),
+        ),
+    ))
 }
 
 fn position_snapshot_fresh(
@@ -2221,7 +2347,7 @@ mod tests {
         assert!(independent[0].key.contains("another-account"));
     }
 
-    fn test_source(venue: &str) -> SourceConfig {
+    pub(super) fn test_source(venue: &str) -> SourceConfig {
         SourceConfig {
             id: "src".to_string(),
             account: "src".to_string(),
@@ -2246,7 +2372,15 @@ mod tests {
     }
 
     fn order_record(now_us: i64, order_id: i64) -> RawRocksRecord {
-        let event_ts_us = now_us - 300_000_000;
+        uniform_record(now_us - 300_000_000, order_id, 0.0, 1)
+    }
+
+    fn uniform_record(
+        event_ts_us: i64,
+        order_id: i64,
+        amount_update: f64,
+        status: u8,
+    ) -> RawRocksRecord {
         let mut value = Vec::new();
         value.extend_from_slice(&event_ts_us.to_le_bytes());
         value.extend_from_slice(&7_u16.to_le_bytes());
@@ -2255,10 +2389,10 @@ mod tests {
             value.extend_from_slice(&field.to_le_bytes());
         }
         value.extend_from_slice(&[1, 1, 1]);
-        for field in [100.0_f64, 0.0, 1.0, 0.0] {
+        for field in [100.0_f64, 0.0, 1.0, amount_update] {
             value.extend_from_slice(&field.to_le_bytes());
         }
-        value.push(1); // NEW
+        value.push(status); // 1 NEW, 2 PARTIALLY_FILLED
         value.extend_from_slice(&0_u32.to_le_bytes());
         RawRocksRecord {
             key: format!("{event_ts_us:020}").into_bytes(),
@@ -2370,24 +2504,36 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn terminal_unmatched_trade_clears_stale_uniform_new_order() {
-        let now_us = 1_000_000_000_i64;
-        let order_id = 4771277421074710618_i64;
+    fn unmatched_trade_record(
+        event_ts_us: i64,
+        client_order_id: i64,
+        exchange_order_id: i64,
+        cumulative_filled_quantity: f64,
+    ) -> RawRocksRecord {
         let mut value = Vec::new();
-        let event_ts_us = now_us - 299_000_000;
         for field in [event_ts_us; 3] {
             value.extend_from_slice(&field.to_le_bytes());
         }
         value.extend_from_slice(&7_u32.to_le_bytes());
         value.extend_from_slice(b"BTCUSDT");
-        value.extend_from_slice(&order_id.to_le_bytes());
-        value.extend_from_slice(&order_id.to_le_bytes());
+        value.extend_from_slice(&exchange_order_id.to_le_bytes());
+        value.extend_from_slice(&client_order_id.to_le_bytes());
         value.push(1);
         value.extend_from_slice(&100.0_f64.to_le_bytes());
         value.extend_from_slice(&[0, 1]);
-        value.extend_from_slice(&1.0_f64.to_le_bytes());
+        value.extend_from_slice(&cumulative_filled_quantity.to_le_bytes());
         value.extend_from_slice(&[1, 2]); // status present, FILLED
+        RawRocksRecord {
+            key: format!("{event_ts_us:020}").into_bytes(),
+            value,
+        }
+    }
+
+    #[test]
+    fn terminal_unmatched_trade_clears_stale_uniform_new_order() {
+        let now_us = 1_000_000_000_i64;
+        let order_id = 4771277421074710618_i64;
+        let event_ts_us = now_us - 299_000_000;
         let mut records = BTreeMap::from([
             (
                 "uniform_orders".to_string(),
@@ -2395,21 +2541,23 @@ mod tests {
             ),
             (
                 TRADE_UPDATES_UNMATCHED_CF.to_string(),
-                vec![RawRocksRecord {
-                    key: format!("{event_ts_us:020}").into_bytes(),
-                    value,
-                }],
+                vec![unmatched_trade_record(event_ts_us, order_id, order_id, 1.0)],
             ),
         ]);
-        assert!(
-            check_orders(
-                &test_source("binance-futures"),
-                &MonitorConfig::default(),
-                &records,
-                now_us,
-                None,
-            )
-            .is_empty()
+        let issues = check_orders(
+            &test_source("binance-futures"),
+            &MonitorConfig::default(),
+            &records,
+            now_us,
+            None,
+        );
+        // The fill itself never reached uniform_orders: only that is reported.
+        assert_eq!(
+            issues
+                .iter()
+                .map(|issue| issue.key.as_str())
+                .collect::<Vec<_>>(),
+            ["orders:unmatched-fill:src"]
         );
 
         *records.get_mut(TRADE_UPDATES_UNMATCHED_CF).unwrap()[0]
@@ -2427,6 +2575,113 @@ mod tests {
             .iter()
             .any(|issue| issue.key.contains("stale:"))
         );
+    }
+
+    #[test]
+    fn unmatched_fill_alerts_only_when_uniform_orders_lack_the_quantity() {
+        let now = 10_000_000_000_i64;
+        let monitor = MonitorConfig::default();
+        let source = test_source("binance-futures");
+        let at = |secs_ago: i64| now - secs_ago * 1_000_000;
+        let check = |uniform: Vec<RawRocksRecord>, unmatched: Vec<RawRocksRecord>| {
+            check_unmatched_fills(
+                &source,
+                &monitor,
+                &BTreeMap::from([
+                    ("uniform_orders".to_string(), uniform),
+                    (TRADE_UPDATES_UNMATCHED_CF.to_string(), unmatched),
+                ]),
+                now,
+            )
+        };
+
+        // Uniform fills of the same client order carry the full quantity.
+        let covered = || {
+            vec![
+                uniform_record(at(130), 7, 0.4, 2),
+                uniform_record(at(125), 7, 0.6, 2),
+            ]
+        };
+        assert!(check(covered(), vec![unmatched_trade_record(at(120), 7, 70, 1.0)]).is_none());
+        // Only part of the order's quantity was persisted.
+        assert!(check(covered(), vec![unmatched_trade_record(at(120), 7, 70, 1.5)]).is_some());
+
+        // External forced-close rows name the exchange order in from_key.
+        let mut external = uniform_record(at(120), 0, 2.0, 2);
+        let from_key = "exchange_forced_close:LIQUIDATION:order=81:trade=9";
+        // The fixture ends with an empty length-prefixed from_key.
+        external.value.truncate(external.value.len() - 4);
+        external
+            .value
+            .extend_from_slice(&(from_key.len() as u32).to_le_bytes());
+        external.value.extend_from_slice(from_key.as_bytes());
+        assert_eq!(
+            decode_uniform_order(&external.key, &external.value)
+                .unwrap()
+                .from_key_text,
+            from_key
+        );
+        assert!(
+            check(
+                vec![external],
+                vec![unmatched_trade_record(at(120), 0, 81, 2.0)]
+            )
+            .is_none()
+        );
+
+        // The incident: fills with no persisted order identity at all.
+        let issue = check(
+            vec![],
+            vec![
+                unmatched_trade_record(at(100), 11, 110, 0.3),
+                unmatched_trade_record(at(90), 12, 120, 0.2),
+                unmatched_trade_record(at(80), 12, 120, 0.0),
+            ],
+        )
+        .unwrap();
+        assert_eq!(issue.key, "orders:unmatched-fill:src");
+        assert!(issue.message.contains("2 条成交"));
+        assert!(issue.message.contains("2 个订单"));
+
+        // Too young to judge, or already outside the alert window.
+        assert!(check(vec![], vec![unmatched_trade_record(at(30), 11, 110, 0.3)]).is_none());
+        assert!(
+            check(
+                vec![],
+                vec![unmatched_trade_record(at(3_700), 11, 110, 0.3)]
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn unmatched_fill_before_a_truncated_uniform_window_is_not_judged() {
+        let now = 10_000_000_000_i64;
+        let monitor = MonitorConfig {
+            recent_order_records: 2,
+            ..MonitorConfig::default()
+        };
+        let at = |secs_ago: i64| now - secs_ago * 1_000_000;
+        let records = BTreeMap::from([
+            (
+                "uniform_orders".to_string(),
+                vec![
+                    uniform_record(at(200), 1, 1.0, 2),
+                    uniform_record(at(300), 2, 1.0, 2),
+                ],
+            ),
+            (
+                TRADE_UPDATES_UNMATCHED_CF.to_string(),
+                vec![unmatched_trade_record(at(400), 3, 30, 1.0)],
+            ),
+        ]);
+        let source = test_source("binance-futures");
+        assert!(check_unmatched_fills(&source, &monitor, &records, now).is_none());
+        let wider = MonitorConfig {
+            recent_order_records: 3,
+            ..monitor
+        };
+        assert!(check_unmatched_fills(&source, &wider, &records, now).is_some());
     }
 
     #[test]

@@ -93,7 +93,9 @@ source's Exec `persist_manager` RocksDB read-only to inspect recent
 `/snapshot` endpoint for `exec_pre_trade_state`. It must never write to an Exec
 RocksDB, PostgreSQL, Redis, Exec Config endpoint, or exchange API.
 Each source check is isolated so a missing or corrupt source cannot stop checks
-for other accounts.
+for other accounts. For the Manager-vs-Exec ledger drift check, `cta_web`
+writes only the `[monitor].manager_ledger_path` JSON file (current FIFO
+quantities) and `cta_monitor` only reads it; keep that file the sole coupling.
 
 When `[monitor].enabled = true`, DingTalk credentials are read only from the
 environment names in `[monitor.dingtalk]` (`market_webhook_url_env` and
