@@ -32,6 +32,13 @@ repository and follow its own `AGENTS.md`. Keep the projects operationally
 independent: do not add relative-path or shared-runtime coupling from Manager
 to `mkt_signal`.
 
+For crypto Exec deployments, set `EXEC_STRATEGY_CLOCK_MS=20` in each Exec
+environment's `env.sh` on jp-meta (`jp-meta-elvpn`) and
+`EXEC_STRATEGY_CLOCK_MS=200` on el01 (`cta_exec`). Verify the effective
+interval in the `exec-pre-trade` startup log. Follow the Crypto Exec Strategy
+Clock section in the `mkt_signal` repository's `AGENTS.md` for the Exec
+deployment procedure.
+
 ## Crypto and CN Manager frontend
 
 Crypto CTA Manager owns the frontend and its browser API contract. CN Manager
