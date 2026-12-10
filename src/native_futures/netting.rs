@@ -17,6 +17,7 @@ pub const UNALLOCATED: &str = "__unallocated__";
 pub type Quantities = BTreeMap<String, i64>;
 pub type Strategies = BTreeMap<String, Quantities>;
 const MAX_LOTS: i64 = i32::MAX as i64;
+const MAX_STRATEGY_GROUPS: usize = 64;
 
 #[derive(Debug)]
 pub struct Conflict(pub String);
@@ -535,8 +536,8 @@ impl Portfolio {
         let at_us = anchor.snapshot_us;
         let least = usize::from(!allow_empty);
         ensure!(
-            (least..=32).contains(&request.strategy_groups.len()),
-            "require 1..32 strategy groups"
+            (least..=MAX_STRATEGY_GROUPS).contains(&request.strategy_groups.len()),
+            "require {least}..{MAX_STRATEGY_GROUPS} strategy groups"
         );
         let mut strategies = BTreeSet::new();
         for (name, members) in &request.strategy_groups {
@@ -710,8 +711,9 @@ impl Portfolio {
         valid_id(&request.strategy_group)?;
         ensure!(
             self.strategy_groups.contains_key(&request.strategy_group)
-                || (!request.members.is_empty() && self.strategy_groups.len() < 32),
-            "new strategy group requires members and at most 32 groups"
+                || (!request.members.is_empty()
+                    && self.strategy_groups.len() < MAX_STRATEGY_GROUPS),
+            "new strategy group requires members and at most {MAX_STRATEGY_GROUPS} groups"
         );
         for name in &request.members {
             crate::order_config::validate_strategy_name(name).map_err(anyhow::Error::msg)?;

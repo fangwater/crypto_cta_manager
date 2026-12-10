@@ -285,6 +285,40 @@ fn complete_roster_zero_vectors_revision_and_fresh_decisions_are_required() {
 }
 
 #[test]
+fn account_can_extend_to_64_groups_without_changing_existing_targets() {
+    let mut initial = request(2, -1, 0);
+    for index in 1..63 {
+        initial.strategy_groups.insert(
+            format!("group-{index}"),
+            BTreeSet::from([format!("member-{index}")]),
+        );
+    }
+    let held = ledger(2, -1);
+    let state = Portfolio::initialize("account_a", &initial, &held, anchor(&initial.note)).unwrap();
+    let mut extension = ExtendScope {
+        event_id: "extend-group-limit".into(),
+        expected_revision: state.revision,
+        strategy_group: "group-63".into(),
+        members: BTreeSet::from(["member-63".into()]),
+        contracts: BTreeMap::new(),
+        note: "new group starts flat".into(),
+    };
+    let full = state
+        .extend_scope(&extension, &later(&state, &extension.note), &held)
+        .unwrap();
+    assert_eq!(full.strategy_groups.len(), 64);
+    assert_eq!(full.targets["a-1h"], state.targets["a-1h"]);
+    assert_eq!(full.targets["b-1h"], state.targets["b-1h"]);
+    extension.strategy_group = "group-64".into();
+    extension.members = BTreeSet::from(["member-64".into()]);
+    extension.expected_revision = full.revision;
+    let mut proof = later(&full, &extension.note);
+    proof.snapshot_us = full.anchor.snapshot_us + 1;
+    let error = full.extend_scope(&extension, &proof, &held).unwrap_err();
+    assert!(error.to_string().contains("at most 64 groups"), "{error}");
+}
+
+#[test]
 fn scope_extension_preserves_anchor_fifo_and_adds_only_flat_members() {
     let state = portfolio(2, -1);
     let extension = ExtendScope {
