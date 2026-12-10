@@ -123,6 +123,7 @@ export interface DashboardAccount extends SourceSyncState {
   account_pnl_only?: boolean
   account_pnl_start_ts_us?: number | null
   strategy_pnl_start_ts_us?: number | null
+  recent_day?: { account_end_ms: number | null; strategy_end_ms: number | null }
   live_equity_quote?: number | null
   live_equity_usdt?: number | null
   live_equity_status?: 'ok' | 'stale' | string | null

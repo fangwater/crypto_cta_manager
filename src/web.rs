@@ -54,6 +54,7 @@ mod nav_monitor;
 mod publication;
 #[cfg(test)]
 mod publication_tests;
+mod recent_day;
 mod target_state;
 pub(crate) mod timeline_proto;
 
@@ -144,6 +145,8 @@ pub struct DashboardAccount {
     pub account_pnl_start_ts_us: Option<i64>,
     /// Strategy PnL starts from a later immutable allocation anchor when present.
     pub strategy_pnl_start_ts_us: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recent_day: Option<recent_day::Windows>,
     pub live_equity_usdt: Option<f64>,
     pub live_equity_status: Option<&'static str>,
     /// True after account_monitor publishes an OKX unified AccountRisk sample.
@@ -259,6 +262,7 @@ impl std::error::Error for AnalysisUnavailable {}
 #[derive(Debug)]
 struct DashboardBuild {
     dashboard: DashboardSnapshot,
+    scan_started_ms: i64,
     nav_histories: Arc<nav::NavSourceHistories>,
     position_snapshots: Arc<nav::SourcePositionSnapshots>,
     strategy_position_snapshots: Arc<nav::SourceStrategyPositionSnapshots>,
@@ -270,6 +274,7 @@ struct DashboardBuild {
 #[derive(Clone)]
 struct WebState {
     cache: Arc<RwLock<CacheState>>,
+    recent_day: Arc<recent_day::Cache>,
     dashboard_refresh: Arc<tokio::sync::Mutex<()>>,
     dashboard_reload: Arc<tokio::sync::Notify>,
     configuration_lock: Arc<RwLock<()>>,
@@ -313,6 +318,8 @@ struct TimelineQuery {
     include_theoretical: Option<bool>,
     interval_hours: Option<u32>,
     view: Option<timeline_proto::View>,
+    #[serde(default)]
+    recent_day: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -622,6 +629,7 @@ pub async fn serve(config: AppConfig, bind: SocketAddr, refresh_interval_secs: u
     funding_rates.spawn_refresh();
     let state = WebState {
         cache,
+        recent_day: Arc::default(),
         dashboard_refresh,
         dashboard_reload: Arc::default(),
         configuration_lock: Arc::new(RwLock::new(())),
@@ -1704,6 +1712,16 @@ async fn dashboard(
     }
     managed_accounts::project(&state.config, &mut dashboard, &visible.0);
     managed_accounts::apply_aliases(&mut dashboard, &aliases);
+    for account in &mut dashboard.accounts {
+        if account.enabled {
+            account.recent_day = Some(
+                state
+                    .recent_day
+                    .windows(&state, &account.source_id, &visible.0)
+                    .await,
+            );
+        }
+    }
     if query.include_symbols == Some(false) {
         let counts = compact_dashboard_report(&mut dashboard.report);
         apply_dashboard_position_counts(&mut dashboard.accounts, &counts);
@@ -2088,6 +2106,17 @@ async fn browser_timeline_response(
                 .any(|v| v.trim() == timeline_proto::CONTENT_TYPE)
         });
     let view = query.view.unwrap_or_default();
+    if query.recent_day {
+        if !protobuf || query.symbols.is_some() || query.interval_hours.is_some() {
+            return Ok(bad_request(
+                "recentDay requires the full-account browser view".into(),
+            ));
+        }
+        return state
+            .recent_day
+            .response(&state, &query, allocation, &visible)
+            .await;
+    }
     let snapshot =
         match rebuild_timeline_snapshot_projected(state, query, allocation, visible, protobuf)
             .await?
@@ -2382,14 +2411,22 @@ async fn rebuild_timeline_snapshot_projected(
         };
         Ok::<_, anyhow::Error>((result, started.elapsed().as_millis()))
     };
-    let ((report, actual_duration_ms), (theoretical, theoretical_duration_ms)) =
-        match tokio::try_join!(factual, theory) {
-            Ok(results) => results,
-            Err(error) if is_timeline_request_error(&error) => {
-                return Ok(Err(bad_request(error.to_string())));
-            }
-            Err(error) => return Err(error.into()),
-        };
+    let valuations = if query.recent_day {
+        // Keep the cache worker sequential even if a valuation fails.
+        match factual.await {
+            Ok(actual) => theory.await.map(|reference| (actual, reference)),
+            Err(error) => Err(error),
+        }
+    } else {
+        tokio::try_join!(factual, theory)
+    };
+    let ((report, actual_duration_ms), (theoretical, theoretical_duration_ms)) = match valuations {
+        Ok(results) => results,
+        Err(error) if is_timeline_request_error(&error) => {
+            return Ok(Err(bad_request(error.to_string())));
+        }
+        Err(error) => return Err(error.into()),
+    };
 
     let mut execution_slippage = Vec::new();
     let mut aligned_totals = BTreeMap::new();
@@ -4244,7 +4281,9 @@ async fn refresh_dashboard_cache(state: &WebState) -> Result<()> {
             "refreshed CTA dashboard"
         );
     }
-    state.cache.write().await.complete(build)
+    state.cache.write().await.complete(build)?;
+    state.recent_day.dashboard_updated();
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -5953,6 +5992,7 @@ async fn refresh_loop(state: WebState) {
                 if state.klines.enabled() {
                     state.theoretical_targets.refresh();
                 }
+                recent_day::spawn(state.clone());
                 spawn_funding_collectors(&state);
                 equity_history::spawn(state.clone());
                 cumulative_funding::spawn(state.clone());
@@ -6027,6 +6067,7 @@ async fn build_dashboard(
                 display_alias: None,
                 account_pnl_start_ts_us,
                 strategy_pnl_start_ts_us,
+                recent_day: None,
                 live_equity_usdt: live.as_ref().map(|snapshot| snapshot.equity_usdt),
                 live_equity_status: live
                     .as_ref()
@@ -6093,6 +6134,7 @@ async fn build_dashboard(
     let duration_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
 
     Ok(DashboardBuild {
+        scan_started_ms: now_ms,
         dashboard: DashboardSnapshot {
             generated_at_us: unix_now_us(),
             generation_duration_ms: duration_ms,
@@ -6617,6 +6659,7 @@ mod tests {
         );
         let cache = Arc::new(RwLock::new(CacheState {
             loaded: Some(DashboardBuild {
+                scan_started_ms: end / 1_000,
                 dashboard: DashboardSnapshot {
                     generated_at_us: end,
                     generation_duration_ms: 0,
@@ -6645,6 +6688,7 @@ mod tests {
         // generation when all optional REST data is unavailable.
         let state = WebState {
             cache,
+            recent_day: Arc::default(),
             dashboard_refresh: gate.clone(),
             dashboard_reload: Arc::default(),
             configuration_lock: Arc::default(),
@@ -6713,6 +6757,151 @@ mod tests {
             )
             .unwrap(),
         );
+    }
+
+    #[tokio::test]
+    async fn recent_day_is_precomputed_for_each_mode_and_served_only_to_authorized_queries() {
+        use crate::kline::{DAY_US, MINUTE_US};
+        use prost::Message;
+        let (dir, mut state, id, _, end) = timeline_test_state(7);
+        enable_fixture_klines(&dir, &mut state);
+        let end = (end - MINUTE_US).div_euclid(MINUTE_US) * MINUTE_US;
+        let start = end - DAY_US;
+        let bars = (start - MINUTE_US..end)
+            .step_by(MINUTE_US as usize)
+            .map(|open_ts_us| crate::kline::Kline {
+                open_ts_us,
+                open: 120.0,
+                high: 120.0,
+                low: 120.0,
+                close: 120.0,
+                base_volume: 1.0,
+                quote_volume: 120.0,
+                trades: 1,
+            })
+            .collect::<Vec<_>>();
+        state
+            .klines
+            .save_page("BTCUSDT", start - MINUTE_US, end, &bars)
+            .unwrap();
+
+        let query = |recent_day| TimelineQuery {
+            start_ms: Some(start / 1_000),
+            end_ms: Some(end / 1_000),
+            source_ids: Some(id.clone()),
+            include_theoretical: Some(true),
+            max_points: Some(3_500),
+            recent_day,
+            ..Default::default()
+        };
+        let visible = BTreeSet::from([id.clone()]);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ACCEPT,
+            HeaderValue::from_static(timeline_proto::CONTENT_TYPE),
+        );
+        let pending = browser_timeline_response(
+            state.clone(),
+            query(true),
+            false,
+            visible.clone(),
+            headers.clone(),
+        )
+        .await
+        .unwrap_or_else(IntoResponse::into_response);
+        assert_eq!(pending.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let read_portfolio = |wire: timeline_proto::wire::Timeline| {
+            let portfolio = wire
+                .curves
+                .into_iter()
+                .find(|curve| curve.kind == timeline_proto::CurveKind::Portfolio as i32)
+                .unwrap();
+            (
+                wire.axes[portfolio.axis as usize].clone(),
+                portfolio.columns,
+            )
+        };
+        let mut expected = BTreeMap::new();
+        for allocation in [true, false] {
+            let direct = rebuild_timeline_snapshot_projected(
+                state.clone(),
+                query(false),
+                allocation,
+                visible.clone(),
+                true,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{}", error.0))
+            .unwrap();
+            let bytes = timeline_proto::encode(&direct, timeline_proto::View::Portfolio).unwrap();
+            expected.insert(
+                allocation,
+                read_portfolio(timeline_proto::wire::Timeline::decode(bytes.as_slice()).unwrap()),
+            );
+        }
+
+        state.recent_day.dashboard_updated();
+        recent_day::spawn_with_pacing(
+            state.clone(),
+            Duration::from_millis(5),
+            Duration::from_millis(25),
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if state
+                    .recent_day
+                    .response(&state, &query(true), false, &visible)
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the dashboard update should warm the cache in both modes");
+        state.cache.write().await.loaded = None;
+        for allocation in [true, false] {
+            let response = browser_timeline_response(
+                state.clone(),
+                query(true),
+                allocation,
+                visible.clone(),
+                headers.clone(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{}", error.0));
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(
+                read_portfolio(timeline_proto::wire::Timeline::decode(body).unwrap()),
+                expected[&allocation]
+            );
+
+            let denied = browser_timeline_response(
+                state.clone(),
+                query(true),
+                allocation,
+                BTreeSet::new(),
+                headers.clone(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{}", error.0));
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+            let custom = browser_timeline_response(
+                state.clone(),
+                query(false),
+                allocation,
+                visible.clone(),
+                headers.clone(),
+            )
+            .await
+            .unwrap_or_else(IntoResponse::into_response);
+            assert_eq!(custom.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
     }
 
     #[tokio::test]

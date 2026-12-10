@@ -213,6 +213,7 @@ export function getHealth(signal?: AbortSignal) {
 }
 
 export interface TimelineQuery {
+  recentDay?: boolean
   view?: 'portfolio' | 'symbols' | 'strategies'
   includeTheoretical?: boolean
   startMs?: number
@@ -243,6 +244,7 @@ export async function getTimelineOverlay(query: TimelineQuery, account: boolean)
 
 async function getTimelineFromPath(path: string, query: TimelineQuery, view: string): Promise<TimelinePayload> {
   const params = new URLSearchParams()
+  if (query.recentDay) params.set('recentDay', 'true')
   if (query.startMs !== undefined) params.set('startMs', String(query.startMs))
   if (query.endMs !== undefined) params.set('endMs', String(query.endMs))
   if (query.sourceIds?.length) params.set('sourceIds', query.sourceIds.join(','))

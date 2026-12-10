@@ -13,6 +13,7 @@ pub mod execution_slippage;
 pub mod funding;
 pub mod funding_daily;
 pub mod funding_rates;
+mod host_load;
 pub mod kline;
 pub mod managed_accounts;
 pub mod manager_db;

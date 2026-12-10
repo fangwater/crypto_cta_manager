@@ -98,11 +98,9 @@ async fn rebuild(state: &WebState, source: &SourceConfig) -> Result<Vec<daily::D
             start_ms: Some(start),
             end_ms: Some(observation.equity_at_ms),
             source_ids: Some(source.id.clone()),
-            symbols: None,
             max_points: Some(10_000),
             include_theoretical: Some(false),
-            interval_hours: None,
-            view: None,
+            ..Default::default()
         },
         strategy_allocation,
         BTreeSet::from([source.id.clone()]),

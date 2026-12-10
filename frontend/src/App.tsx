@@ -216,6 +216,11 @@ function defaultPnlMode(dashboard: DashboardSnapshot, sourceId: string): PnlMode
     : 'strategy'
 }
 
+function recentDayEndMs(dashboard: DashboardSnapshot, sourceId: string, mode: PnlMode) {
+  const windows = dashboard.accounts?.find(account => account.source_id === sourceId)?.recent_day
+  return mode === 'account' ? windows?.account_end_ms : windows?.strategy_end_ms
+}
+
 export default function App() {
   return <AuthGate><AuthenticatedApp /></AuthGate>
 }
@@ -292,6 +297,8 @@ function NavPage() {
     () => dashboard?.report.sources.find((source) => source.source_id === scope),
     [dashboard, scope],
   )
+  const cachedDay = activeRange === '1D' && selectedSymbols === null
+    && dashboard?.accounts?.find(account => account.source_id === scope)?.recent_day != null
   const native = dashboard?.report.valuation.startsWith('native_') === true || isNativeFuturesVenue(selectedSource?.configured_venue)
   const currency = quoteUnit(native)
   const feeMode = native ? 'after' : feePreference
@@ -345,7 +352,7 @@ function NavPage() {
     initialized.current = true
     const nextMode = defaultPnlMode(dashboard, scope)
     setPnlMode(nextMode)
-    const nextEnd = serverClock.now()
+    const nextEnd = recentDayEndMs(dashboard, scope, nextMode) ?? serverClock.now()
     const nextStart = Math.max(
       scopeStartMs(dashboard, scope, nextEnd, nextMode),
       nextEnd - DAY_MS,
@@ -355,6 +362,18 @@ function NavPage() {
     setStartMs(nextStart)
     setEndMs(nextEnd)
   }, [dashboard, scope, scopeReady])
+
+  useEffect(() => {
+    if (!dashboard || !scopeReady || !cachedDay) return
+    const nextEnd = recentDayEndMs(dashboard, scope, pnlMode)
+    if (nextEnd == null || startMs === null || endMs === null || nextEnd === endMs
+      || startInput !== toDatetimeLocal(startMs) || endInput !== toDatetimeLocal(endMs)) return
+    const nextStart = Math.max(scopeStartMs(dashboard, scope, nextEnd, pnlMode), nextEnd - DAY_MS)
+    setStartInput(toDatetimeLocal(nextStart))
+    setEndInput(toDatetimeLocal(nextEnd))
+    setStartMs(nextStart)
+    setEndMs(nextEnd)
+  }, [cachedDay, dashboard, endInput, endMs, pnlMode, scope, scopeReady, startInput, startMs])
 
   useEffect(() => {
     if (!dashboard) return
@@ -406,7 +425,7 @@ function NavPage() {
     const loadTimeline = pnlMode === 'account' ? getAccountTimeline : getTimeline
     const request: TimelineQuery = {
       startMs, endMs, sourceIds: [scope], symbols: selectedSymbols ?? undefined,
-      maxPoints: 3_500, view: timelineView, signal: controller.signal,
+      maxPoints: 3_500, view: timelineView, signal: controller.signal, recentDay: cachedDay,
     }
     let factual: TimelineSnapshot | null = null
     let overlay: TimelineOverlay | null = null
@@ -471,12 +490,12 @@ function NavPage() {
         setNavPricingLoading(false)
         setNavHistoryLoading(false)
         setTimelineError(null)
-        if (!overlayStarted && (paired || !pairedWindow) && next.theoretical.some(reference => reference.loading)) {
+        if (!cachedDay && !overlayStarted && (paired || !pairedWindow) && next.theoretical.some(reference => reference.loading)) {
           overlayStarted = true
           if (paired) retryTimer = window.setTimeout(() => void loadOverlay(), 10_000)
           else void loadOverlay()
         }
-        if (next.estimated_funding?.loading) fundingRetry = window.setTimeout(() => void load(), 10_000)
+        if (!cachedDay && next.estimated_funding?.loading) fundingRetry = window.setTimeout(() => void load(), 10_000)
         else if (native && awaitingMinutePrices(next.report)) fundingRetry = window.setTimeout(() => void load(), 60_000)
       } catch (reason) {
         if (controller.signal.aborted) return
@@ -509,7 +528,7 @@ function NavPage() {
       window.clearTimeout(retryTimer)
       window.clearTimeout(fundingRetry)
     }
-  }, [activeRange, endMs, native, pnlMode, scope, scopeReady, selectedSymbols, startMs, timelineRevision, timelineView])
+  }, [activeRange, cachedDay, endMs, native, pnlMode, scope, scopeReady, selectedSymbols, startMs, timelineRevision, timelineView])
   const availableSymbols = timeline?.report.available_symbols ?? []
   const availableStrategies = useMemo(() => activeNavStrategies(timeline), [timeline])
   const selectedSet = useMemo(
@@ -641,7 +660,8 @@ function NavPage() {
   ) {
     if (!dashboard) return
     const parsedEnd = fromDatetimeLocal(endInput)
-    const nextEnd = endOverride ?? (Number.isFinite(parsedEnd) ? parsedEnd : serverClock.now())
+    const nextEnd = (key === '1D' && selectedSymbols === null ? recentDayEndMs(dashboard, nextScope, mode) : undefined)
+      ?? endOverride ?? (Number.isFinite(parsedEnd) ? parsedEnd : serverClock.now())
     const earliest = scopeStartMs(dashboard, nextScope, nextEnd, mode)
     const days = rangeOptions.find((option) => option.key === key)?.days ?? null
     const requestedStart =
@@ -734,7 +754,9 @@ function NavPage() {
   async function manualRefresh() {
     await refreshDashboard(undefined, true)
     if (activeRange) applyQuickRange(activeRange, scope, serverClock.now())
-    else setTimelineRevision((current) => current + 1)
+    if (!activeRange || cachedDay) {
+      setTimelineRevision((current) => current + 1)
+    }
   }
 
   if (loading && !dashboard) return <LoadingScreen />
@@ -1060,13 +1082,13 @@ function NavPage() {
                 noStrategiesSelected && (
                   <div className="chart-empty">当前未选择策略</div>
                 )}
-              {!timeline && !timelineLoading && !navPricingLoading && !navHistoryLoading && (
+              {!timeline && !timelineLoading && !navPricingLoading && !navHistoryLoading && (!cachedDay || timelineError) && (
                 <div className="chart-empty">暂无净值时间线</div>
               )}
-              {(timelineLoading || ((navPricingLoading || navHistoryLoading) && !timeline)) && (
+              {(timelineLoading || ((navPricingLoading || navHistoryLoading || (cachedDay && !timelineError)) && !timeline)) && (
                 <div className="chart-loading">
                   <LoaderCircle size={20} />
-                  <span>{navHistoryLoading ? '加载净值历史' : navPricingLoading ? '补齐分钟估值价' : '计算中'}</span>
+                  <span>{cachedDay ? '加载 1D 缓存' : navHistoryLoading ? '加载净值历史' : navPricingLoading ? '补齐分钟估值价' : '计算中'}</span>
                 </div>
               )}
             </div>

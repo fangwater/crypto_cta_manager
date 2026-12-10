@@ -5,6 +5,7 @@ import type { PricingState } from './timelineRequest'
 import type { TimelineSnapshot } from '../types'
 
 interface Query {
+  recentDay?: boolean
   startMs?: number
   endMs?: number
   sourceIds?: string[]
@@ -19,6 +20,7 @@ const factual = new Map<string, TimelineSnapshot>()
 
 export async function requestNavTimeline(path: string, query: Query, ApiError: ApiErrorClass): Promise<TimelineSnapshot> {
   const params = new URLSearchParams()
+  if (query.recentDay) params.set('recentDay', 'true')
   if (query.startMs !== undefined) params.set('startMs', String(query.startMs))
   if (query.endMs !== undefined) params.set('endMs', String(query.endMs))
   if (query.sourceIds?.length) params.set('sourceIds', query.sourceIds.join(','))
@@ -36,7 +38,7 @@ export async function requestNavTimeline(path: string, query: Query, ApiError: A
     while (factual.size > 3) factual.delete(factual.keys().next().value!)
     return result as TimelineSnapshot
   }
-  if (!query.includeTheoretical) return loadFactual()
+  if (query.recentDay || !query.includeTheoretical) return loadFactual()
   let base = factual.get(key)
   // Funding retries refresh only the small factual projection.
   if (!base || base.estimated_funding?.loading) base = await loadFactual()
