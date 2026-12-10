@@ -1,0 +1,33 @@
+interface Timed {
+  ts_us: number
+}
+
+/**
+ * Comparison endpoint for actual NAV against theoretical references.
+ *
+ * The actual series ends at "now", while a theoretical reference ends at its
+ * last complete execution window. Comparing the two ends mixes minutes of
+ * price movement on the open exposure into the gap. Use the latest timestamp
+ * present in the actual series and every reference; when none is shared, use
+ * the earliest reference end. Null means there is no reference to compare.
+ */
+export function navComparisonEndUs(
+  actual: readonly Timed[],
+  references: readonly { points: readonly Timed[] }[],
+): number | null {
+  const populated = references.filter((reference) => reference.points.length > 0)
+  if (!populated.length) return null
+  const referenceEnd = Math.min(...populated.map((reference) => reference.points[reference.points.length - 1].ts_us))
+  const shared = populated.map((reference) => new Set(reference.points.map((point) => point.ts_us)))
+  for (let index = actual.length - 1; index >= 0; index -= 1) {
+    const ts = actual[index].ts_us
+    if (ts > referenceEnd) continue
+    if (shared.every((timestamps) => timestamps.has(ts))) return ts
+  }
+  return referenceEnd
+}
+
+/** Points at or before the comparison endpoint; unchanged without one. */
+export function clipToComparison<T extends Timed>(points: readonly T[], endUs: number | null): T[] {
+  return endUs == null ? [...points] : points.filter((point) => point.ts_us <= endUs)
+}
