@@ -5,6 +5,13 @@ import {
 import type { OrderParameters } from '../types'
 
 export function OrderParametersView({ value }: { value: OrderParameters }) {
+  if (value.algorithm === 'paced_twap') {
+    return <ParameterRows rows={[
+      { label: '算法', value: 'Paced TWAP · 匀速执行' },
+      { label: 'TWAP 时长', value: `${value.twap_minutes} 分钟` },
+      { label: 'Signal 执行', value: value.signal_execution_enabled ? '启用' : '关闭' },
+    ]} />
+  }
   if (value.algorithm === 'grid') {
     return <ParameterRows rows={[
       { label: '算法', value: 'Grid · 网格' },

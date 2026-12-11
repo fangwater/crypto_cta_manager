@@ -571,6 +571,11 @@ pub(super) async fn publish(
         if let Err(error) = state.account_modes.check(source, &targets) {
             return Ok(publish_failure_response(error));
         }
+        if let Err(error) =
+            crate::exec_routing::validate_paced_targets(source, order, &parameters, &targets)
+        {
+            return Ok(bad_request(error.to_string()));
+        }
         if let Err(error) = crate::exec_routing::validate_grid_account(source, order, &parameters) {
             return Ok(bad_request(error.to_string()));
         }

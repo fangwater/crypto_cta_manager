@@ -1330,6 +1330,53 @@ async fn shanghai_settlement_maintenance_invalidates_utc_derived_rows_only() -> 
 
 #[tokio::test]
 #[ignore = "requires an isolated local PostgreSQL 16 test cluster"]
+async fn paced_twap_migration_and_order_catalog_roundtrip() -> Result<()> {
+    use crypto_cta_manager::order_config::{ExecutionAlgorithm, OrderParameters};
+    use crypto_cta_manager::strategy_catalog::{self, SaveOrderStrategyRequest};
+    let db = TestDatabase::create().await?;
+    postgres::initialize(&db.pool).await?;
+    let mut template = SaveOrderStrategyRequest {
+        strategy_name: "paced-test".into(),
+        order_parameters: OrderParameters::default(),
+    };
+    strategy_catalog::upsert_order_strategy(&db.pool, &template, 1, None).await?;
+    sqlx::raw_sql("ALTER TABLE cta_order_strategies DROP COLUMN twap_minutes, DROP CONSTRAINT cta_order_strategies_algorithm_check, ADD CONSTRAINT cta_order_strategies_algorithm_check CHECK (algorithm IN ('batch','pov','chase','ctaker','grid'))")
+        .execute(&db.pool).await?;
+    sqlx::raw_sql(include_str!("../scripts/apply_paced_twap_order_schema.sql"))
+        .execute(&db.pool)
+        .await?;
+    async fn check(db: &TestDatabase, template: &SaveOrderStrategyRequest) -> Result<()> {
+        let stored = strategy_catalog::list_order_strategies(&db.pool).await?;
+        assert_eq!(
+            stored
+                .iter()
+                .find(|s| s.strategy_name == template.strategy_name)
+                .unwrap()
+                .order_parameters,
+            template.order_parameters
+        );
+        Ok(())
+    }
+    check(&db, &template).await?;
+    template.order_parameters.algorithm = ExecutionAlgorithm::PacedTwap;
+    for minutes in [3, 5, 12, 30] {
+        template.order_parameters.twap_minutes = minutes;
+        strategy_catalog::upsert_order_strategy(&db.pool, &template, 2, None).await?;
+        check(&db, &template).await?;
+    }
+    assert!(
+        sqlx::query(
+            "UPDATE cta_order_strategies SET twap_minutes = 4 WHERE strategy_name = 'paced-test'"
+        )
+        .execute(&db.pool)
+        .await
+        .is_err()
+    );
+    db.remove().await
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated local PostgreSQL 16 test cluster"]
 async fn grid_schema_maintenance_and_catalog_preserve_existing_orders() -> Result<()> {
     use crypto_cta_manager::order_config::{ExecutionAlgorithm, OrderParameters};
     use crypto_cta_manager::strategy_catalog::{self, SaveOrderStrategyRequest};

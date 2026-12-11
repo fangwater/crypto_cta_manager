@@ -14,6 +14,7 @@ pub enum ExecutionAlgorithm {
     Pov,
     Chase,
     Ctaker,
+    PacedTwap,
     Grid,
 }
 
@@ -30,7 +31,9 @@ impl ExecutionAlgorithm {
 
     pub const fn family(self) -> ExecutionFamily {
         match self {
-            Self::Batch | Self::Pov | Self::Ctaker | Self::Grid => ExecutionFamily::BatchExec,
+            Self::Batch | Self::Pov | Self::Ctaker | Self::Grid | Self::PacedTwap => {
+                ExecutionFamily::BatchExec
+            }
             Self::Chase => ExecutionFamily::ChaseExec,
         }
     }
@@ -41,6 +44,7 @@ impl ExecutionAlgorithm {
             Self::Pov => "pov",
             Self::Chase => "chase",
             Self::Ctaker => "ctaker",
+            Self::PacedTwap => "paced_twap",
             Self::Grid => "grid",
         }
     }
@@ -280,6 +284,8 @@ impl ChaseParameters {
 pub struct OrderParameters {
     #[serde(default)]
     pub algorithm: ExecutionAlgorithm,
+    #[serde(default = "default_twap_minutes")]
+    pub twap_minutes: i32,
     #[serde(default)]
     pub pov: PovParameters,
     #[serde(default)]
@@ -304,6 +310,7 @@ impl Default for OrderParameters {
     fn default() -> Self {
         Self {
             algorithm: ExecutionAlgorithm::Batch,
+            twap_minutes: default_twap_minutes(),
             pov: PovParameters::default(),
             grid: GridParameters::default(),
             chase: ChaseParameters::default(),
@@ -323,6 +330,9 @@ impl Default for OrderParameters {
 
 impl OrderParameters {
     pub fn validate(&self) -> std::result::Result<(), String> {
+        if !matches!(self.twap_minutes, 3 | 5 | 12 | 30) {
+            return Err("twap_minutes must be 3, 5, 12 or 30".into());
+        }
         if self.algorithm == ExecutionAlgorithm::Chase {
             return self.chase.validate();
         }
@@ -361,6 +371,8 @@ pub struct OrderParameterOverrides {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub algorithm: Option<ExecutionAlgorithm>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub twap_minutes: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pov: Option<PovParameters>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grid: Option<GridParameters>,
@@ -387,6 +399,7 @@ pub struct OrderParameterOverrides {
 impl OrderParameterOverrides {
     pub fn is_empty(&self) -> bool {
         self.algorithm.is_none()
+            && self.twap_minutes.is_none()
             && self.pov.is_none()
             && self.grid.is_none()
             && self.single_order_usdt.is_none()
@@ -404,6 +417,7 @@ impl OrderParameterOverrides {
         OrderParameters {
             signal_execution_enabled: defaults.signal_execution_enabled,
             algorithm: self.algorithm.unwrap_or(defaults.algorithm),
+            twap_minutes: self.twap_minutes.unwrap_or(defaults.twap_minutes),
             pov: self.pov.clone().unwrap_or_else(|| defaults.pov.clone()),
             grid: self.grid.clone().unwrap_or_else(|| defaults.grid.clone()),
             chase: defaults.chase.clone(),
@@ -429,6 +443,10 @@ impl OrderParameterOverrides {
     pub fn from_templates(defaults: &OrderParameters, selected: &OrderParameters) -> Self {
         Self {
             algorithm: (selected.algorithm != defaults.algorithm).then_some(selected.algorithm),
+            twap_minutes: (selected.algorithm == ExecutionAlgorithm::PacedTwap
+                && (defaults.algorithm != selected.algorithm
+                    || defaults.twap_minutes != selected.twap_minutes))
+                .then_some(selected.twap_minutes),
             pov: (selected.pov != defaults.pov).then(|| selected.pov.clone()),
             grid: (selected.algorithm == ExecutionAlgorithm::Grid
                 && (defaults.algorithm != ExecutionAlgorithm::Grid
@@ -747,6 +765,8 @@ pub fn validate_target_signal(signal: i32) -> std::result::Result<(), String> {
 struct ExecConfigPayload {
     #[serde(default)]
     algorithm: ExecutionAlgorithm,
+    #[serde(default = "default_twap_minutes")]
+    twap_minutes: i32,
     #[serde(default)]
     pov: PovParameters,
     #[serde(default)]
@@ -809,6 +829,7 @@ impl ExecConfigPayload {
     fn order_parameters(&self) -> OrderParameters {
         OrderParameters {
             algorithm: self.algorithm,
+            twap_minutes: self.twap_minutes,
             pov: self.pov.clone(),
             grid: self.grid.clone(),
             chase: ChaseParameters::default(),
@@ -824,6 +845,10 @@ impl ExecConfigPayload {
             target_tolerance_usdt: self.target_tolerance_usdt,
         }
     }
+}
+
+const fn default_twap_minutes() -> i32 {
+    5
 }
 
 const fn default_max_batch() -> u32 {
@@ -1105,6 +1130,9 @@ fn runtime_order_parameters(
                 "max_maker_requotes": parameters.max_maker_requotes,
                 "target_tolerance_usdt": parameters.target_tolerance_usdt,
             });
+            if parameters.algorithm == ExecutionAlgorithm::PacedTwap {
+                value["twap_minutes"] = parameters.twap_minutes.into();
+            }
             if parameters.algorithm == ExecutionAlgorithm::Grid {
                 value["grid"] =
                     serde_json::to_value(&parameters.grid).map_err(ExecConfigError::transport)?;
@@ -1245,6 +1273,57 @@ mod tests {
         assert!(binance_coin_wire_symbol("BTCUSDC").is_err());
         assert!(normalize_exec_symbol("BTC_USDT").is_err());
         assert!(normalize_exec_symbol("BTCUSD_PERP_EXTRA").is_err());
+    }
+
+    #[test]
+    fn paced_twap_catalog_and_runtime_resolve_base_and_symbol_durations() {
+        let base = valid_parameters();
+        let mut legacy = serde_json::to_value(&base).unwrap();
+        legacy.as_object_mut().unwrap().remove("twap_minutes");
+        assert_eq!(
+            serde_json::from_value::<OrderParameters>(legacy)
+                .unwrap()
+                .twap_minutes,
+            5
+        );
+        assert!(
+            runtime_order_parameters(&base)
+                .unwrap()
+                .get("twap_minutes")
+                .is_none()
+        );
+        for minutes in [3, 5, 12, 30] {
+            let paced = OrderParameters {
+                algorithm: ExecutionAlgorithm::PacedTwap,
+                twap_minutes: minutes,
+                ..base.clone()
+            };
+            paced.validate().unwrap();
+            let wire = runtime_order_parameters(&paced).unwrap();
+            assert_eq!(wire["algorithm"], "paced_twap");
+            assert_eq!(wire["twap_minutes"], minutes);
+            assert_eq!(
+                decode_runtime_order_parameters(wire, paced.algorithm.family()).unwrap(),
+                paced
+            );
+            let overrides = OrderParameterOverrides::from_templates(&base, &paced);
+            assert_eq!(overrides.twap_minutes, Some(minutes));
+            assert_eq!(overrides.apply_to(&base), paced);
+            assert!(OrderParameterOverrides::from_templates(&paced, &paced).is_empty());
+            let other = OrderParameters {
+                twap_minutes: if minutes == 3 { 5 } else { 3 },
+                ..paced.clone()
+            };
+            let overrides = OrderParameterOverrides::from_templates(&paced, &other);
+            assert!(overrides.algorithm.is_none());
+            assert_eq!(overrides.apply_to(&paced), other);
+        }
+        let invalid = OrderParameters {
+            algorithm: ExecutionAlgorithm::PacedTwap,
+            twap_minutes: 4,
+            ..base
+        };
+        assert!(invalid.validate().is_err());
     }
 
     #[test]

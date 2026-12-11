@@ -164,7 +164,8 @@ export interface DashboardAccount extends SourceSyncState {
 }
 
 export interface OrderParameters {
-  algorithm: 'batch' | 'pov' | 'chase' | 'ctaker' | 'grid'
+  algorithm: 'batch' | 'pov' | 'chase' | 'ctaker' | 'grid' | 'paced_twap'
+  twap_minutes: number
   pov: PovParameters
   grid: GridParameters
   chase: ChaseParameters
@@ -217,7 +218,8 @@ export interface ChaseParameters {
 }
 
 export interface OrderParameterOverrides {
-  algorithm?: 'batch' | 'pov' | 'ctaker' | 'grid'
+  algorithm?: 'batch' | 'pov' | 'ctaker' | 'grid' | 'paced_twap'
+  twap_minutes?: number
   pov?: PovParameters
   grid?: GridParameters
   single_order_usdt?: number

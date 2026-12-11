@@ -39,10 +39,14 @@ set +a
 
 The default URL variable is `CRYPTO_CTA_LOCAL_DATABASE_URL`.
 
-The Manager order-strategy catalog supports `batch`, `pov`, and `chase`
-templates. Batch and POV publish to the source-scoped `batch_exec:*` namespace;
-Chase publishes its strict configuration to `chase_exec:*`. Per-symbol order
-templates may switch between Batch and POV, but they cannot cross into Chase
+The Manager order-strategy catalog supports Batch, POV, CTaker, Grid and
+Paced TWAP in the source-scoped `batch_exec:*` namespace. Chase uses
+`chase_exec:*`. For Paced TWAP, select `paced_twap` and set `twap_minutes` to
+3, 5, 12 or 30 (default 5). A symbol template can override the duration.
+Contract Execs require a live CDF subscription. On a unified account, select
+a cash-compatible template for each cash target. Existing Manager databases
+require `scripts/apply_paced_twap_order_schema.sql` before this release.
+Per-symbol templates can select another Batch-family algorithm. They cannot cross into Chase
 inside one binding because the two execution families keep independent
 position ledgers. A published binding can switch between the two families:
 Manager records an `exec_switch:*` request, Exec freezes the old target, cancels

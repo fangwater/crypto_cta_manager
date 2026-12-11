@@ -37,6 +37,26 @@ pub(crate) fn validate_grid_account(
     Ok(())
 }
 
+/// Paced TWAP needs a contract CDF. Cash targets on a unified account must
+/// select a supported cash algorithm explicitly when the base template is paced.
+pub(crate) fn validate_paced_targets(
+    source: &SourceConfig,
+    base: &crate::order_config::OrderParameters,
+    overrides: &std::collections::BTreeMap<String, crate::order_config::OrderParameters>,
+    targets: &std::collections::BTreeMap<String, crate::order_config::TargetPosition>,
+) -> Result<()> {
+    use crate::order_config::ExecutionAlgorithm::PacedTwap;
+    for symbol in targets.keys().chain(overrides.keys()) {
+        if overrides.get(symbol).unwrap_or(base).algorithm == PacedTwap {
+            anyhow::ensure!(
+                symbol_market(&source.venue, symbol)?.ends_with("-futures"),
+                "Paced TWAP requires a futures target; choose a cash order template for {symbol}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// RapidX linear and native OKX unified Execs also own their USDT cash market.
 pub(crate) fn markets(source: &SourceConfig) -> Result<Vec<String>> {
     let values = crate::market_rules::source_values(source)?;

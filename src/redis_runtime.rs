@@ -42,6 +42,8 @@ struct StoredBatchExecConfig<'a> {
     pov: &'a PovParameters,
     #[serde(skip_serializing_if = "Option::is_none")]
     grid: Option<&'a GridParameters>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    twap_minutes: Option<i32>,
     single_order_usdt: f64,
     orders_per_batch: u32,
     max_batch: u32,
@@ -267,6 +269,12 @@ impl RedisRuntime {
             order_parameters,
             symbol_order_parameters,
         )?;
+        crate::exec_routing::validate_paced_targets(
+            source,
+            order_parameters,
+            symbol_order_parameters,
+            targets,
+        )?;
         for (symbol, selected) in symbol_order_parameters {
             validate_exec_symbol(symbol).map_err(anyhow::Error::msg)?;
             selected.validate().map_err(anyhow::Error::msg)?;
@@ -332,6 +340,15 @@ impl RedisRuntime {
                     let symbol_order_parameters = symbol_order_parameters.iter().filter(|(symbol, _)| {
                         crate::exec_routing::symbol_market(&source.venue, symbol).is_ok_and(|market| market == venue)
                     }).map(|(symbol, parameters)| (symbol.clone(), parameters.clone())).collect::<BTreeMap<_, _>>();
+                    // Cash namespaces also receive empty snapshots to clear old targets.
+                    // Every present cash target was validated against its explicit template above.
+                    let cash_base;
+                    let order_parameters = if venue.ends_with("-margin") && order_parameters.algorithm == ExecutionAlgorithm::PacedTwap {
+                        cash_base = OrderParameters { algorithm: ExecutionAlgorithm::Batch, ..order_parameters.clone() };
+                        &cash_base
+                    } else {
+                        order_parameters
+                    };
                     let prefix = format!(
                         "{}:{}:{}:",
                         source.id,
@@ -434,6 +451,7 @@ impl RedisRuntime {
                             algorithm: order_parameters.algorithm,
                             pov: &order_parameters.pov,
                             grid: (order_parameters.algorithm == ExecutionAlgorithm::Grid).then_some(&order_parameters.grid),
+                            twap_minutes: (order_parameters.algorithm == ExecutionAlgorithm::PacedTwap).then_some(order_parameters.twap_minutes),
                             single_order_usdt: order_parameters.single_order_usdt,
                             orders_per_batch: order_parameters.orders_per_batch,
                             max_batch: order_parameters.max_batch,
@@ -2058,6 +2076,42 @@ mod tests {
                     },
                 ),
             ]);
+            let paced = OrderParameters {
+                algorithm: ExecutionAlgorithm::PacedTwap,
+                twap_minutes: 12,
+                ..parameters.clone()
+            };
+            let result = runtime
+                .publish_strategy(&rx, "paced", &paced, &BTreeMap::new(), &mixed)
+                .await;
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("cash order template")
+            );
+            let keys: Vec<String> = connection
+                .keys(format!("{source_id}:*:batch_exec:paced"))
+                .await
+                .unwrap();
+            assert!(keys.is_empty());
+            let cash_overrides = BTreeMap::from([("BTC".to_string(), valid_parameters())]);
+            runtime
+                .publish_strategy(&rx, "paced", &paced, &cash_overrides, &mixed)
+                .await
+                .unwrap();
+            for (scope, expected) in [(venue, "paced_twap"), (cash_venue, "batch")] {
+                let raw: String = connection
+                    .get(format!("{source_id}:{scope}:batch_exec:paced"))
+                    .await
+                    .unwrap();
+                let saved: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(saved["algorithm"], expected);
+                assert_eq!(
+                    saved["twap_minutes"].as_i64(),
+                    (scope == venue).then_some(12)
+                );
+            }
             for algorithm in [
                 ExecutionAlgorithm::Batch,
                 ExecutionAlgorithm::Chase,
@@ -2243,6 +2297,8 @@ mod tests {
             algorithm: parameters.algorithm,
             pov: &parameters.pov,
             grid: (parameters.algorithm == ExecutionAlgorithm::Grid).then_some(&parameters.grid),
+            twap_minutes: (parameters.algorithm == ExecutionAlgorithm::PacedTwap)
+                .then_some(parameters.twap_minutes),
             single_order_usdt: parameters.single_order_usdt,
             orders_per_batch: parameters.orders_per_batch,
             max_batch: parameters.max_batch,
@@ -2280,6 +2336,8 @@ mod tests {
             algorithm: parameters.algorithm,
             pov: &parameters.pov,
             grid: (parameters.algorithm == ExecutionAlgorithm::Grid).then_some(&parameters.grid),
+            twap_minutes: (parameters.algorithm == ExecutionAlgorithm::PacedTwap)
+                .then_some(parameters.twap_minutes),
             single_order_usdt: parameters.single_order_usdt,
             orders_per_batch: parameters.orders_per_batch,
             max_batch: parameters.max_batch,

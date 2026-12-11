@@ -1004,7 +1004,7 @@ pub async fn list_order_strategies(pool: &PgPool) -> Result<Vec<OrderStrategy>> 
         SELECT strategy_name, algorithm, pov, chase, signal_execution_enabled,
                single_order_usdt, orders_per_batch, max_batch, maker_price_anchor,
                tick_spacing, batch_interval_ms, maker_timeout_ms, max_maker_requotes,
-               target_tolerance_usdt, updated_at_us, grid
+               target_tolerance_usdt, updated_at_us, grid, twap_minutes
         FROM cta_order_strategies
         ORDER BY strategy_name
         "#,
@@ -1036,13 +1036,14 @@ pub async fn upsert_order_strategy(
             strategy_name, algorithm, pov, chase, signal_execution_enabled,
             single_order_usdt, orders_per_batch, max_batch, maker_price_anchor,
             tick_spacing, batch_interval_ms, maker_timeout_ms, max_maker_requotes,
-            target_tolerance_usdt, updated_at_us, grid, created_by_user_id
+            target_tolerance_usdt, updated_at_us, grid, created_by_user_id, twap_minutes
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
         ON CONFLICT (strategy_name) DO UPDATE SET
             algorithm = EXCLUDED.algorithm,
             pov = EXCLUDED.pov,
             grid = EXCLUDED.grid,
+            twap_minutes = EXCLUDED.twap_minutes,
             chase = EXCLUDED.chase,
             signal_execution_enabled = EXCLUDED.signal_execution_enabled,
             single_order_usdt = EXCLUDED.single_order_usdt,
@@ -1074,6 +1075,7 @@ pub async fn upsert_order_strategy(
     .bind(updated_at_us)
     .bind(serde_json::to_value(&request.order_parameters.grid)?)
     .bind(created_by_user_id)
+    .bind(request.order_parameters.twap_minutes)
     .execute(&mut *tx)
     .await
     .with_context(|| format!("failed to save order strategy {}", request.strategy_name))?;
@@ -1346,6 +1348,7 @@ pub async fn load_binding_parts(
             o.algorithm,
             o.pov,
             o.grid,
+            o.twap_minutes,
             o.chase,
             o.signal_execution_enabled,
             o.single_order_usdt,
@@ -1476,6 +1479,7 @@ fn decode_order_parameters(row: &sqlx::postgres::PgRow) -> Result<OrderParameter
         algorithm,
         pov: serde_json::from_value(row.try_get("pov")?)?,
         grid: serde_json::from_value(row.try_get("grid")?)?,
+        twap_minutes: row.try_get("twap_minutes")?,
         chase: serde_json::from_value(row.try_get("chase")?)?,
         signal_execution_enabled: row.try_get("signal_execution_enabled")?,
         single_order_usdt: row.try_get("single_order_usdt")?,
@@ -1499,6 +1503,7 @@ fn parse_execution_algorithm(value: &str) -> Result<ExecutionAlgorithm> {
         "chase" => Ok(ExecutionAlgorithm::Chase),
         "ctaker" => Ok(ExecutionAlgorithm::Ctaker),
         "grid" => Ok(ExecutionAlgorithm::Grid),
+        "paced_twap" => Ok(ExecutionAlgorithm::PacedTwap),
         value => bail!("unknown order strategy algorithm: {value}"),
     }
 }

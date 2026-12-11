@@ -2,6 +2,7 @@ import type { CatalogOrderStrategy, OrderParameters, PositionStrategy } from '..
 
 export const DEFAULT_ORDER: OrderParameters = {
   algorithm: 'batch',
+  twap_minutes: 5,
   signal_execution_enabled: true,
   grid: {
     spot: { orders_per_batch: 3, maker_timeout_ms: 1000, vol_multiplier: 1, max_maker_requotes: 2 },

@@ -10,6 +10,7 @@ import { formatDuration, maxEstimatedExecutionMs } from '../lib/executionTiming'
 
 const algorithmOptions = [
   { value: 'batch', label: 'Batch' },
+  { value: 'paced_twap', label: 'Paced TWAP · 匀速执行' },
   { value: 'grid', label: 'Grid · 网格' },
   { value: 'ctaker', label: 'CTaker · 直接市价' },
   { value: 'pov', label: 'POV' },
@@ -92,7 +93,15 @@ export function OrderParametersForm({
         </span>
       </label>
 
-      {value.algorithm === 'ctaker' ? (
+      {value.algorithm === 'paced_twap' ? (
+        <Label>
+          TWAP 时长
+          <Select value={value.twap_minutes} onChange={(event) => onChange({ ...value, twap_minutes: Number(event.target.value) })}>
+            {[3, 5, 12, 30].map((minutes) => <option key={minutes} value={minutes}>{minutes} 分钟</option>)}
+          </Select>
+          <FieldHint>按成交进度分批挂单，截止时用 Taker 收尾。合约 Exec 收到当前市场的 CDF 后启用。</FieldHint>
+        </Label>
+      ) : value.algorithm === 'ctaker' ? (
         <p className="text-sm text-muted">每次直接以 Taker 执行完整仓位差额。平仓按该策略的实际 qty，数量按交易所步长对齐。</p>
       ) : value.algorithm === 'grid' ? (
         <GridOrderFields value={value} onChange={onChange} />
@@ -214,7 +223,7 @@ export function OrderParametersForm({
         </section>
       )}
 
-      {value.algorithm !== 'chase' && value.algorithm !== 'grid' && (
+      {value.algorithm !== 'chase' && value.algorithm !== 'grid' && value.algorithm !== 'paced_twap' && (
         <div className="flex items-start gap-3 border-l-2 border-brand px-3 py-2 text-sm text-muted">
           <Timer className="mt-0.5 shrink-0 text-brand" size={17} />
           <div>

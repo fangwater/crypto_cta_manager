@@ -3119,15 +3119,16 @@ async fn save_order_parameters(
     }
     // Execution parameters may only be written for a strategy that is already
     // bound on this account; binding it in the first place is the gated step.
-    let bound_algorithm =
+    let (position, bound_order, overrides, _) =
         match load_current_binding_parts(&state, &source_id, &request.strategy_name).await? {
-            Some((_, order, _, _)) => order.order_parameters.algorithm,
+            Some(parts) => parts,
             None => {
                 return Ok(bad_request(
                     "strategy is not bound on this account".to_string(),
                 ));
             }
         };
+    let bound_algorithm = bound_order.order_parameters.algorithm;
     if request.order_parameters.algorithm.family() != bound_algorithm.family() {
         return Ok(bad_request(
             "order parameter update cannot change the binding execution family".to_string(),
@@ -3141,6 +3142,14 @@ async fn save_order_parameters(
         source,
         &request.order_parameters,
         &BTreeMap::new(),
+    ) {
+        return Ok(bad_request(error.to_string()));
+    }
+    if let Err(error) = crate::exec_routing::validate_paced_targets(
+        source,
+        &request.order_parameters,
+        &overrides,
+        &position.targets,
     ) {
         return Ok(bad_request(error.to_string()));
     }
@@ -4750,6 +4759,14 @@ async fn save_account_binding(
                         .map(|candidate| (symbol.clone(), candidate.order_parameters.clone()))
                 })
                 .collect();
+            if let Err(error) = crate::exec_routing::validate_paced_targets(
+                source,
+                &order.order_parameters,
+                &overrides,
+                &position.targets,
+            ) {
+                return Ok(bad_request(error.to_string()));
+            }
             if let Err(error) = crate::exec_routing::validate_grid_account(
                 source,
                 &order.order_parameters,
