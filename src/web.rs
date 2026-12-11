@@ -51,6 +51,7 @@ mod account_mode;
 mod cumulative_funding;
 mod equity_history;
 mod nav_monitor;
+mod nominal_leverage;
 mod publication;
 #[cfg(test)]
 mod publication_tests;
@@ -401,6 +402,7 @@ struct AuthStatusResponse {
     authenticated: bool,
     setup_required: bool,
     user: Option<auth::UserView>,
+    nominal_leverage_available: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -686,6 +688,18 @@ pub async fn serve(config: AppConfig, bind: SocketAddr, refresh_interval_secs: u
         .route("/api/manager_pnl_sdk.py", get(manager_sdk))
         .route("/api/dashboard", get(dashboard))
         .route("/api/account-overview", get(account_overview_report))
+        .route(
+            "/api/catalog/nominal-leverage",
+            get(nominal_leverage::settings),
+        )
+        .route(
+            "/api/catalog/position-strategies/{name}/nominal-amount",
+            put(nominal_leverage::save_amount),
+        )
+        .route(
+            "/api/catalog/accounts/{source_id}/nominal-leverage",
+            put(nominal_leverage::save_account),
+        )
         .route("/api/account-overview/nav", get(nav_monitor::report))
         .route(
             "/api/integrations/account-overview/nav",
@@ -770,6 +784,10 @@ pub async fn serve(config: AppConfig, bind: SocketAddr, refresh_interval_secs: u
         .route(
             "/api/catalog/accounts/{source_id}/shares-history",
             get(get_account_shares_history),
+        )
+        .route(
+            "/api/catalog/accounts/{source_id}/daily-equity",
+            get(equity_history::report),
         )
         .route(
             "/api/catalog/accounts/{source_id}/funding",
@@ -1064,6 +1082,7 @@ fn request_permission_error(
     // handlers; other account-less writes stay administrator-only.
     if path.starts_with("/api/catalog/position-strategies/")
         && (path.ends_with("/grants")
+            || path.ends_with("/nominal-amount")
             || path.ends_with("/publish-token")
             || path.ends_with("/publish-token/reset"))
     {
@@ -1168,6 +1187,7 @@ async fn auth_status(
     let response = AuthStatusResponse {
         authenticated: user.is_some(),
         setup_required,
+        nominal_leverage_available: true,
         user: match user {
             Some(user) => Some(session_user_view(&state, &user).await?),
             None => None,
@@ -1500,6 +1520,9 @@ async fn account_overview_report(
         if let Some(alias) = aliases.get(&account.source_id) {
             account.account.clone_from(alias);
         }
+    }
+    if date.is_none() {
+        nominal_leverage::apply_to_overview(&state, &mut report).await;
     }
     for provider in &state.external_overviews {
         provider

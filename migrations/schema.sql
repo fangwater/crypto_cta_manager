@@ -218,6 +218,18 @@ CREATE TABLE cta_position_strategy_managers (
     CONSTRAINT cta_position_strategy_managers_pkey PRIMARY KEY (strategy_name, user_id)
 );
 
+CREATE TABLE cta_position_strategy_nominal_amounts (
+    strategy_name text PRIMARY KEY REFERENCES cta_position_strategies(strategy_name) ON DELETE CASCADE,
+    amount_per_share_usdt double precision NOT NULL CHECK (
+        amount_per_share_usdt > 0 AND amount_per_share_usdt < 'Infinity'::double precision
+    )
+);
+
+CREATE TABLE cta_account_nominal_leverage (
+    source_id text PRIMARY KEY REFERENCES cta_order_sources(source_id) ON DELETE CASCADE,
+    enabled boolean NOT NULL DEFAULT false
+);
+
 CREATE TABLE cta_publish_fallback_tokens (
     token_id bigint DEFAULT nextval('cta_publish_fallback_tokens_token_id_seq'::regclass) NOT NULL,
     token_hash text NOT NULL,

@@ -16,6 +16,7 @@ import { Input, Label } from './ui/Field'
 interface AuthContextValue {
   user: AuthUser
   autoEarnAvailable: boolean
+  nominalLeverageAvailable: boolean
   logout: () => Promise<void>
 }
 
@@ -71,6 +72,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
       value={{
         user: status.user,
         autoEarnAvailable: status.auto_earn_available !== false,
+        nominalLeverageAvailable: status.nominal_leverage_available === true,
         logout: async () => {
           await logout()
           setStatus({ ...status, authenticated: false, user: null })

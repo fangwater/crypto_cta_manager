@@ -272,6 +272,8 @@ pub fn project_overview(
             margin_percent: ratio(margin).map(|v| v * 100.0),
             // Drawdown requires the combined history, never a sum of ratios.
             max_drawdown_15d_percent: None,
+            nominal_leverage: None,
+            nominal_leverage_partial: false,
             position_unpriced_assets: rows
                 .iter()
                 .flat_map(|r| r.position_unpriced_assets.clone())

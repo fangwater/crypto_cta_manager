@@ -15,6 +15,8 @@ export interface OverviewRow extends SourceSyncState {
   net_position: number | null
   position_unpriced_assets?: string[]
   max_drawdown_15d_percent: number | null
+  nominal_leverage?: number | null
+  nominal_leverage_partial?: boolean
   margin: number | null
   margin_kind?: 'initial' | 'ltp_frozen' | null
   margin_percent: number | null
