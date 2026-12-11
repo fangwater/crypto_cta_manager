@@ -6,6 +6,7 @@ use crypto_cta_manager::{config::AppConfig, nav, postgres};
 use nav::allocation::{self, AllocationSnapshot, OwnershipObservation};
 use serde_json::json;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -112,6 +113,9 @@ struct Args {
     output: Option<PathBuf>,
     #[arg(long)]
     verification_json: Option<PathBuf>,
+    /// List missing cache prices for the unchanged verification windows, without applying.
+    #[arg(long, requires = "candidate", conflicts_with_all = ["apply", "output", "verification_json", "note"])]
+    missing_minutes_json: Option<PathBuf>,
     /// Complete signed account observations bracketing the audited cutoff.
     #[arg(long)]
     account_proof: PathBuf,
@@ -242,6 +246,7 @@ async fn main() -> Result<()> {
         .map(|a| a.snapshot_ts_us + 1)
         .unwrap_or(args.end_ts_us);
     let mut windows = Vec::new();
+    let mut required_minutes = BTreeMap::<(String, i16), BTreeSet<i64>>::new();
     let day = 86_400_000_000;
     let shanghai_day =
         (args.end_ts_us + 8 * 3_600_000_000).div_euclid(day) * day - 8 * 3_600_000_000;
@@ -266,6 +271,18 @@ async fn main() -> Result<()> {
                 tick_interval_us: None,
             };
             let strict = start.div_euclid(60_000_000) * 60_000_000 - 60_000_000 >= retention_floor;
+            if args.missing_minutes_json.is_some() {
+                if strict {
+                    for state in [&cache, &adjusted] {
+                        for (market, opens) in
+                            state.required_minute_marks(request.clone(), strategy)?
+                        {
+                            required_minutes.entry(market).or_default().extend(opens);
+                        }
+                    }
+                }
+                continue;
+            }
             let before = if strict {
                 cache.rebuild_from_minute_reader(request.clone(), strategy, |s, v, t| {
                     read_minute(&minute_db, s, v, t)
@@ -306,6 +323,19 @@ async fn main() -> Result<()> {
             };
             windows.push(json!({"window":name,"strategy_anchor":strategy,"valuation":after.valuation,"account_unchanged":true,"maximum_account_valuation_roundoff":valuation_roundoff,"account_summary":after.summary,"before_strategies":summarize(&before),"after_strategies":summarize(&after),"start_ts_us":start,"end_ts_us":end,"account_point_count":after.points.len(),"symbol_count":after.symbols.len()}));
         }
+    }
+    if let Some(path) = &args.missing_minutes_json {
+        let mut missing = Vec::new();
+        for ((symbol, venue), opens) in required_minutes {
+            for open in opens {
+                if read_minute(&minute_db, &symbol, venue, open)?.is_none() {
+                    missing
+                        .push(json!({"symbol": symbol, "venue_code": venue, "open_ts_us": open}));
+                }
+            }
+        }
+        std::fs::write(path, serde_json::to_vec_pretty(&missing)?)?;
+        return Ok(());
     }
     let before = cache.allocation_audit(&args.source, args.end_ts_us)?;
     let after = adjusted.allocation_audit(&args.source, args.end_ts_us)?;

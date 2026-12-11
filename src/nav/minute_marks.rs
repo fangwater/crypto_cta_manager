@@ -244,6 +244,20 @@ async fn load_prices(
 }
 
 impl NavTimelineCache {
+    /// Collect the completed minute opens required by a factual NAV window.
+    pub fn required_minute_marks(
+        &self,
+        request: NavTimelineRequest,
+        allocation: bool,
+    ) -> Result<BTreeMap<(String, i16), BTreeSet<i64>>> {
+        let collector = MinuteMarks::Collect(Mutex::new(Requests::new()));
+        self.rebuild_with_prices(request, allocation, Some(&collector))?;
+        let MinuteMarks::Collect(requests) = collector else {
+            unreachable!()
+        };
+        Ok(requests.into_inner().unwrap())
+    }
+
     /// Strict offline valuation from an operator-supplied read-only minute
     /// reader. Missing candles reject the report. No downloads or cache writes.
     pub fn rebuild_from_minute_reader(
@@ -252,13 +266,9 @@ impl NavTimelineCache {
         allocation: bool,
         mut read: impl FnMut(&str, i16, i64) -> Result<Option<f64>>,
     ) -> Result<Arc<NavTimelineReport>> {
-        let collector = MinuteMarks::Collect(Mutex::new(Requests::new()));
-        self.rebuild_with_prices(request.clone(), allocation, Some(&collector))?;
-        let MinuteMarks::Collect(requests) = collector else {
-            unreachable!()
-        };
+        let requests = self.required_minute_marks(request.clone(), allocation)?;
         let mut prices = Prices::new();
-        for ((symbol, venue), opens) in requests.into_inner().unwrap() {
+        for ((symbol, venue), opens) in requests {
             let mut bars = BTreeMap::new();
             for open in opens {
                 let value = read(&symbol, venue, open)?.with_context(|| {
