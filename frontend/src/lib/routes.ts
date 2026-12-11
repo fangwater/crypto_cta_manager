@@ -20,6 +20,7 @@ export const routes = {
       ? `/manager/acquisition-cost/?source=${encodeURIComponent(sourceId)}`
       : '/manager/acquisition-cost/',
   configPosition: '/manager/config/position/',
+  configNominalLeverage: '/manager/config/strategy-amounts/',
   configOrder: '/manager/config/order/',
   virtualAccounts: '/manager/virtual/',
   autoEarn: '/manager/auto-earn/',
@@ -31,7 +32,7 @@ export const routes = {
   admin: '/manager/admin/',
 } as const
 
-export type ConfigSection = 'position' | 'order' | 'bindings' | 'virtual'
+export type ConfigSection = 'position' | 'nominal-leverage' | 'order' | 'bindings' | 'virtual'
 
 export const configNav: Array<{
   id: ConfigSection
@@ -44,6 +45,12 @@ export const configNav: Array<{
     href: routes.configPosition,
     label: '仓位策略',
     hint: '每份策略的原始目标仓位',
+  },
+  {
+    id: 'nominal-leverage',
+    href: routes.configNominalLeverage,
+    label: '策略金额',
+    hint: '设置每份策略金额与账户名义杠杆显示',
   },
   {
     id: 'order',

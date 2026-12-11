@@ -101,6 +101,10 @@ pub struct OverviewRow {
     /// Assets omitted from the displayed FR position subtotals due to missing prices.
     pub position_unpriced_assets: Vec<String>,
     pub max_drawdown_15d_percent: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nominal_leverage: Option<f64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub nominal_leverage_partial: bool,
     pub margin: Option<f64>,
     pub margin_kind: Option<String>,
     pub margin_percent: Option<f64>,
@@ -166,7 +170,7 @@ pub fn selected_day(date: &str) -> Result<i64> {
         - SHANGHAI_OFFSET_MS)
 }
 
-fn date_label(ts_ms: i64) -> String {
+pub(crate) fn date_label(ts_ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ts_ms + SHANGHAI_OFFSET_MS)
         .map(|date| date.format("%Y-%m-%d").to_string())
         .unwrap_or_default()
@@ -603,6 +607,8 @@ fn make_row(
         net_position: long.zip(short).map(|(long, short)| long - short),
         position_unpriced_assets: vec![],
         max_drawdown_15d_percent: max_drawdown.map(|value| value * 100.0),
+        nominal_leverage: None,
+        nominal_leverage_partial: false,
         margin,
         margin_kind,
         margin_percent: ratio(margin, fresh_equity).map(|value| value * 100.0),

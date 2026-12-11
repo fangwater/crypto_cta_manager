@@ -1,8 +1,93 @@
-//! Background-only daily equity reconstruction using the NAV page's default account view.
+//! Daily equity reconstruction and read-only access to the saved results.
 use super::*;
-use crate::account_overview::{daily, day_start};
+use crate::account_overview::{daily, date_label, day_start, selected_day};
 
 const DAY_MS: i64 = 86_400_000;
+
+#[derive(Deserialize)]
+pub(super) struct DailyEquityQuery {
+    start_date: Option<String>,
+    end_date: Option<String>,
+}
+
+impl DailyEquityQuery {
+    fn bounds(&self, today: i64) -> Result<(i64, i64)> {
+        let start = self.start_date.as_deref().map(selected_day).transpose()?;
+        let end = self.end_date.as_deref().map(selected_day).transpose()?;
+        let start = start.unwrap_or(i64::MIN);
+        let end = end.unwrap_or(today);
+        anyhow::ensure!(start <= today && end <= today, "future date is unavailable");
+        anyhow::ensure!(start <= end, "start_date must not be after end_date");
+        Ok((start, end))
+    }
+}
+
+#[derive(Serialize)]
+struct DailyEquityReport {
+    source_id: String,
+    timezone: &'static str,
+    quote_currency: &'static str,
+    rows: Vec<DailyEquityPoint>,
+}
+
+#[derive(Serialize)]
+struct DailyEquityPoint {
+    date: String,
+    boundary_ts_ms: i64,
+    equity: f64,
+    previous_equity: Option<f64>,
+    drawdown_15d_percent: Option<f64>,
+    computed_at_ms: i64,
+}
+
+pub(super) async fn report(
+    State(state): State<WebState>,
+    Path(source_id): Path<String>,
+    Query(query): Query<DailyEquityQuery>,
+    Extension(visible): Extension<VisibleSources>,
+) -> Result<Response, ApiError> {
+    if !visible.0.contains(&source_id) {
+        return Ok(forbidden("you are not authorized to view this account"));
+    }
+    if !state
+        .config
+        .sources
+        .iter()
+        .any(|source| source.enabled && source.id == source_id && supports_daily_equity(source))
+    {
+        return Ok(not_found("daily equity is unavailable for this account"));
+    }
+    let (start, end) = match query.bounds(day_start(unix_now_ms())) {
+        Ok(bounds) => bounds,
+        Err(error) => return Ok(bad_request(error.to_string())),
+    };
+    let rows = daily::load_range(&state.pool, &source_id, start, end)
+        .await?
+        .into_iter()
+        .map(|row| DailyEquityPoint {
+            date: date_label(row.boundary_ts_ms),
+            boundary_ts_ms: row.boundary_ts_ms,
+            equity: row.equity,
+            previous_equity: row.previous_equity,
+            drawdown_15d_percent: row.drawdown_15d_percent,
+            computed_at_ms: row.anchor.computed_at_ms,
+        })
+        .collect();
+    Ok((
+        NO_STORE,
+        Json(DailyEquityReport {
+            source_id,
+            timezone: "Asia/Shanghai",
+            quote_currency: "USDT",
+            rows,
+        }),
+    )
+        .into_response())
+}
+
+fn supports_daily_equity(source: &SourceConfig) -> bool {
+    matches!(source.venue.as_str(), "binance-futures" | "okex-futures")
+}
 
 pub(super) fn spawn(state: WebState) {
     tokio::spawn(async move {
@@ -47,7 +132,7 @@ pub(super) fn spawn(state: WebState) {
 
 async fn rebuild(state: &WebState, source: &SourceConfig) -> Result<Vec<daily::DailyEquity>> {
     anyhow::ensure!(
-        matches!(source.venue.as_str(), "binance-futures" | "okex-futures"),
+        supports_daily_equity(source),
         "account NAV and equity currency must be compatible"
     );
     let (through_ms, timelines) = {
@@ -186,6 +271,29 @@ fn first_settlement_boundary_ms(earliest_us: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daily_range_uses_inclusive_shanghai_boundaries() {
+        let today = selected_day("2026-12-11").unwrap();
+        let mut query = DailyEquityQuery {
+            start_date: None,
+            end_date: None,
+        };
+        assert_eq!(query.bounds(today).unwrap(), (i64::MIN, today));
+
+        query.start_date = Some("2026-12-10".into());
+        assert_eq!(query.bounds(today).unwrap(), (today - DAY_MS, today));
+        query.end_date = query.start_date.clone();
+        assert_eq!(
+            query.bounds(today).unwrap(),
+            (today - DAY_MS, today - DAY_MS)
+        );
+
+        for end in ["2026-12-09", "2026-12-12", "2026-12-1", "2026-02-30"] {
+            query.end_date = Some(end.into());
+            assert!(query.bounds(today).is_err(), "accepted {end}");
+        }
+    }
 
     #[test]
     fn shanghai_first_boundary_respects_microsecond_history_start() {

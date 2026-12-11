@@ -132,8 +132,27 @@ fn drawdown(equities: &[(i64, f64)], end: i64) -> Option<f64> {
 }
 
 pub async fn load(pool: &PgPool, source_id: &str) -> Result<Vec<DailyEquity>> {
-    let rows = sqlx::query("SELECT source_id,boundary_ts_ms,equity,previous_equity,nav_change_quote,drawdown_15d_percent,anchor FROM cta_account_equity_daily WHERE source_id=$1 ORDER BY boundary_ts_ms")
-        .bind(source_id).fetch_all(pool).await.context("daily equity table unavailable; apply explicit equity schema maintenance")?;
+    load_range(pool, source_id, i64::MIN, i64::MAX).await
+}
+
+pub(crate) async fn load_range(
+    pool: &PgPool,
+    source_id: &str,
+    start_ms: i64,
+    end_ms: i64,
+) -> Result<Vec<DailyEquity>> {
+    let rows = sqlx::query(
+        "SELECT source_id, boundary_ts_ms, equity, previous_equity, nav_change_quote, drawdown_15d_percent, anchor
+         FROM cta_account_equity_daily
+         WHERE source_id = $1 AND boundary_ts_ms BETWEEN $2 AND $3
+         ORDER BY boundary_ts_ms",
+    )
+    .bind(source_id)
+    .bind(start_ms)
+    .bind(end_ms)
+    .fetch_all(pool)
+    .await
+    .context("daily equity table unavailable; apply explicit equity schema maintenance")?;
     rows.into_iter()
         .map(|row| {
             let sqlx::types::Json(anchor) = row.try_get("anchor")?;

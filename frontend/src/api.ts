@@ -56,6 +56,7 @@ export interface AuthStatus {
   setup_required: boolean
   user: AuthUser | null
   auto_earn_available?: boolean
+  nominal_leverage_available?: boolean
 }
 
 async function requestJson<T>(path: string, options: RequestOptions = {}): Promise<T> {
@@ -83,6 +84,27 @@ async function requestJson<T>(path: string, options: RequestOptions = {}): Promi
 
 export function getAuthStatus(signal?: AbortSignal) {
   return requestJson<AuthStatus>('/auth/status', { signal })
+}
+
+export interface NominalLeverageSettings {
+  strategies: Array<{ strategy_name: string; amount_per_share_usdt: number | null; can_configure: boolean }>
+  accounts: Array<{ source_id: string; account: string; enabled: boolean; can_configure: boolean }>
+}
+
+export function getNominalLeverageSettings(signal?: AbortSignal) {
+  return requestJson<NominalLeverageSettings>('/catalog/nominal-leverage', { signal })
+}
+
+export function setStrategyNominalAmount(name: string, amount: number | null) {
+  return requestJson<void>(`/catalog/position-strategies/${encodeURIComponent(name)}/nominal-amount`, {
+    method: 'PUT', body: { amount_per_share_usdt: amount },
+  })
+}
+
+export function setAccountNominalLeverage(sourceId: string, enabled: boolean) {
+  return requestJson<void>(`/catalog/accounts/${encodeURIComponent(sourceId)}/nominal-leverage`, {
+    method: 'PUT', body: { enabled },
+  })
 }
 
 export function register(username: string, password: string) {

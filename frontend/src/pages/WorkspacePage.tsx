@@ -11,7 +11,7 @@ import { accountVenueLabel } from '../lib/workspace'
 import { isExternalOverview, nativeSourceStatus, overviewAlerts, overviewAmounts, type OverviewCoverage, type OverviewRow } from '../lib/accountOverview'
 import './workspace.css'
 
-type ValueKey = 'settlement_interest_cny' | 'settlement_fee_rebate_cny' | 'yesterday_equity' | 'equity' | 'today_profit' | 'profit_percent' | 'long_position' | 'short_position' | 'long_leverage' | 'short_leverage' | 'net_position' | 'max_drawdown_15d_percent' | 'margin' | 'margin_percent' | 'date_ms' | 'queried_at_ms'
+type ValueKey = 'settlement_interest_cny' | 'settlement_fee_rebate_cny' | 'yesterday_equity' | 'equity' | 'today_profit' | 'profit_percent' | 'long_position' | 'short_position' | 'long_leverage' | 'short_leverage' | 'net_position' | 'max_drawdown_15d_percent' | 'nominal_leverage' | 'margin' | 'margin_percent' | 'date_ms' | 'queried_at_ms'
 type SortKey = 'account' | ValueKey
 type Column = { key: ValueKey; label: string; digits?: number; reason: string }
 const accountColumns: Column[] = [
@@ -25,6 +25,7 @@ const accountColumns: Column[] = [
   { key: 'short_leverage', label: '空头杠杆', digits: 4, reason: '缺少有效持仓或正权益' },
   { key: 'net_position', label: '轧差', reason: '缺少有效的多空持仓' },
   { key: 'max_drawdown_15d_percent', label: '15日最大回撤(%)', digits: 4, reason: '历史权益记录尚未覆盖15日' },
+  { key: 'nominal_leverage', label: '名义杠杆率', digits: 4, reason: '需要开启账户显示、设置每份策略金额，并取得有效的实时权益' },
   { key: 'margin', label: '保证金', reason: '尚未收到交易所初始保证金' },
   { key: 'margin_percent', label: '保证金占比(%)', digits: 4, reason: '缺少保证金或正权益' },
   { key: 'date_ms', label: '日期', reason: '尚未收到权益数据时间' },
@@ -53,7 +54,7 @@ const sideClass = (key: SortKey) => key === 'long_position' || key === 'long_lev
 export function WorkspacePage() {
   const [date, setDate] = useState('')
   const { data, error, refreshing, autoRefresh, setAutoRefresh, countdown, refresh } = useAccountOverview(date)
-  const { user } = useAuth()
+  const { user, nominalLeverageAvailable } = useAuth()
   const [search, setSearch] = useState('')
   const [venue, setVenue] = useState('all')
   const [kind, setKind] = useState('all')
@@ -62,6 +63,7 @@ export function WorkspacePage() {
   const [sort, setSort] = useState<{ key: SortKey; descending: boolean }>({ key: 'account', descending: false })
   const accounts = data?.accounts ?? []
   const columns = overviewColumns(accounts.some(row => row.quote_currency === 'CNY'), Boolean(date))
+    .filter(column => nominalLeverageAvailable || column.key !== 'nominal_leverage')
   const venues = [...new Set(accounts.map(account => account.venue))].sort()
   const rows = accounts.filter(account => !hidden.has(account.source_id)
     && (kind === 'all' || (account.account_kind || 'cta') === kind)
@@ -171,7 +173,8 @@ function AccountRow({ row, index, columns, dated }: { row: OverviewRow; index: n
       const alert = column.key === 'date_ms' && (row.timeout_alert || row.collection_status === 'stale') || (column.key === 'long_leverage' || column.key === 'short_leverage') && row.leverage_alert
       const className = alert ? 'overview-stale' : profit && value != null && value !== 0 ? value > 0 ? 'overview-positive' : 'overview-negative' : time ? 'overview-time' : column.key === 'equity' ? 'overview-equity' : ''
       const side = sideClass(column.key)
-      const formatted = value == null ? '—' : time ? dateTime.format(value) : column.digits != null ? value.toFixed(column.digits) : number(value, row.quote_currency ?? '')
+      const nominal = column.key === 'nominal_leverage'
+      const formatted = value == null ? '—' : time ? dateTime.format(value) : column.digits != null ? value.toFixed(column.digits) + (nominal ? '×' : '') : number(value, row.quote_currency ?? '')
       const fundsDate = column.key === 'date_ms' && row.funds_as_of_ms != null && value === row.funds_as_of_ms
       const historicalFunds = row.funds_status === 'historical' && (fundsDate || column.key === 'equity' || column.key === 'margin')
       const dailyFundsMissing = row.quote_currency === 'CNY' && value == null && ['yesterday_equity', 'today_profit', 'profit_percent'].includes(column.key)
@@ -193,7 +196,10 @@ function AccountRow({ row, index, columns, dated }: { row: OverviewRow; index: n
         ? [`持仓截至 ${dateTime.format(row.position_as_of_ms)}`, row.position_historical_reason,
           value == null ? '估值不可用' : undefined].filter(Boolean).join(' · ')
         : undefined
-      const title = sdkNote ?? positionTitle ?? (historicalFunds ? row.funds_historical_reason ?? '历史资金观察'
+      const nominalTitle = nominal ? dated ? '名义杠杆率仅提供最新值'
+        : value == null ? column.reason : 'Σ（策略份数 × 每份金额）÷ 当前账户权益' + (row.nominal_leverage_partial ? '，仅计入已配置金额的策略' : '')
+        : undefined
+      const title = nominalTitle ?? sdkNote ?? positionTitle ?? (historicalFunds ? row.funds_historical_reason ?? '历史资金观察'
         : fundsDate ? '柜台资金观察时间（上海时间）'
         : dailyFundsMissing ? '缺少柜台上一交易日结算权益（按交易日，夜盘归下一交易日）'
         : cnTradingDayNote ? cnTradingDayNote
@@ -204,6 +210,7 @@ function AccountRow({ row, index, columns, dated }: { row: OverviewRow; index: n
           : undefined)
       return <td key={column.key} className={className} title={title}>
         {side && value != null ? <span className={`overview-side-value ${side}`}>{formatted}</span> : formatted}
+        {nominal && value != null && row.nominal_leverage_partial && <small className="block text-amber-700">部分策略</small>}
         {!dated && column.key.startsWith('settlement_') && row.settlement_archive && <small className="block text-muted">结算至 {row.settlement_archive.through_day}</small>}
         {ltpMargin && column.key === 'margin' && value != null && <span className="block text-[10px] text-muted">LTP 占用</span>}
         {partialPosition && value != null && <sup aria-label="仅已定价持仓">*</sup>}

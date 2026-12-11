@@ -1,12 +1,14 @@
 import type { ReactNode } from 'react'
-import { Layers3, Link2, RefreshCw, Settings2, SlidersHorizontal } from 'lucide-react'
+import { Layers3, Link2, RefreshCw, Settings2, SlidersHorizontal, Wallet } from 'lucide-react'
 import { AppShell, PageIntro } from './AppShell'
 import { Alert, Badge } from './ui/Badge'
 import { configNav, readSourceId, routes, type ConfigSection } from '../lib/routes'
 import { cn } from '../lib/cn'
+import { useAuth } from './AuthGate'
 
 const sectionIcons = {
   position: Layers3,
+  'nominal-leverage': Wallet,
   order: SlidersHorizontal,
   bindings: Link2,
   virtual: Layers3,
@@ -30,6 +32,7 @@ export function ConfigShell({
   children: ReactNode
 }) {
   const sourceId = readSourceId()
+  const { nominalLeverageAvailable } = useAuth()
 
   return (
     <AppShell
@@ -51,7 +54,7 @@ export function ConfigShell({
             <p className="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.16em] text-subtle">
               配置分区
             </p>
-            {configNav.map((item) => {
+            {configNav.filter((item) => nominalLeverageAvailable || item.id !== 'nominal-leverage').map((item) => {
               const Icon = sectionIcons[item.id]
               const href =
                 item.id === 'bindings' && sourceId

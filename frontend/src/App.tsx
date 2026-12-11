@@ -26,6 +26,7 @@ import { WorkspacePage } from './pages/WorkspacePage'
 import { AccountsPage } from './pages/AccountsPage'
 import { AccountOverviewPage } from './pages/AccountOverviewPage'
 import { PositionStrategyPage } from './pages/config/PositionStrategyPage'
+import { StrategyAmountsPage } from './pages/config/StrategyAmountsPage'
 import { OrderStrategyPage } from './pages/config/OrderStrategyPage'
 import { VirtualAccountsPage } from './pages/VirtualAccountsPage'
 import { AccountBindingsPage } from './pages/config/AccountBindingsPage'
@@ -238,6 +239,7 @@ function AuthenticatedApp() {
     return null
   }
   if (path === '/manager/config/position') return <PositionStrategyPage />
+  if (path === '/manager/config/strategy-amounts') return <StrategyAmountsPage />
   if (path === '/manager/config/order') return <OrderStrategyPage />
   if (path === '/manager/virtual') return <VirtualAccountsPage />
   if (path === '/manager/config/virtual') {
