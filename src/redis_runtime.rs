@@ -17,7 +17,9 @@ use crate::order_config::{
     validate_exec_symbol, validate_strategy_name,
 };
 
-const POSITION_CLOSE_STRATEGY_NAME: &str = "SYSTEM_POSITION_CLOSE";
+mod publication;
+pub(crate) use publication::StrategyWrite;
+
 const EXEC_ORDER_RATE_LIMIT_PER_MIN_FIELD: &str = "exec_order_rate_limit_per_min";
 const EXEC_ORDER_RATE_LIMIT_10S_FIELD: &str = "exec_order_rate_limit_10s";
 const EXEC_ORDER_RATE_LIMIT_DEFAULTS_REFRESH: Duration = Duration::from_secs(60);
@@ -261,352 +263,18 @@ impl RedisRuntime {
         symbol_order_parameters: &BTreeMap<String, OrderParameters>,
         targets: &BTreeMap<String, TargetPosition>,
     ) -> Result<OrderStrategyView> {
-        crate::order_config::validate_runtime_strategy_name(strategy_name)
-            .map_err(anyhow::Error::msg)?;
-        order_parameters.validate().map_err(anyhow::Error::msg)?;
-        crate::exec_routing::validate_grid_account(
+        let publication = publication::Publication::prepare(vec![StrategyWrite {
             source,
-            order_parameters,
-            symbol_order_parameters,
-        )?;
-        crate::exec_routing::validate_paced_targets(
-            source,
+            strategy_name,
             order_parameters,
             symbol_order_parameters,
             targets,
-        )?;
-        for (symbol, selected) in symbol_order_parameters {
-            validate_exec_symbol(symbol).map_err(anyhow::Error::msg)?;
-            selected.validate().map_err(anyhow::Error::msg)?;
-            if selected.algorithm.family() != order_parameters.algorithm.family() {
-                bail!(
-                    "symbol {symbol} selects {} but the binding uses {}; symbol overrides must stay in one execution family",
-                    selected.algorithm.as_str(),
-                    order_parameters.algorithm.as_str()
-                );
-            }
-        }
-        if !matches!(
-            source.venue.as_str(),
-            "binance-futures"
-                | "binance-coin-futures"
-                | "okex-futures"
-                | "bybit-futures"
-                | "bitget-futures"
-        ) {
-            bail!("source {} has an unsupported Exec venue", source.id);
-        }
-        if matches!(
-            strategy_name,
-            "strategy_names" | "removed_strategy_names" | POSITION_CLOSE_STRATEGY_NAME
-        ) {
-            bail!("strategy_name is reserved");
-        }
-        let markets = crate::exec_routing::markets(source)?;
-        for symbol in targets.keys().chain(symbol_order_parameters.keys()) {
-            let market = crate::exec_routing::symbol_market(&source.venue, symbol)?;
-            anyhow::ensure!(
-                markets.iter().any(|venue| venue == market),
-                "source {} does not support {market}",
-                source.id
-            );
-        }
-
-        let runtime_targets =
-            filter_runtime_target_signals(order_parameters, symbol_order_parameters, targets);
-        let family = order_parameters.algorithm.family();
-        let (mut inner, deadline) = self.lock_for_request().await?;
-        let stored = tokio::time::timeout_at(deadline, async {
-            let connection = inner.connection(&self.settings).await?;
-                let mut pipe = redis::pipe();
-                pipe.atomic();
-                let mut confirmations = Vec::new();
-                let mut merged_overrides = serde_json::Map::new();
-                let mut previous_version = None;
-                for venue in &markets {
-                    let key = format!("{}:{}:{}:{}", source.id, venue, family.redis_namespace(), strategy_name);
-                    let current = load_stored_config(connection.get::<_, Option<String>>(&key).await?)?;
-                    let version = current.as_ref().and_then(|payload| payload.get("updated_at_us")).and_then(serde_json::Value::as_i64);
-                    previous_version = previous_version.max(version);
-                }
-                let updated_at_us = next_updated_at_us(previous_version);
-                for venue in &markets {
-                    let mut scoped_source = source.clone();
-                    scoped_source.venue = venue.clone();
-                    let source = &scoped_source;
-                    let runtime_targets = runtime_targets.iter().filter(|(symbol, _)| {
-                        crate::exec_routing::symbol_market(&source.venue, symbol).is_ok_and(|market| market == venue)
-                    }).map(|(symbol, target)| (symbol.clone(), *target)).collect::<BTreeMap<_, _>>();
-                    let symbol_order_parameters = symbol_order_parameters.iter().filter(|(symbol, _)| {
-                        crate::exec_routing::symbol_market(&source.venue, symbol).is_ok_and(|market| market == venue)
-                    }).map(|(symbol, parameters)| (symbol.clone(), parameters.clone())).collect::<BTreeMap<_, _>>();
-                    // Cash namespaces also receive empty snapshots to clear old targets.
-                    // Every present cash target was validated against its explicit template above.
-                    let cash_base;
-                    let order_parameters = if venue.ends_with("-margin") && order_parameters.algorithm == ExecutionAlgorithm::PacedTwap {
-                        cash_base = OrderParameters { algorithm: ExecutionAlgorithm::Batch, ..order_parameters.clone() };
-                        &cash_base
-                    } else {
-                        order_parameters
-                    };
-                    let prefix = format!(
-                        "{}:{}:{}:",
-                        source.id,
-                        source.venue,
-                        family.redis_namespace()
-                    );
-                    let config_key = format!("{prefix}{strategy_name}");
-                    let index_key = format!("{prefix}strategy_names");
-                    let removed_key = format!("{prefix}removed_strategy_names");
-                    let removed = decode_strategy_names(
-                        connection.get::<_, Option<String>>(&removed_key).await?,
-                        "removed strategy index",
-                    )?;
-                    if removed.iter().any(|name| name == strategy_name) {
-                        bail!("strategy removal already requested: {strategy_name}");
-                    }
-
-                    let mut names = decode_strategy_names(
-                        connection.get::<_, Option<String>>(&index_key).await?,
-                        "strategy index",
-                    )?;
-                    let opposite = family.opposite();
-                    let opposite_prefix = format!(
-                        "{}:{}:{}:",
-                        source.id,
-                        source.venue,
-                        opposite.redis_namespace()
-                    );
-                    let opposite_names = decode_strategy_names(
-                        connection
-                            .get::<_, Option<String>>(format!("{opposite_prefix}strategy_names"))
-                            .await?,
-                        "opposite execution-family strategy index",
-                    )?;
-                    let switching = opposite_names.iter().any(|name| name == strategy_name);
-                    let switch_index_key =
-                        format!("{}:{}:exec_switch:strategy_names", source.id, source.venue);
-                    let switch_key = format!(
-                        "{}:{}:exec_switch:{}",
-                        source.id, source.venue, strategy_name
-                    );
-                    let mut switch_names = decode_strategy_names(
-                        connection
-                            .get::<_, Option<String>>(&switch_index_key)
-                            .await?,
-                        "Exec algorithm switch index",
-                    )?;
-                    let existing_switch = connection.get::<_, Option<String>>(&switch_key).await?;
-                    let reusable_completed_switch = if let Some(raw) = existing_switch.as_deref() {
-                        let existing: StoredExecAlgorithmSwitch = serde_json::from_str(&raw)
-                            .context("Exec algorithm switch is invalid JSON")?;
-                        let expected_from = opposite.redis_namespace();
-                        let expected_to = family.redis_namespace();
-                        if existing.state != "completed"
-                            && (existing.from_family != expected_from
-                                || existing.to_family != expected_to)
-                        {
-                            bail!(
-                                "algorithm switch already in progress for {strategy_name}: {} -> {} ({})",
-                                existing.from_family,
-                                existing.to_family,
-                                existing.state
-                            );
-                        }
-                        existing.state == "completed"
-                    } else {
-                        false
-                    };
-                    if switching && names.iter().any(|name| name == strategy_name) {
-                        bail!(
-                            "strategy {strategy_name} is active in both execution families; resolve the duplicate ownership before switching"
-                        );
-                    }
-                    let symbol_overrides = symbol_order_parameters
-                        .iter()
-                        .filter_map(|(symbol, selected)| match family {
-                            ExecutionFamily::BatchExec => {
-                                let value =
-                                    OrderParameterOverrides::from_templates(order_parameters, selected);
-                                (!value.is_empty()).then_some((symbol.clone(), value))
-                            }
-                            ExecutionFamily::ChaseExec => None,
-                        })
-                        .collect::<BTreeMap<_, _>>();
-                    let chase_symbol_overrides = symbol_order_parameters
-                        .iter()
-                        .filter_map(|(symbol, selected)| match family {
-                            ExecutionFamily::BatchExec => None,
-                            ExecutionFamily::ChaseExec => {
-                                let value = ChaseParameterOverrides::from_templates(
-                                    &order_parameters.chase,
-                                    &selected.chase,
-                                );
-                                (!value.is_empty()).then_some((symbol.clone(), value))
-                            }
-                        })
-                        .collect::<BTreeMap<_, _>>();
-                    let encoded = match family {
-                        ExecutionFamily::BatchExec => serde_json::to_string(&StoredBatchExecConfig {
-                            algorithm: order_parameters.algorithm,
-                            pov: &order_parameters.pov,
-                            grid: (order_parameters.algorithm == ExecutionAlgorithm::Grid).then_some(&order_parameters.grid),
-                            twap_minutes: (order_parameters.algorithm == ExecutionAlgorithm::PacedTwap).then_some(order_parameters.twap_minutes),
-                            single_order_usdt: order_parameters.single_order_usdt,
-                            orders_per_batch: order_parameters.orders_per_batch,
-                            max_batch: order_parameters.max_batch,
-                            maker_price_anchor: &order_parameters.maker_price_anchor,
-                            tick_spacing: order_parameters.tick_spacing,
-                            batch_interval_ms: order_parameters.batch_interval_ms,
-                            maker_timeout_ms: order_parameters.maker_timeout_ms,
-                            max_maker_requotes: order_parameters.max_maker_requotes,
-                            target_tolerance_usdt: order_parameters.target_tolerance_usdt,
-                            symbol_overrides: &symbol_overrides,
-                            targets: &runtime_targets,
-                            updated_at_us,
-                        }),
-                        ExecutionFamily::ChaseExec => serde_json::to_string(&StoredChaseExecConfig {
-                            batch_floor_usdt: order_parameters.chase.batch_floor_usdt,
-                            max_batch: order_parameters.chase.max_batch,
-                            max_open_batches: order_parameters.chase.max_open_batches,
-                            maker_recenter_trigger_bps: order_parameters
-                                .chase
-                                .maker_recenter_trigger_bps,
-                            maker_amend_cooldown_ms: order_parameters.chase.maker_amend_cooldown_ms,
-                            maker_timeout_sec: order_parameters.chase.maker_timeout_sec,
-                            target_tolerance_usdt: order_parameters.chase.target_tolerance_usdt,
-                            strategy_order_rate_limit_per_min: order_parameters
-                                .chase
-                                .strategy_order_rate_limit_per_min,
-                            strategy_order_rate_limit_10s: order_parameters
-                                .chase
-                                .strategy_order_rate_limit_10s,
-                            symbol_overrides: &chase_symbol_overrides,
-                            targets: &runtime_targets,
-                            updated_at_us,
-                        }),
-                    }
-                    .context("failed to encode Exec Redis payload")?;
-                    let expected: serde_json::Value = serde_json::from_str(&encoded)
-                        .context("failed to decode encoded Exec Redis payload")?;
-
-                    pipe.set(&config_key, &encoded);
-                    if switching && (existing_switch.is_none() || reusable_completed_switch) {
-                        if !switch_names.iter().any(|name| name == strategy_name) {
-                            switch_names.push(strategy_name.to_string());
-                            switch_names.sort();
-                        }
-                        let request = StoredExecAlgorithmSwitch {
-                            from_family: opposite.redis_namespace().to_string(),
-                            to_family: family.redis_namespace().to_string(),
-                            state: "requested".to_string(),
-                            requested_at_us: updated_at_us,
-                            updated_at_us,
-                            positions: BTreeMap::new(),
-                            inverse_notionals: BTreeMap::new(),
-                        };
-                        pipe.set(
-                            &switch_index_key,
-                            serde_json::to_string(&switch_names)
-                                .context("failed to encode Exec algorithm switch index")?,
-                        )
-                        .set(
-                            &switch_key,
-                            serde_json::to_string(&request)
-                                .context("failed to encode Exec algorithm switch request")?,
-                        );
-                    } else if !switching && !names.iter().any(|name| name == strategy_name) {
-                        names.push(strategy_name.to_string());
-                        names.sort();
-                        names.dedup();
-                        pipe.set(
-                            &index_key,
-                            serde_json::to_string(&names)
-                                .context("failed to encode Exec strategy index")?,
-                        );
-                    }
-                    if let Some(overrides) = expected.get("symbol_overrides").and_then(serde_json::Value::as_object) {
-                        merged_overrides.extend(overrides.clone());
-                    }
-                    confirmations.push((config_key, index_key, switch_key, switching, expected));
-                }
-                let _: () = pipe
-                    .query_async(connection)
-                    .await
-                    .context("failed to commit Exec Redis write")?;
-
-                for (config_key, index_key, switch_key, switching, expected) in confirmations {
-                    let stored =
-                        load_stored_config(connection.get::<_, Option<String>>(&config_key).await?)?
-                            .ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "Redis write was not readable after save: {strategy_name}"
-                                )
-                            })?;
-                    if stored != expected {
-                        bail!("Redis write confirmation mismatched payload: {strategy_name}");
-                    }
-                    let confirmed_names = decode_strategy_names(
-                        connection.get::<_, Option<String>>(&index_key).await?,
-                        "strategy index",
-                    )?;
-                    if !switching && !confirmed_names.iter().any(|name| name == strategy_name) {
-                        bail!("Redis write confirmation missing strategy index: {strategy_name}");
-                    }
-                    if switching {
-                        let confirmed_switch: Option<String> = connection.get(&switch_key).await?;
-                        if confirmed_switch.is_none() {
-                            bail!("Redis write confirmation missing algorithm switch: {strategy_name}");
-                        }
-                    }
-                }
-                Ok(serde_json::json!({"updated_at_us": updated_at_us, "symbol_overrides": merged_overrides}))
-        })
-        .await;
-
-        match stored {
-            Ok(Ok(stored)) => {
-                let updated_at_us = stored
-                    .get("updated_at_us")
-                    .and_then(serde_json::Value::as_i64)
-                    .filter(|value| *value > 0)
-                    .context("Redis write confirmation omitted updated_at_us")?;
-                Ok(OrderStrategyView {
-                    source_id: source.id.clone(),
-                    strategy_name: strategy_name.to_string(),
-                    order_parameters: order_parameters.clone(),
-                    symbol_overrides: stored
-                        .get("symbol_overrides")
-                        .and_then(serde_json::Value::as_object)
-                        .map(|values| {
-                            values
-                                .iter()
-                                .map(|(symbol, value)| (symbol.clone(), value.clone()))
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    updated_at_us: Some(updated_at_us),
-                    target_count: targets.len(),
-                    nonzero_target_count: targets
-                        .values()
-                        .filter(|target| target.qty.abs() > 0.0)
-                        .count(),
-                })
-            }
-            Ok(Err(error)) => {
-                if is_redis_transport_error(&error) {
-                    inner.connection = None;
-                }
-                Err(error)
-            }
-            Err(_) => {
-                inner.connection = None;
-                bail!(
-                    "Redis request timed out after {}s",
-                    self.settings.request_timeout_secs
-                )
-            }
-        }
+            projection: None,
+        }])?;
+        self.publish_prepared(publication)
+            .await?
+            .pop()
+            .context("missing Exec write confirmation")
     }
 
     pub async fn request_strategy_removal(
@@ -1218,7 +886,7 @@ pub(crate) fn filter_runtime_target_signals(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
@@ -1308,7 +976,7 @@ mod tests {
         }
     }
 
-    struct RedisTestServer {
+    pub(crate) struct RedisTestServer {
         child: std::process::Child,
         dir: tempfile::TempDir,
         port: u16,
@@ -1322,7 +990,7 @@ mod tests {
     }
 
     // Starts its own loopback server; never connects to a deployed Redis.
-    async fn isolated_redis() -> (
+    pub(crate) async fn isolated_redis() -> (
         RedisTestServer,
         RedisRuntime,
         redis::aio::MultiplexedConnection,

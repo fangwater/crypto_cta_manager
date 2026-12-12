@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 
@@ -34,6 +34,39 @@ struct NotifyCommand {
 }
 
 impl ReloadNotifyHub {
+    /// Both Exec families reload the full account on wakeup. An empty name is
+    /// an account-level hint, not a fabricated strategy or a list of names.
+    pub(crate) fn notify_confirmed(
+        &self,
+        sources: &[SourceConfig],
+        confirmed: &[crate::order_config::OrderStrategyView],
+    ) {
+        let mut wakeups = BTreeMap::new();
+        for view in confirmed {
+            let Some(ts) = view.updated_at_us else {
+                continue;
+            };
+            let name = view.strategy_name.as_str();
+            wakeups
+                .entry(view.source_id.as_str())
+                .and_modify(|wake: &mut (&str, i64)| *wake = ("", wake.1.max(ts)))
+                .or_insert((if name.len() <= 255 { name } else { "" }, ts));
+        }
+        for source in sources {
+            if let Some(&(name, ts)) = wakeups.get(source.id.as_str()) {
+                self.notify(source, name, ts);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capture() -> (Self, impl Fn() -> Option<(String, ReloadNotify)>) {
+        let (tx, rx) = mpsc::channel::<NotifyCommand>();
+        (Self { tx }, move || {
+            rx.try_recv().ok().map(|c| (c.source_id, c.notify))
+        })
+    }
+
     pub fn spawn() -> Self {
         let (tx, rx) = mpsc::channel::<NotifyCommand>();
         thread::Builder::new()

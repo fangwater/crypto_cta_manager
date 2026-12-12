@@ -1,5 +1,60 @@
 # Target publication
 
+## Crypto 多策略批量发布
+
+`POST /api/catalog/position-strategies/batch`（经 Nginx 为
+`/manager/api/catalog/position-strategies/batch`）一次替换 1–64 个**已存在**
+策略的完整目标。原单策略 POST 不变；新建策略仍须登录并走单策略接口。
+请求体上限 1 MiB，每项必须显式提供 `targets`。以下为可直接用作
+`batch.json` 的请求格式：
+
+```json
+{
+  "strategies": [
+    {"strategy_name":"alpha","targets":{"BTCUSDT":0.3,"ETHUSDT":"clear"}},
+    {"strategy_name":"beta","targets":{"BTCUSDT":{"qty":-0.2,"signal":0}}}
+  ]
+}
+```
+
+每项可带 `symbol_order_strategy_overrides`。与单策略接口一样，目标是替换而非增量；
+`{}` 是明确的空向量，数值 0 与强制清仓 `"clear"` 不等价。不能重复策略名、
+重复币种（包括规范化后重复）或省略某项的目标。每个策略独立应用权限、订单模板、
+账户模式、份数、信号开关、合约映射和市场准入；已停用的零份额绑定不参与。
+
+- 浏览器沿用登录会话。机器可使用一个 `X-CTA-Publish-Token`，但它必须对每个
+  需要令牌的策略有效。不同策略各有令牌时，使用 **一个** `X-CTA-Publish-Tokens`
+  请求头，值为从策略名到各自令牌的 JSON 对象。仅允许本批策略名；两种头互斥。
+  无令牌策略保留原有机器权限。凭据不放请求体，也不进入归档或响应。
+- 下载的 Python 客户端支持 `python3 manager_publish_client.py --url "$MANAGER_API_URL" put-positions @batch.json`，
+  也支持 `-` 从标准输入读取。由环境注入 `MANAGER_PUBLISH_TOKEN` 或
+  `MANAGER_PUBLISH_TOKENS`，后者格式同复数请求头。只发送一次 POST，不自动重发。
+- 成功返回 `{"strategies":[...]}`，顺序与请求一致。每项是原单策略响应
+  （含 `strategy_name`、`targets`、`symbol_order_strategy_overrides`、
+  `updated_at_us` 和按权限过滤的 `publishes`）。未绑定账户的策略仍独立归档，
+  不写 Exec。HTTP 200 不代表持久化完成、Exec 已执行或已成交。
+
+**顺序和失败边界**
+
+1. 整批同时进入所有相关策略的 FIFO，任何交集都会排队，互不相交的请求可并发。
+   等待期间不占用配置读锁。准入后即使客户端断开，也会继续执行到发布结束。
+2. 在同一份内存配置下对所有成员鉴权、校验和冻结，归档队列为整批一次预留空间。
+   准入失败（包括未授权、未知策略、配置刷新或队列不足）不会只更新前几项。
+   通过后，每个策略独立保存目标和归档记录；同批共享接收时间，用归档序号区分。
+   PG 仍只保留各自最新值，RocksDB 仍逐条写入；崩溃时未落盘部分可能丢失。
+3. 同一 Manager 的所有目标、各市场的策略索引和切换请求在**本机同一个 Redis**
+   一起提交。读集合按键去重，最多 3500 个键。通过 Redis `EVAL` 比较原始值，
+   防止覆盖并发的算法切换；一次 `MSET` 后逐键回读确认，不在 Lua 中解析数量。
+   Redis ACL 需允许上述操作。各绑定共用本次 Redis 版本，独立保留原策略键。
+   每个受影响账户只发一次原格式的重载通知；同一账户有多个绑定时策略名为空，
+   BatchExec 和 ChaseExec 都会重读整个账户。通知不带交易数据。
+4. Redis 冲突或发布未确认时返回 502，不发送本批通知；已准入目标和归档队列保留。
+   超时可能发生在写入之后，请先核对最新目标，避免重放已过时的信号。后台持久化
+   不会自动补发。原子性仅指 Redis 目标切换，不是跨主机、跨存储事务，也不保证
+   多个 Exec 同时读到或同时下单。分开 POST 的策略仍可使用 Paced 的动态收集窗口。
+
+## Single-strategy publication and shared persistence
+
 An existing strategy's `POST /api/catalog/position-strategies` does not query or
 write PostgreSQL. Manager checks the prepared in-memory session/publish-token
 permissions, order templates, bindings, startup account modes and target

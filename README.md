@@ -85,6 +85,11 @@ Updates require an administrator, creator, publish-manager or configure-grantee
 session, or a strategy/fallback publish token. Existing tokenless strategies
 retain legacy machine pushes without a session. Catalog responses include a
 session-specific `can_publish` flag so creators can edit their own targets.
+For existing Crypto strategies, `POST /api/catalog/position-strategies/batch`
+or `manager_publish_client.py put-positions` accepts one `{"strategies":[...]}`
+request. It checks each strategy, archives them separately and commits the
+host's Redis targets together before one reload hint per affected account.
+See [batch authorization, examples and failure semantics](docs/target_publication.md).
 Creators and publish managers implicitly hold strategy configure access and
 may manage its user grants. Account binding also requires separate configure
 access to the destination account.

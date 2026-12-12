@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -18,6 +21,54 @@ SPEC.loader.exec_module(CLIENT)
 
 
 class ManagerPublishClientTests(unittest.TestCase):
+    def test_batch_requires_distinct_names_and_explicit_target_vectors(self) -> None:
+        item = {"strategy_name": "a", "targets": {}}
+        for body in [
+            {}, {"strategies": []}, {"strategies": [item] * 65},
+            {"strategies": [item, item]},
+            {"strategies": [{"strategy_name": "b"}]},
+            {"strategies": [dict(item, token="not-allowed")]},
+            {"strategies": [dict(item, targets={"BTCUSDT": 1, "btcusdt": -2})]},
+            {"strategies": [dict(item, targets={"BTCUSDT": {"qty": 1, "signal": 1.5}})]},
+        ]:
+            with self.assertRaises(ValueError):
+                CLIENT.normalize_batch_payload(body)
+        with self.assertRaises(ValueError):
+            CLIENT.load_json_source('{"targets":{"BTCUSDT":1,"BTCUSDT":-1}}')
+        batch = {"strategies": [item]}
+        with patch.dict(os.environ, {"MANAGER_PUBLISH_TOKENS": '{"b":"test"}'}):
+            with self.assertRaises(ValueError):
+                CLIENT.resolve_batch_tokens(batch, None)
+        with patch.dict(os.environ, {"MANAGER_PUBLISH_TOKENS": '{"a":"test"}'}):
+            with self.assertRaises(ValueError):
+                CLIENT.resolve_batch_tokens(batch, "shared")
+
+    def test_put_positions_sends_one_request_with_credentials_only_in_headers(self) -> None:
+        payload = {"strategies": [
+            {"strategy_name": "b", "targets": {"btcusdt": -1}},
+            {"strategy_name": "a", "targets": {"ETHUSDT": {"qty": "clear", "signal": -1}},
+             "symbol_order_strategy_overrides": {"ethusdt": "paced"}},
+        ]}
+        credentials = {"a": "test-a", "b": "test-b"}
+        with patch.dict(os.environ, {"MANAGER_PUBLISH_TOKENS": json.dumps(credentials)}, clear=True), \
+                patch.object(CLIENT, "urlopen") as send, patch.object(CLIENT, "print_json"):
+            send.return_value.__enter__.return_value.read.return_value = b'{"strategies":[]}'
+            self.assertEqual(CLIENT.main([
+                "--url", "http://127.0.0.1:12345/manager/api/",
+                "put-positions", json.dumps(payload),
+            ]), 0)
+        send.assert_called_once()
+        request = send.call_args.args[0]
+        self.assertEqual(request.method, "POST")
+        self.assertEqual(request.selector, "/manager/api/catalog/position-strategies/batch")
+        self.assertEqual(json.loads(request.get_header("X-cta-publish-tokens")), credentials)
+        self.assertNotIn(b"test-a", request.data)
+        body = json.loads(request.data)["strategies"]
+        self.assertEqual([row["strategy_name"] for row in body], ["b", "a"])
+        self.assertEqual(body[0]["targets"]["BTCUSDT"]["qty"], -1.0)
+        self.assertEqual(body[1]["targets"]["ETHUSDT"], {"qty": "clear", "signal": -1})
+        self.assertEqual(body[1]["symbol_order_strategy_overrides"], {"ETHUSDT": "paced"})
+
     def test_preserves_explicit_clear(self) -> None:
         for target in ["clear", {"qty": "clear", "signal": -1}]:
             output = CLIENT.normalize_position_payload({"strategy_name": "CTA_A", "targets": {"BTCUSDT": target}})

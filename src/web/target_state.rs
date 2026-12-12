@@ -1,5 +1,8 @@
 //! Live targets use memory; both durable stores are independent write-behind workers.
 use super::*;
+use crate::order_config::{OrderParameters, TargetPosition};
+use crate::position_archive::{ArchivedPublishedAccount, PositionUpdateMsg};
+use crate::redis_runtime::StrategyWrite;
 use std::collections::VecDeque;
 use std::sync::{
     Mutex, RwLock as SyncRwLock,
@@ -47,6 +50,21 @@ pub(super) struct Targets {
 }
 
 const MAX_PENDING_ARCHIVES: usize = 512;
+
+type Completion = tokio::sync::oneshot::Receiver<PositionUpdateMsg>;
+
+struct PreparedTarget<'a> {
+    entry: Entry,
+    bindings: Vec<PreparedBinding<'a>>,
+}
+
+struct PreparedBinding<'a> {
+    source: &'a SourceConfig,
+    account: ArchivedPublishedAccount,
+    order: OrderParameters,
+    parameters: BTreeMap<String, OrderParameters>,
+    targets: BTreeMap<String, TargetPosition>,
+}
 
 struct ArchiveWrite {
     strategy: strategy_catalog::PositionStrategy,
@@ -130,37 +148,47 @@ impl Targets {
             .remove(&auth::token_hash(token));
     }
 
-    pub fn accept(&self, entry: Entry) {
-        let name = entry.strategy.strategy_name.clone();
-        self.current
-            .write()
-            .unwrap()
-            .insert(name.clone(), entry.clone());
-        self.pending.lock().unwrap().insert(name, entry);
-        self.changed.notify_one();
-    }
-
-    fn enqueue(
-        &self,
-        entry: Entry,
-        accounts: Vec<crate::position_archive::ArchivedPublishedAccount>,
-    ) -> Result<tokio::sync::oneshot::Receiver<crate::position_archive::PositionUpdateMsg>> {
+    /// Reserve the entire request before exposing any member. The same lock
+    /// order as install() keeps current and the PG mirror coherent on reload.
+    fn enqueue(&self, targets: &[PreparedTarget<'_>]) -> Result<Vec<Completion>> {
         let mut queue = self.archive_pending.lock().unwrap();
         anyhow::ensure!(
-            !self.closing.load(Ordering::Acquire) && queue.len() < MAX_PENDING_ARCHIVES,
+            !self.closing.load(Ordering::Acquire)
+                && targets.len() <= MAX_PENDING_ARCHIVES.saturating_sub(queue.len()),
             "target persistence queue is full or stopping; retry the target update"
         );
-        let (written, completed) = tokio::sync::oneshot::channel();
-        queue.push_back(ArchiveWrite {
-            strategy: entry.strategy.clone(),
-            created_at_us: entry.created_at_us,
-            accounts,
-            written,
-        });
-        self.accept(entry);
+        let mut current = self.current.write().unwrap();
+        let mut pending = self.pending.lock().unwrap();
+        let mut completions = Vec::with_capacity(targets.len());
+        for target in targets {
+            let entry = &target.entry;
+            let name = &entry.strategy.strategy_name;
+            let (written, completed) = tokio::sync::oneshot::channel();
+            queue.push_back(ArchiveWrite {
+                strategy: entry.strategy.clone(),
+                created_at_us: entry.created_at_us,
+                accounts: target.bindings.iter().map(|b| b.account.clone()).collect(),
+                written,
+            });
+            current.insert(name.clone(), entry.clone());
+            pending.insert(name.clone(), entry.clone());
+            completions.push(completed);
+        }
+        drop(pending);
+        drop(current);
         drop(queue);
+        self.changed.notify_one();
         self.archive_changed.notify_one();
-        Ok(completed)
+        Ok(completions)
+    }
+
+    #[cfg(test)]
+    pub(super) fn accept(&self, entry: Entry) {
+        self.enqueue(&[PreparedTarget {
+            entry,
+            bindings: vec![],
+        }])
+        .unwrap();
     }
 
     pub(super) fn ensure_archive_since(&self, before_us: i64) -> Result<()> {
@@ -365,37 +393,93 @@ impl Targets {
     }
 }
 
+#[derive(Deserialize)]
+struct BatchTokens(
+    #[serde(deserialize_with = "publication::distinct_map")] BTreeMap<String, String>,
+);
+
+fn batch_tokens(
+    headers: &HeaderMap,
+    requests: &[SavePositionStrategyRequest],
+) -> Option<BatchTokens> {
+    if headers.get_all(PUBLISH_TOKEN_HEADER).iter().count() > 1 {
+        return None;
+    }
+    let mut values = headers.get_all(BATCH_TOKENS_HEADER).iter();
+    let Some(value) = values.next() else {
+        return Some(BatchTokens(BTreeMap::new()));
+    };
+    if values.next().is_some() || headers.contains_key(PUBLISH_TOKEN_HEADER) {
+        return None;
+    }
+    // Credentials are never part of target JSON, logs, errors or archived metadata.
+    let tokens: BatchTokens = serde_json::from_slice(value.as_bytes()).ok()?;
+    if tokens.0.is_empty()
+        || tokens.0.iter().any(|(name, token)| {
+            token.trim().is_empty()
+                || !requests
+                    .iter()
+                    .any(|request| request.strategy_name == *name)
+        })
+    {
+        return None;
+    }
+    Some(tokens)
+}
+
+#[derive(Serialize)]
+struct BatchResponse {
+    strategies: Vec<SavedPositionStrategyResponse>,
+}
+
+/// Called under every affected strategy lock and the shared configuration lease.
 pub(super) async fn publish(
     state: WebState,
     user: Option<Extension<AuthUser>>,
     headers: HeaderMap,
-    mut request: SavePositionStrategyRequest,
+    kind: PublishKind,
+    requests: Vec<SavePositionStrategyRequest>,
 ) -> Result<Response, ApiError> {
     let started = Instant::now();
-    let session_user = user.as_ref().map(|Extension(user)| user);
+    // A queued request may have outlived a logout or role change. Never
+    // reuse the pre-queue user, or silently downgrade it to an anonymous push.
+    let user = match (
+        user,
+        auth::extract_session_cookie(headers.get(header::COOKIE).and_then(|v| v.to_str().ok())),
+    ) {
+        (Some(_), Some(token)) => match state.targets.session(&token) {
+            Some(user) => Some(user),
+            None => return Ok(unauthorized("publication session expired")),
+        },
+        (user, _) => user.map(|Extension(user)| user),
+    };
+    let session_user = user.as_ref();
     let template_access = session_user.map_or_else(Default::default, |user| {
         strategy_catalog::OrderTemplateAccess::for_user(&state.config, &user.username)
     });
-    if request
-        .symbol_order_strategy_overrides
-        .values()
+    if requests
+        .iter()
+        .flat_map(|r| r.symbol_order_strategy_overrides.values())
         .any(|name| !template_access.allows(name))
     {
         return Ok(forbidden("order template is outside your allowed catalog"));
     }
     let mut catalog = match state.targets.catalog() {
         Ok(catalog) => catalog,
-        Err(error) => {
-            return Ok((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(ErrorResponse {
-                    error: error.to_string(),
-                }),
-            )
-                .into_response());
-        }
+        Err(error) => return Ok(unavailable(error)),
     };
-    if !catalog.entries.contains_key(&request.strategy_name) {
+    let tokens = if kind == PublishKind::Batch {
+        let Some(tokens) = batch_tokens(&headers, &requests) else {
+            return Ok(bad_request("invalid batch publish token headers".into()));
+        };
+        tokens.0
+    } else {
+        BTreeMap::new()
+    };
+    if kind == PublishKind::Single
+        && let [request] = requests.as_slice()
+        && !catalog.entries.contains_key(&request.strategy_name)
+    {
         // Strategy creation is a configuration operation. Machine tokens cannot
         // create names. Existing live targets never enter this PostgreSQL path.
         let Some(creator) = session_user else {
@@ -411,7 +495,7 @@ pub(super) async fn publish(
         }
         if let Err(message) = require_experimental_algorithm_token(
             &headers,
-            changed_override_uses_experimental_algorithm(&request, None, &catalog.orders),
+            changed_override_uses_experimental_algorithm(request, None, &catalog.orders),
         ) {
             return Ok(forbidden(message));
         }
@@ -433,7 +517,7 @@ pub(super) async fn publish(
         {
             strategy_catalog::create_position_strategy(
                 &state.pool,
-                &request,
+                request,
                 creator.user_id,
                 unix_now_us(),
             )
@@ -445,256 +529,402 @@ pub(super) async fn publish(
         }
         catalog = state.targets.catalog()?;
     }
-    let mut entry = catalog
-        .entries
-        .get(&request.strategy_name)
-        .context("position strategy is unavailable")?
-        .clone();
-    if let Some(current) = state.targets.current(&request.strategy_name) {
-        entry.strategy = current;
-    }
-    let provided = headers
+    // Authorize every existing strategy before preparing any account plans.
+    // An unknown name in a batch cannot take the SQL-backed creation path.
+    let shared = headers
         .get(PUBLISH_TOKEN_HEADER)
         .and_then(|v| v.to_str().ok());
-    let matches = entry
-        .access
-        .publish_token_hash
-        .as_deref()
-        .is_some_and(|hash| auth::publish_token_matches(provided, hash))
-        || catalog
-            .fallback_hashes
+    let denied = "position publish requires an authorized session or publish token for every existing strategy";
+    let mut entries = Vec::with_capacity(requests.len());
+    let mut updated_at_us = unix_now_us();
+    for request in &requests {
+        let name = &request.strategy_name;
+        let Some(mut entry) = catalog.entries.get(name).cloned() else {
+            return Ok(forbidden(denied));
+        };
+        let provided = tokens.get(name).map(String::as_str).or(shared);
+        let matches = entry
+            .access
+            .publish_token_hash
+            .as_deref()
+            .is_some_and(|hash| auth::publish_token_matches(provided, hash))
+            || catalog
+                .fallback_hashes
+                .iter()
+                .any(|hash| auth::publish_token_matches(provided, hash));
+        if !position_publish_allowed(session_user, Some(&entry.access), matches) {
+            return Ok(forbidden(denied));
+        }
+        if let Some(current) = state.targets.current(name) {
+            entry.strategy = current;
+        }
+        updated_at_us = updated_at_us.max(
+            entry
+                .strategy
+                .updated_at_us
+                .checked_add(1)
+                .context("position target version exhausted")?,
+        );
+        entries.push(entry);
+    }
+    let context = Preparation {
+        state: &state,
+        catalog: &catalog,
+        headers: &headers,
+        template_access,
+        named: catalog
+            .orders
             .iter()
-            .any(|hash| auth::publish_token_matches(provided, hash));
-    if !position_publish_allowed(session_user, Some(&entry.access), matches) {
-        return Ok(forbidden(
-            "position publish requires an authorized session or publish token",
-        ));
-    }
-    // A session editing the visible target keeps hidden overrides for symbols
-    // it retains unless it selects an allowed replacement.
-    for (symbol, name) in &entry.strategy.symbol_order_strategy_overrides {
-        if !template_access.allows(name) && request.targets.contains_key(symbol) {
-            request
-                .symbol_order_strategy_overrides
-                .entry(symbol.clone())
-                .or_insert_with(|| name.clone());
-        }
-    }
-    if let Err(message) = require_experimental_algorithm_token(
-        &headers,
-        changed_override_uses_experimental_algorithm(
-            &request,
-            Some(&entry.strategy),
-            &catalog.orders,
-        ),
-    ) {
-        return Ok(forbidden(message));
-    }
-    if let Err(message) = strategy_catalog::validate_targets(&request.targets) {
-        return Ok(bad_request(message));
-    }
-    if let Err(message) = strategy_catalog::validate_symbol_order_strategy_overrides(
-        &request.targets,
-        &request.symbol_order_strategy_overrides,
-    ) {
-        return Ok(bad_request(message));
-    }
-    let named: BTreeMap<_, _> = catalog
-        .orders
-        .iter()
-        .map(|o| (o.strategy_name.as_str(), &o.order_parameters))
-        .collect();
-    let mut overrides = BTreeMap::new();
-    for (symbol, name) in &request.symbol_order_strategy_overrides {
-        let Some(parameters) = named.get(name.as_str()) else {
-            return Ok(bad_request(format!("unknown order strategy: {name}")));
-        };
-        overrides.insert(symbol.clone(), (*parameters).clone());
-    }
-    let saved = strategy_catalog::PositionStrategy {
-        strategy_name: request.strategy_name,
-        targets: request.targets,
-        symbol_order_strategy_overrides: request.symbol_order_strategy_overrides,
-        updated_at_us: unix_now_us().max(entry.strategy.updated_at_us.saturating_add(1)),
+            .map(|o| (o.strategy_name.as_str(), &o.order_parameters))
+            .collect(),
+        updated_at_us,
     };
-    let mut accounts = Vec::new();
-    let mut plans = Vec::new();
-    for binding in catalog
-        .bindings
-        .iter()
-        .filter(|b| b.position_strategy_name == saved.strategy_name && b.shares > 0.0)
-    {
-        let source = match resolve_publish_source(&state.config, &binding.source_id) {
-            Ok(source) => source,
-            Err(error) => return Ok(publish_failure_response(error)),
-        };
-        for symbol in saved.targets.keys().chain(overrides.keys()) {
-            if let Err(error) = crate::exec_routing::validate_target_symbol(source, symbol) {
-                return Ok(bad_request(error.to_string()));
-            }
+    let mut prepared = Vec::with_capacity(requests.len());
+    for (request, entry) in requests.into_iter().zip(entries) {
+        match context.prepare_target(entry, request) {
+            Ok(target) => prepared.push(target),
+            Err(response) => return Ok(response),
         }
-        let order = named
-            .get(binding.order_strategy_name.as_str())
-            .context("binding order strategy is missing")?;
-        let projection =
-            match state
-                .redis_runtime
-                .project_targets(source, &saved.targets, binding.shares)
-            {
-                Ok(projection) => projection,
-                Err(error) => {
-                    return Ok((
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(ErrorResponse {
-                            error: error.to_string(),
-                        }),
-                    )
-                        .into_response());
-                }
-            };
-        let targets = projection.as_ref().map_or_else(
-            || strategy_catalog::scale_targets(&saved.targets, binding.shares),
-            |p| p.targets.clone(),
-        );
-        let parameters = projection
-            .as_ref()
-            .map_or_else(|| overrides.clone(), |p| p.remap(&overrides));
-        if let Err(message) = strategy_catalog::validate_targets(&targets) {
-            return Ok(bad_request(message));
+    }
+    dispatch(&context, kind, session_user, prepared, started).await
+}
+
+struct Preparation<'a> {
+    state: &'a WebState,
+    catalog: &'a Catalog,
+    headers: &'a HeaderMap,
+    template_access: strategy_catalog::OrderTemplateAccess<'a>,
+    named: BTreeMap<&'a str, &'a OrderParameters>,
+    updated_at_us: i64,
+}
+
+async fn dispatch(
+    context: &Preparation<'_>,
+    kind: PublishKind,
+    session_user: Option<&AuthUser>,
+    prepared: Vec<PreparedTarget<'_>>,
+    started: Instant,
+) -> Result<Response, ApiError> {
+    let Preparation {
+        state,
+        catalog,
+        template_access,
+        updated_at_us,
+        ..
+    } = *context;
+    let mut writes = Vec::new();
+    for target in &prepared {
+        for binding in &target.bindings {
+            let account = &binding.account;
+            writes.push(StrategyWrite {
+                source: binding.source,
+                strategy_name: &account.binding_name,
+                order_parameters: &binding.order,
+                symbol_order_parameters: &binding.parameters,
+                targets: &binding.targets,
+                projection: account.target_projection.as_ref(),
+            });
         }
-        if let Err(error) = state
-            .redis_runtime
-            .validate_cta_targets(&source.id, &targets)
-        {
-            return Ok(bad_request(error.to_string()));
+    }
+    // Batch: one host Redis commit. Single POSTs retain independent account
+    // dispatch and failure handling. Neither path touches Redis if unbound.
+    let groups = match kind {
+        PublishKind::Single => writes.into_iter().map(|write| vec![write]).collect(),
+        PublishKind::Batch if writes.is_empty() => Vec::new(),
+        PublishKind::Batch => vec![writes],
+    };
+    let mut publications = Vec::with_capacity(groups.len());
+    for group in groups {
+        match state.redis_runtime.prepare_publication(group) {
+            Ok(plan) => publications.push(plan),
+            Err(error) => return Ok(bad_request(error.to_string())),
         }
-        if let Err(error) = state.account_modes.check(source, &targets) {
-            return Ok(publish_failure_response(error));
-        }
-        if let Err(error) =
-            crate::exec_routing::validate_paced_targets(source, order, &parameters, &targets)
-        {
-            return Ok(bad_request(error.to_string()));
-        }
-        if let Err(error) = crate::exec_routing::validate_grid_account(source, order, &parameters) {
-            return Ok(bad_request(error.to_string()));
-        }
-        let mut archived = crate::position_archive::published_account(
-            &source.id,
-            &binding.binding_name,
-            binding.shares,
-        );
-        archived.target_projection = projection;
-        archived.set_theoretical_fees(Some(
-            catalog
-                .fees
-                .get(&source.id)
-                .context("missing archived account fees")?
-                .clone(),
-        ));
-        let frozen = archived.target_projection.clone();
-        accounts.push(archived);
-        plans.push((
-            binding.clone(),
-            (*order).clone(),
-            parameters,
-            targets,
-            frozen,
-        ));
     }
     let prepare_ms = started.elapsed().as_millis() as u64;
-    entry.strategy = saved.clone();
-    let archived = match state.targets.enqueue(entry, accounts.clone()) {
-        Ok(archived) => archived,
-        Err(error) => {
-            warn!(strategy_name = %saved.strategy_name, %error, "target admission rejected");
-            return Ok((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(ErrorResponse {
-                    error: error.to_string(),
-                }),
-            )
-                .into_response());
-        }
+    let completions = match state.targets.enqueue(&prepared) {
+        Ok(completed) => completed,
+        Err(error) => return Ok(unavailable(error)),
     };
     let enqueue_ms = started.elapsed().as_millis() as u64 - prepare_ms;
-    // No disk write, SQL or account snapshot HTTP is awaited before Exec writes.
-    let mut jobs = tokio::task::JoinSet::new();
-    for (binding, order, overrides, targets, frozen) in plans {
-        let state = state.clone();
-        let strategy_name = saved.strategy_name.clone();
-        jobs.spawn(async move {
-            let started = Instant::now();
-            let source = state
+    // No disk writes, SQL or account snapshot HTTP are awaited before Exec.
+    let results = futures_util::future::join_all(publications.into_iter().map(|plan| async {
+        let views = state.redis_runtime.publish_prepared(plan).await?;
+        state
+            .reload_notify
+            .notify_confirmed(&state.config.sources, &views);
+        Ok::<_, anyhow::Error>(views)
+    }))
+    .await;
+    let mut confirmed = BTreeMap::new();
+    let mut failed = false;
+    for result in results {
+        match result {
+            Ok(views) => {
+                for view in views {
+                    confirmed.insert((view.source_id.clone(), view.strategy_name.clone()), view);
+                }
+            }
+            Err(error) => {
+                warn!(%error, updated_at_us, "Exec publication failed after target admission");
+                failed = true;
+            }
+        }
+    }
+    enrich(&state, &prepared, completions);
+    let visible = session_user.map(|user| {
+        let configured = state.config.sources.iter().map(|s| s.id.clone()).collect();
+        let mut visible = auth::visible_source_boundary(
+            &configured,
+            &state.config.dashboard.source_viewers,
+            Some(&user.username),
+        );
+        let grants = catalog.grant_only_viewers.get(&user.user_id);
+        visible.retain(|source| {
+            !state.targets.grant_only_sources.contains(source)
+                || grants.is_some_and(|ids| ids.contains(source))
+        });
+        visible
+    });
+    let mut strategies = Vec::with_capacity(prepared.len());
+    for target in prepared {
+        let mut saved = target.entry.strategy;
+        let mut publishes = Vec::new();
+        for binding in &target.bindings {
+            let account = &binding.account;
+            let key = (account.source_id.clone(), account.binding_name.clone());
+            if let Some(published) = confirmed.remove(&key) {
+                publishes.push(BindingPublishResult {
+                    source_id: key.0,
+                    binding_name: key.1,
+                    shares: account.shares,
+                    published: Some(published),
+                    error: None,
+                });
+            } else {
+                failed = true;
+            }
+        }
+        info!(strategy_name = %saved.strategy_name, updated_at_us,
+            preparation_ms = prepare_ms, enqueue_ms, publish_ms = started.elapsed().as_millis() as u64 - prepare_ms - enqueue_ms,
+            account_count = publishes.len(), "position strategy publish stages completed");
+        publishes
+            .sort_by(|a, b| (&a.source_id, &a.binding_name).cmp(&(&b.source_id, &b.binding_name)));
+        if let Some(visible) = &visible {
+            publishes.retain(|p| visible.contains(&p.source_id));
+        }
+        template_access.filter_overrides(&mut saved.symbol_order_strategy_overrides);
+        strategies.push(SavedPositionStrategyResponse {
+            strategy: saved,
+            publishes,
+        });
+    }
+    if failed {
+        let error = match kind {
+            PublishKind::Single => {
+                "target queued for persistence; at least one Exec publication failed; retry the target update"
+            }
+            PublishKind::Batch => {
+                "batch queued for persistence; Redis publication not confirmed; check current targets before retrying"
+            }
+        };
+        return Ok((
+            StatusCode::BAD_GATEWAY,
+            Json(ErrorResponse {
+                error: error.into(),
+            }),
+        )
+            .into_response());
+    }
+    Ok(match kind {
+        PublishKind::Single => (NO_STORE, Json(strategies.remove(0))).into_response(),
+        PublishKind::Batch => (NO_STORE, Json(BatchResponse { strategies })).into_response(),
+    })
+}
+
+fn unavailable(error: anyhow::Error) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(ErrorResponse {
+            error: error.to_string(),
+        }),
+    )
+        .into_response()
+}
+
+impl<'a> Preparation<'a> {
+    fn prepare_target(
+        &self,
+        mut entry: Entry,
+        mut request: SavePositionStrategyRequest,
+    ) -> Result<PreparedTarget<'a>, Response> {
+        let Self {
+            state,
+            catalog,
+            headers,
+            template_access,
+            ref named,
+            updated_at_us,
+        } = *self;
+        // A session editing the visible target keeps hidden overrides for symbols
+        // it retains unless it selects an allowed replacement.
+        for (symbol, name) in &entry.strategy.symbol_order_strategy_overrides {
+            if !template_access.allows(name) && request.targets.contains_key(symbol) {
+                request
+                    .symbol_order_strategy_overrides
+                    .entry(symbol.clone())
+                    .or_insert_with(|| name.clone());
+            }
+        }
+        if let Err(message) = require_experimental_algorithm_token(
+            headers,
+            changed_override_uses_experimental_algorithm(
+                &request,
+                Some(&entry.strategy),
+                &catalog.orders,
+            ),
+        ) {
+            return Err(forbidden(message));
+        }
+        if let Err(message) = strategy_catalog::validate_targets(&request.targets) {
+            return Err(bad_request(message));
+        }
+        if let Err(message) = strategy_catalog::validate_symbol_order_strategy_overrides(
+            &request.targets,
+            &request.symbol_order_strategy_overrides,
+        ) {
+            return Err(bad_request(message));
+        }
+        let mut overrides = BTreeMap::new();
+        for (symbol, name) in &request.symbol_order_strategy_overrides {
+            let Some(parameters) = named.get(name.as_str()) else {
+                return Err(bad_request(format!("unknown order strategy: {name}")));
+            };
+            overrides.insert(symbol.clone(), (*parameters).clone());
+        }
+        let saved = strategy_catalog::PositionStrategy {
+            strategy_name: request.strategy_name,
+            targets: request.targets,
+            symbol_order_strategy_overrides: request.symbol_order_strategy_overrides,
+            updated_at_us,
+        };
+        let mut bindings = Vec::new();
+        for binding in catalog
+            .bindings
+            .iter()
+            .filter(|b| b.position_strategy_name == saved.strategy_name && b.shares > 0.0)
+        {
+            let source = match resolve_publish_source(&state.config, &binding.source_id) {
+                Ok(source) => source,
+                Err(error) => return Err(publish_failure_response(error)),
+            };
+            for symbol in saved.targets.keys().chain(overrides.keys()) {
+                if let Err(error) = crate::exec_routing::validate_target_symbol(source, symbol) {
+                    return Err(bad_request(error.to_string()));
+                }
+            }
+            let order = named
+                .get(binding.order_strategy_name.as_str())
+                .context("binding order strategy is missing")
+                .map_err(|error| ApiError(error).into_response())?;
+            let projection = state
+                .redis_runtime
+                .project_targets(source, &saved.targets, binding.shares)
+                .map_err(unavailable)?;
+            let targets = projection.as_ref().map_or_else(
+                || strategy_catalog::scale_targets(&saved.targets, binding.shares),
+                |p| p.targets.clone(),
+            );
+            let parameters = projection
+                .as_ref()
+                .map_or_else(|| overrides.clone(), |p| p.remap(&overrides));
+            if let Err(message) = strategy_catalog::validate_targets(&targets) {
+                return Err(bad_request(message));
+            }
+            if let Err(error) = state.account_modes.check(source, &targets) {
+                return Err(publish_failure_response(error));
+            }
+            let mut archived = crate::position_archive::published_account(
+                &source.id,
+                &binding.binding_name,
+                binding.shares,
+            );
+            archived.target_projection = projection;
+            archived.set_theoretical_fees(Some(
+                catalog
+                    .fees
+                    .get(&source.id)
+                    .context("missing archived account fees")
+                    .map_err(|error| ApiError(error).into_response())?
+                    .clone(),
+            ));
+            bindings.push(PreparedBinding {
+                source,
+                account: archived,
+                order: (*order).clone(),
+                parameters,
+                targets,
+            });
+        }
+        entry.strategy = saved;
+        Ok(PreparedTarget { entry, bindings })
+    }
+}
+
+/// One optional background job per request, not per member: large batches
+/// should not exhaust the job limit and silently skip their later strategies.
+/// A source's bindings all observe the same snapshot with their own Exec names.
+fn enrich(state: &WebState, targets: &[PreparedTarget<'_>], completions: Vec<Completion>) {
+    let Ok(permit) = state.factual_jobs.clone().try_acquire_owned() else {
+        return;
+    };
+    let mut sources = BTreeMap::<String, Vec<(usize, String)>>::new();
+    for (index, target) in targets.iter().enumerate() {
+        for binding in &target.bindings {
+            let account = &binding.account;
+            sources
+                .entry(account.source_id.clone())
+                .or_default()
+                .push((index, account.binding_name.clone()));
+        }
+    }
+    if sources.is_empty() {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let mut positions = vec![Vec::new(); completions.len()];
+        for (id, bindings) in sources {
+            let Some(url) = state
                 .config
                 .sources
                 .iter()
-                .find(|s| s.id == binding.source_id)
-                .unwrap();
-            let result = async {
-                if let Some(projection) = frozen { projection.ensure_fresh(unix_now_us())?; }
-                state.redis_runtime.publish_strategy(source, &binding.binding_name, &order, &overrides, &targets).await
-            }.await;
-            match result {
-                Ok(published) => {
-                    info!(%strategy_name, source_id = %binding.source_id, binding_name = %binding.binding_name, shares = binding.shares,
-                        duration_ms = started.elapsed().as_millis() as u64, "published bound account after position update");
-                    if let Some(ts) = published.updated_at_us {
-                        state
-                            .reload_notify
-                            .notify(source, &published.strategy_name, ts);
-                    }
-                    BindingPublishResult {
-                        source_id: binding.source_id,
-                        binding_name: binding.binding_name,
-                        shares: binding.shares,
-                        published: Some(published),
-                        error: None,
-                    }
-                }
+                .find(|s| s.id == id && s.enabled)
+                .and_then(SourceConfig::exec_viz_origin)
+            else {
+                continue;
+            };
+            let snapshot = match state.viz_snapshot.fetch_snapshot(&id, url).await {
+                Ok(snapshot) => snapshot,
                 Err(error) => {
-                    warn!(%strategy_name, source_id = %binding.source_id, binding_name = %binding.binding_name, %error,
-                        duration_ms = started.elapsed().as_millis() as u64, "bound-account publish failed after position update");
-                    BindingPublishResult {
-                    source_id: binding.source_id,
-                    binding_name: binding.binding_name,
-                    shares: binding.shares,
-                    published: None,
-                    error: Some(error.to_string()),
-                    }
-                },
-            }
-        });
-    }
-    let mut publishes = Vec::new();
-    let mut task_failed = false;
-    while let Some(result) = jobs.join_next().await {
-        match result {
-            Ok(result) => publishes.push(result),
-            Err(error) => {
-                task_failed = true;
-                error!(%error, "Exec target publisher task failed");
+                    warn!(source_id = %id, %error, "Exec Viz snapshot factual positions unavailable");
+                    continue;
+                }
+            };
+            for (index, name) in bindings {
+                positions[index].push(
+                    crate::viz_snapshot::extract_strategy_positions_from_decoded(
+                        &id, &name, &snapshot,
+                    ),
+                );
             }
         }
-    }
-    publishes.sort_by(|a, b| (&a.source_id, &a.binding_name).cmp(&(&b.source_id, &b.binding_name)));
-    if !accounts.is_empty()
-        && let Ok(permit) = state.factual_jobs.clone().try_acquire_owned()
-    {
-        let state = state.clone();
-        let strategy_name = saved.strategy_name.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            let mut positions = Vec::new();
-            for account in &accounts {
-                if let Some(position) =
-                    load_factual_position(&state, &account.source_id, &strategy_name).await
-                {
-                    positions.push(position);
-                }
+        for (archived, positions) in completions.into_iter().zip(positions) {
+            if positions.is_empty() {
+                continue;
             }
             let Ok(message) = archived.await else {
-                return;
+                continue;
             };
             let archive = state.position_archive.clone();
             let result = tokio::task::spawn_blocking(move || {
@@ -704,38 +934,8 @@ pub(super) async fn publish(
             if !matches!(result, Ok(Ok(()))) {
                 warn!("factual position archive enrichment failed");
             }
-        });
-    }
-    info!(strategy_name = %saved.strategy_name, updated_at_us = saved.updated_at_us,
-        preparation_ms = prepare_ms, enqueue_ms, publish_ms = started.elapsed().as_millis() as u64 - prepare_ms - enqueue_ms,
-        account_count = publishes.len(), "position strategy publish stages completed");
-    if task_failed || publishes.iter().any(|p| p.error.is_some()) {
-        return Ok((StatusCode::BAD_GATEWAY, Json(ErrorResponse { error: "target queued for persistence; at least one Exec publication failed; retry the target update".into() })).into_response());
-    }
-    if let Some(user) = session_user {
-        let configured = state.config.sources.iter().map(|s| s.id.clone()).collect();
-        let visible = auth::visible_source_boundary(
-            &configured,
-            &state.config.dashboard.source_viewers,
-            Some(&user.username),
-        );
-        let grants = catalog.grant_only_viewers.get(&user.user_id);
-        publishes.retain(|p| {
-            visible.contains(&p.source_id)
-                && (!state.targets.grant_only_sources.contains(&p.source_id)
-                    || grants.is_some_and(|ids| ids.contains(&p.source_id)))
-        });
-    }
-    let mut saved = saved;
-    template_access.filter_overrides(&mut saved.symbol_order_strategy_overrides);
-    Ok((
-        NO_STORE,
-        Json(SavedPositionStrategyResponse {
-            strategy: saved,
-            publishes,
-        }),
-    )
-        .into_response())
+        }
+    });
 }
 
 pub(super) fn spawn(state: &WebState) {
@@ -795,6 +995,8 @@ fn spawn_store(state: &WebState, store: Store) -> tokio::task::JoinHandle<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod batch;
 
     fn entry(name: &str, qty: f64, ts: i64) -> Entry {
         Entry {
@@ -1189,10 +1391,9 @@ mod tests {
         );
         state.targets.closing.store(false, Ordering::Release);
         for index in 0..MAX_PENDING_ARCHIVES {
-            let _ = state
+            state
                 .targets
-                .enqueue(entry("live", index as f64, index as i64 + 2), vec![])
-                .unwrap();
+                .accept(entry("live", index as f64, index as i64 + 2));
         }
         assert_eq!(
             send(&state, "live", 999.0, None).await.status(),
@@ -1209,53 +1410,14 @@ mod tests {
     #[ignore = "requires EXEC_REDIS_TEST_SERVER_BIN pointing to an isolated redis-server binary"]
     async fn exec_receives_latest_targets_with_pg_closed_and_archive_and_snapshot_stalled() {
         use redis::AsyncCommands;
-        use std::process::{Command, Stdio};
-        struct Server(std::process::Child);
-        impl Drop for Server {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
         let (_dir, mut state, source_id, _, _) = super::super::tests::timeline_test_state(90);
         // Existing strategy POSTs must work while the first NAV build is pending.
         state.cache.write().await.loaded = None;
-        let _server = Server(
-            Command::new(std::env::var("EXEC_REDIS_TEST_SERVER_BIN").unwrap())
-                .args([
-                    "--bind",
-                    "127.0.0.1",
-                    "--port",
-                    &port.to_string(),
-                    "--save",
-                    "",
-                    "--appendonly",
-                    "no",
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
-        let url = format!("redis://127.0.0.1:{port}/0");
-        let client = redis::Client::open(url.clone()).unwrap();
-        let mut connection = None;
-        for _ in 0..100 {
-            if let Ok(c) = client.get_multiplexed_async_connection().await {
-                connection = Some(c);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let mut connection = connection.expect("isolated Redis startup");
-        state.redis_runtime = RedisRuntime::connect(crate::config::RedisSettings {
-            url,
-            ..Default::default()
-        })
-        .unwrap();
+        let (_server, runtime, mut connection, _) =
+            crate::redis_runtime::tests::isolated_redis().await;
+        state.redis_runtime = runtime;
+        let (hub, receive) = ReloadNotifyHub::capture();
+        state.reload_notify = hub;
         state.pool.close().await;
         let source = &mut Arc::make_mut(&mut state.config).sources[0];
         source.exec_config_url = Some("http://127.0.0.1:1".into());
@@ -1327,6 +1489,11 @@ mod tests {
                 .unwrap();
             let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
             assert_eq!(value["targets"]["BTCUSDT"]["qty"], qty * 2.0);
+            let (id, notify) = receive().unwrap();
+            assert_eq!(id, source_id);
+            assert_eq!(notify.strategy_name, "live");
+            assert_eq!(notify.updated_at_us, value["updated_at_us"]);
+            assert!(receive().is_none());
         }
         assert_eq!(state.targets.persistence_status().0, 2);
         assert!(state.position_archive.scan_from(0).unwrap().is_empty());

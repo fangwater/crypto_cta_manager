@@ -143,23 +143,7 @@ impl VizSnapshotClient {
         base_url: &str,
         strategy_name: &str,
     ) -> Result<SourceFactualPositions> {
-        let url = snapshot_url(base_url)?;
-        let response = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .with_context(|| format!("failed to request Exec Viz snapshot for {source_id}"))?;
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .with_context(|| format!("failed to read Exec Viz snapshot for {source_id}"))?;
-        if status != StatusCode::OK {
-            bail!("Exec Viz snapshot for {source_id} returned {status}: {body}");
-        }
-        let snapshot: VizSnapshot = serde_json::from_str(&body)
-            .with_context(|| format!("failed to decode Exec Viz snapshot for {source_id}"))?;
+        let snapshot = self.fetch_snapshot(source_id, base_url).await?;
         Ok(extract_strategy_positions_from_decoded(
             source_id,
             strategy_name,
@@ -203,7 +187,11 @@ impl VizSnapshotClient {
         Ok(extract_exec_state_from_decoded(source_id, &snapshot))
     }
 
-    async fn fetch_snapshot(&self, source_id: &str, base_url: &str) -> Result<VizSnapshot> {
+    pub(crate) async fn fetch_snapshot(
+        &self,
+        source_id: &str,
+        base_url: &str,
+    ) -> Result<VizSnapshot> {
         let url = snapshot_url(base_url)?;
         let response = self
             .http
@@ -225,7 +213,7 @@ impl VizSnapshotClient {
 }
 
 #[derive(Debug, Deserialize)]
-struct VizSnapshot {
+pub(crate) struct VizSnapshot {
     #[serde(default)]
     ts_ms: i64,
     #[serde(default)]
@@ -404,7 +392,7 @@ pub fn extract_strategy_positions(
     }
 }
 
-fn extract_strategy_positions_from_decoded(
+pub(crate) fn extract_strategy_positions_from_decoded(
     source_id: &str,
     strategy_name: &str,
     snapshot: &VizSnapshot,

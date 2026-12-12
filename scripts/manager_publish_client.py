@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -84,12 +85,15 @@ def request_json(
     method: str = "GET",
     payload: Optional[Dict[str, Any]] = None,
     token: Optional[str] = None,
+    tokens: Optional[Dict[str, str]] = None,
     timeout: float = 5.0,
 ) -> Any:
     body = None
     headers = {"Accept": "application/json"}
     if token:
         headers["X-CTA-Publish-Token"] = token
+    if tokens:
+        headers["X-CTA-Publish-Tokens"] = json.dumps(tokens, separators=(",", ":"))
     if payload is not None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -111,23 +115,32 @@ def request_json(
         raise RuntimeError(f"request failed: {exc.reason}") from exc
 
 
+def distinct_object(pairs: Any) -> Dict[str, Any]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
 def load_json_source(source: str) -> Dict[str, Any]:
     if source == "-":
-        decoded = json.load(sys.stdin)
+        decoded = json.load(sys.stdin, object_pairs_hook=distinct_object)
     elif source.startswith("@"):
         path = source[1:]
         if not path:
             raise ValueError("JSON file path is empty")
         with Path(path).open("r", encoding="utf-8") as handle:
-            decoded = json.load(handle)
+            decoded = json.load(handle, object_pairs_hook=distinct_object)
     else:
-        decoded = json.loads(source)
+        decoded = json.loads(source, object_pairs_hook=distinct_object)
     if not isinstance(decoded, dict):
         raise ValueError("JSON must be an object")
     return decoded
 
 
-def normalize_target(raw: Any) -> Dict[str, Any]:
+def normalize_target(raw: Any, *, strict: bool = False) -> Dict[str, Any]:
     if raw == "clear":
         return {"qty": "clear", "signal": 0}
     if isinstance(raw, bool) or not isinstance(raw, (int, float, dict)):
@@ -141,14 +154,28 @@ def normalize_target(raw: Any) -> Dict[str, Any]:
             raise ValueError(f"unknown target fields: {', '.join(unknown)}")
         if "qty" not in raw:
             raise ValueError("target.qty is required")
+        if strict and raw["qty"] != "clear" and type(raw["qty"]) not in (int, float):
+            raise ValueError("target.qty must be a number or clear")
         qty = "clear" if raw["qty"] == "clear" else float(raw["qty"])
-        signal = 0 if raw.get("signal") is None else int(raw["signal"])
-    if signal not in ALLOWED_SIGNALS:
+        signal = 0 if raw.get("signal") is None else raw["signal"]
+        if not strict:
+            signal = int(signal)
+    if qty != "clear" and not math.isfinite(qty):
+        raise ValueError("target.qty must be finite")
+    if type(signal) is not int or signal not in ALLOWED_SIGNALS:
         raise ValueError(f"signal must be one of {ALLOWED_SIGNALS}: {signal}")
     return {"qty": qty, "signal": signal}
 
 
-def normalize_position_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+def normalize_symbol(symbol: str) -> str:
+    symbol = symbol.strip()
+    if ":" in symbol:
+        venue, asset = symbol.split(":", 1)
+        return venue.lower() + ":" + asset.upper()
+    return symbol.upper()
+
+
+def normalize_position_payload(payload: Dict[str, Any], *, strict: bool = False) -> Dict[str, Any]:
     name = str(payload.get("strategy_name") or "").strip()
     if not name:
         raise ValueError("strategy_name is required")
@@ -157,14 +184,60 @@ def normalize_position_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         targets_in = {}
     if not isinstance(targets_in, dict):
         raise ValueError("targets must be an object")
-    targets = {
-        (str(symbol).strip().split(':', 1)[0].lower() + ':' + str(symbol).strip().split(':', 1)[1].upper() if ':' in str(symbol) else str(symbol).strip().upper()): normalize_target(target)
+    targets = distinct_object(
+        (normalize_symbol(symbol), normalize_target(target, strict=strict))
         for symbol, target in targets_in.items()
-    }
-    return {
+    )
+    result = {
         "strategy_name": name,
         "targets": targets,
     }
+    if "symbol_order_strategy_overrides" in payload:
+        overrides = payload["symbol_order_strategy_overrides"]
+        if not isinstance(overrides, dict) or not all(isinstance(v, str) for v in overrides.values()):
+            raise ValueError("symbol_order_strategy_overrides must map symbols to template names")
+        result["symbol_order_strategy_overrides"] = distinct_object(
+            (normalize_symbol(symbol), value) for symbol, value in overrides.items()
+        )
+    return result
+
+
+def normalize_batch_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    items = payload.get("strategies")
+    if set(payload) != {"strategies"} or not isinstance(items, list) or not 1 <= len(items) <= 64:
+        raise ValueError("expected an object with a strategies array of size 1 to 64")
+    names = set()
+    strategies = []
+    for item in items:
+        if (not isinstance(item, dict)
+                or set(item) - {"strategy_name", "targets", "symbol_order_strategy_overrides"}
+                or not isinstance(item.get("strategy_name"), str)
+                or not isinstance(item.get("targets"), dict)):
+            raise ValueError("each strategy requires strategy_name and an explicit targets object")
+        strategy = normalize_position_payload(item, strict=True)
+        name = strategy["strategy_name"]
+        if name in names:
+            raise ValueError("duplicate strategy_name in batch")
+        names.add(name)
+        strategies.append(strategy)
+    return {"strategies": strategies}
+
+
+def resolve_batch_tokens(payload: Dict[str, Any], token: Optional[str]) -> Optional[Dict[str, str]]:
+    raw = os.environ.get("MANAGER_PUBLISH_TOKENS")
+    if raw is None:
+        return None
+    if token:
+        raise ValueError("use MANAGER_PUBLISH_TOKENS or one shared publish token, not both")
+    try:
+        tokens = json.loads(raw, object_pairs_hook=distinct_object)
+    except ValueError:
+        raise ValueError("invalid MANAGER_PUBLISH_TOKENS") from None
+    names = {item["strategy_name"] for item in payload["strategies"]}
+    if (not isinstance(tokens, dict) or not tokens or not set(tokens) <= names
+            or not all(isinstance(value, str) and value.strip() for value in tokens.values())):
+        raise ValueError("MANAGER_PUBLISH_TOKENS must map requested strategy names to tokens")
+    return tokens
 
 
 def print_json(payload: Any, *, stream: Any = sys.stdout) -> None:
@@ -214,6 +287,7 @@ def build_parser() -> argparse.ArgumentParser:
   %(prog)s --target el01 get-position
   %(prog)s --target jp-meta get-position CTA_SK_C40V6PosT1_LXY_filter_Position
   %(prog)s --target el01 put-position @cta.json
+  %(prog)s --target el01 put-positions @batch.json
   %(prog)s --target jp-meta put-position '{"strategy_name":"CTA_A","targets":{"BTCUSDT":-0.006}}'
   %(prog)s --target el01 get-bindings binance_exec_trade01
   %(prog)s --target jp-meta get-contract-leverage binance_exec_trade01 BTCUSDT
@@ -230,6 +304,10 @@ Manager writes Redis on a reconnecting long connection, confirms the value is
 readable, then notifies exec-pre-trade; the 30s Redis poll remains the fallback
 if notify is lost.
 The optional publish command only republishes one existing binding.
+
+put-positions sends one {"strategies":[{"strategy_name":"A","targets":{"BTCUSDT":1}}, ...]}
+request for existing strategies. Use a shared token or MANAGER_PUBLISH_TOKENS
+(JSON object mapping strategy names to tokens); never put tokens in the targets.
 
 put-position is gated per strategy: an admin/authorized session or the
 strategy's own publish token each suffice. Send the token via --token /
@@ -267,6 +345,10 @@ token keep the legacy open push.
         "json",
         help="inline JSON, @path/to/file.json, or - for stdin",
     )
+    batch_parser = commands.add_parser(
+        "put-positions", help="POST a batch of existing strategies in one request",
+    )
+    batch_parser.add_argument("json", help="inline JSON, @path/to/file.json, or - for stdin")
 
     bind_parser = commands.add_parser("get-bindings", help="GET account studio / bindings")
     bind_parser.add_argument("source_id")
@@ -342,6 +424,17 @@ def run(args: argparse.Namespace) -> int:
             token=token,
             timeout=args.timeout,
         )
+    elif args.command == "put-positions":
+        payload = normalize_batch_payload(load_json_source(args.json))
+        response = request_json(
+            base_url,
+            position_path() + "/batch",
+            method="POST",
+            payload=payload,
+            token=token,
+            tokens=resolve_batch_tokens(payload, token),
+            timeout=args.timeout,
+        )
     elif args.command == "get-bindings":
         response = request_json(
             base_url,
@@ -409,7 +502,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             {"ok": False, "http_status": exc.status, "response": exc.payload},
             stream=sys.stderr,
         )
-    except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, RuntimeError, ValueError, OverflowError) as exc:
         print_json({"ok": False, "error": str(exc)}, stream=sys.stderr)
     return 1
 

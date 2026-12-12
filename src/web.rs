@@ -279,7 +279,7 @@ struct WebState {
     dashboard_refresh: Arc<tokio::sync::Mutex<()>>,
     dashboard_reload: Arc<tokio::sync::Notify>,
     configuration_lock: Arc<RwLock<()>>,
-    publication_locks: Arc<publication::PublicationLocks>,
+    publication_locks: publication::PublicationLocks,
     targets: Arc<target_state::Targets>,
     factual_jobs: Arc<tokio::sync::Semaphore>,
     account_modes: Arc<account_mode::AccountModes>,
@@ -419,7 +419,9 @@ struct VisibleSources(BTreeSet<String>);
 struct ConfigurableSources(BTreeSet<String>);
 
 const POSITION_STRATEGY_PUBLISH_PATH: &str = "/api/catalog/position-strategies";
+const POSITION_BATCH_PUBLISH_PATH: &str = "/api/catalog/position-strategies/batch";
 const PUBLISH_TOKEN_HEADER: &str = "x-cta-publish-token";
+const BATCH_TOKENS_HEADER: &str = "x-cta-publish-tokens";
 const MAX_PUBLISH_BODY_BYTES: usize = 1 << 20;
 
 #[derive(Clone)]
@@ -635,7 +637,7 @@ pub async fn serve(config: AppConfig, bind: SocketAddr, refresh_interval_secs: u
         dashboard_refresh,
         dashboard_reload: Arc::default(),
         configuration_lock: Arc::new(RwLock::new(())),
-        publication_locks: Arc::default(),
+        publication_locks: Default::default(),
         targets,
         factual_jobs: Arc::new(tokio::sync::Semaphore::new(4)),
         account_modes,
@@ -736,14 +738,7 @@ pub async fn serve(config: AppConfig, bind: SocketAddr, refresh_interval_secs: u
             "/api/order-config/{source_id}/order-parameters",
             post(save_order_parameters),
         )
-        .route(
-            "/api/catalog/position-strategies",
-            get(list_position_strategies).post(save_position_strategy),
-        )
-        .route(
-            "/api/catalog/position-strategies/{name}",
-            delete(delete_position_strategy),
-        )
+        .merge(position_publish_routes())
         .route(
             "/api/catalog/position-strategies-access",
             get(list_position_access),
@@ -959,7 +954,11 @@ async fn auth_middleware(
     ) {
         return next.run(request).await;
     }
-    if path == POSITION_STRATEGY_PUBLISH_PATH && request.method() == axum::http::Method::POST {
+    if matches!(
+        path,
+        POSITION_STRATEGY_PUBLISH_PATH | POSITION_BATCH_PUBLISH_PATH
+    ) && request.method() == axum::http::Method::POST
+    {
         return prepare_position_publish(&auth_state, request, next).await;
     }
     let token = auth::extract_session_cookie(
@@ -3331,33 +3330,128 @@ async fn load_current_binding_parts(
     Ok(Some((position, order, overrides, shares)))
 }
 
+fn position_publish_routes() -> Router<WebState> {
+    Router::new()
+        .route(
+            POSITION_STRATEGY_PUBLISH_PATH,
+            get(list_position_strategies).post(save_position_strategy),
+        )
+        .route(
+            POSITION_BATCH_PUBLISH_PATH,
+            post(save_position_batch)
+                // The literal path wins over /{name}, including for DELETE.
+                .delete(|state| delete_position_strategy(state, Path("batch".into()))),
+        )
+        .route(
+            "/api/catalog/position-strategies/{name}",
+            delete(delete_position_strategy),
+        )
+}
+
 async fn save_position_strategy(
     State(state): State<WebState>,
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     user: Option<Extension<AuthUser>>,
     headers: HeaderMap,
-    Json(mut request): Json<SavePositionStrategyRequest>,
+    Json(request): Json<SavePositionStrategyRequest>,
 ) -> Result<Response, ApiError> {
-    if let Err(message) = validate_strategy_name(&request.strategy_name) {
-        return Ok(bad_request(message));
+    run_position_publish(
+        state,
+        peer_addr,
+        user,
+        headers,
+        PublishKind::Single,
+        vec![request],
+    )
+    .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublishKind {
+    Single,
+    Batch,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchPositionRequest {
+    strategies: Vec<BatchPosition>,
+}
+
+/// Unlike single-strategy creation, a batch must explicitly supply every
+/// replacement vector. A typo or missing field must never become a clear.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchPosition {
+    strategy_name: String,
+    #[serde(deserialize_with = "publication::distinct_map")]
+    targets: BTreeMap<String, crate::order_config::TargetPosition>,
+    #[serde(default, deserialize_with = "publication::distinct_map")]
+    symbol_order_strategy_overrides: BTreeMap<String, String>,
+}
+
+async fn save_position_batch(
+    State(state): State<WebState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    user: Option<Extension<AuthUser>>,
+    headers: HeaderMap,
+    Json(batch): Json<BatchPositionRequest>,
+) -> Result<Response, ApiError> {
+    if !(1..=64).contains(&batch.strategies.len()) {
+        return Ok(bad_request("batch requires 1 to 64 strategies".into()));
     }
-    if let Err(message) = request.normalize_symbols() {
-        return Ok(bad_request(message));
+    let requests = batch
+        .strategies
+        .into_iter()
+        .map(|item| SavePositionStrategyRequest {
+            strategy_name: item.strategy_name,
+            targets: item.targets,
+            symbol_order_strategy_overrides: item.symbol_order_strategy_overrides,
+        })
+        .collect();
+    run_position_publish(
+        state,
+        peer_addr,
+        user,
+        headers,
+        PublishKind::Batch,
+        requests,
+    )
+    .await
+}
+
+async fn run_position_publish(
+    state: WebState,
+    peer_addr: SocketAddr,
+    user: Option<Extension<AuthUser>>,
+    headers: HeaderMap,
+    kind: PublishKind,
+    mut requests: Vec<SavePositionStrategyRequest>,
+) -> Result<Response, ApiError> {
+    let mut names = BTreeSet::new();
+    for request in &mut requests {
+        if let Err(message) =
+            validate_strategy_name(&request.strategy_name).and_then(|_| request.normalize_symbols())
+        {
+            return Ok(bad_request(message));
+        }
+        if !names.insert(request.strategy_name.clone()) {
+            return Ok(bad_request("duplicate strategy_name in batch".into()));
+        }
     }
     let locks = state.publication_locks.clone();
     let configuration = state.configuration_lock.clone();
-    let strategy_name = request.strategy_name.clone();
     let started = Instant::now();
+    let count = requests.len();
     locks
-        .run_available(configuration, &strategy_name, async move {
+        .run_available(configuration, &names, async move {
             let admitted = Instant::now();
-            let name = request.strategy_name.clone();
-            let result =
-                save_position_strategy_inner(state, peer_addr, user, headers, request).await;
+            let name = requests[0].strategy_name.clone();
+            let result = target_state::publish(state, user, headers, kind, requests).await;
             let status = result
                 .as_ref()
                 .map_or(StatusCode::INTERNAL_SERVER_ERROR, |r| r.status());
-            info!(strategy_name = %name, peer = %peer_addr,
+            info!(strategy_name = %name, strategy_count = count, peer = %peer_addr,
                 queue_ms = admitted.duration_since(started).as_millis() as u64,
                 processing_ms = admitted.elapsed().as_millis() as u64,
                 status = status.as_u16(), "position strategy request completed");
@@ -3377,18 +3471,6 @@ async fn save_position_strategy(
                 .into_response()))
         })
         .context("position strategy publish task failed")?
-}
-
-// Called only with the strategy lock and a shared configuration lease held.
-// Authorization is checked here, after admission, including same-name creation.
-async fn save_position_strategy_inner(
-    state: WebState,
-    _peer_addr: SocketAddr,
-    user: Option<Extension<AuthUser>>,
-    headers: HeaderMap,
-    request: SavePositionStrategyRequest,
-) -> Result<Response, ApiError> {
-    target_state::publish(state, user, headers, request).await
 }
 
 async fn delete_position_strategy(
@@ -6732,7 +6814,7 @@ mod tests {
             dashboard_refresh: gate.clone(),
             dashboard_reload: Arc::default(),
             configuration_lock: Arc::default(),
-            publication_locks: Arc::default(),
+            publication_locks: Default::default(),
             targets: Arc::default(),
             factual_jobs: Arc::new(tokio::sync::Semaphore::new(4)),
             account_modes: Arc::default(),
