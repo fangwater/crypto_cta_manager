@@ -222,7 +222,8 @@ impl NavTimelineCache {
                     "price": e.price,
                     "record_key": e.record_key,
                     "client_order_id": e.client_order_id,
-                    "strategy": strategy_from_from_key(&e.from_key_text),
+                    "strategy": (!e.from_key_text.starts_with("paced_exec:")).then(||strategy_from_from_key(&e.from_key_text)),
+                    "allocations": paced::paced_allocations(&e.from_key_text,e.amount_update).ok().flatten(),
                     "internal_cross": e.order_type_code == INTERNAL_CROSS_ORDER_TYPE_CODE,
                 }))
             })
@@ -443,13 +444,14 @@ impl NavTimelineCache {
                         *quantities
                             .entry(fill.event.symbol.as_str().to_owned())
                             .or_default() += signed;
-                        let strategy = fill.strategy();
-                        if !(state.strategy_allocation_active
-                            && is_system_position_close(&strategy))
-                        {
-                            *strategies
-                                .entry((strategy, fill.event.symbol.as_str().to_owned()))
-                                .or_default() += signed;
+                        for (strategy, qty) in fill.allocations()? {
+                            if !(state.strategy_allocation_active
+                                && is_system_position_close(&strategy))
+                            {
+                                *strategies
+                                    .entry((strategy, fill.event.symbol.as_str().to_owned()))
+                                    .or_default() += qty.copysign(signed);
+                            }
                         }
                     }
                     index += 1;

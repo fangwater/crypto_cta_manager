@@ -390,10 +390,11 @@ fn infer_snapshot_from_history(
             *first_price = candidate;
         }
         if !is_system_close_from_key(&event.from_key_text) {
-            let strategy_name = strategy_from_fill(event);
-            *direct_strategy_fills
-                .entry((strategy_name, event.symbol.clone()))
-                .or_default() += signed_quantity;
+            for (strategy_name, qty) in strategy_quantities(event)? {
+                *direct_strategy_fills
+                    .entry((strategy_name, event.symbol.clone()))
+                    .or_default() += side * qty;
+            }
         }
     }
     fill_events.sort_by(|left, right| {
@@ -440,7 +441,7 @@ fn infer_snapshot_from_history(
 
     let mut converged = false;
     for _ in 0..MAX_INFERENCE_ITERATIONS {
-        let replayed = replay_strategy_quantities(&strategy_initial, &fill_events);
+        let replayed = replay_strategy_quantities(&strategy_initial, &fill_events)?;
         let mut max_difference_notional = 0.0_f64;
         for key in &solve_keys {
             let difference = strategy_current.get(key).copied().unwrap_or_default()
@@ -464,7 +465,7 @@ fn infer_snapshot_from_history(
         );
     }
 
-    let replayed = replay_strategy_quantities(&strategy_initial, &fill_events);
+    let replayed = replay_strategy_quantities(&strategy_initial, &fill_events)?;
     validate_replayed_current(
         source_id,
         &strategy_current,
@@ -549,6 +550,24 @@ fn strategy_from_fill(event: &UniformOrderEvent) -> String {
         .unwrap_or_else(|| UNATTRIBUTED_STRATEGY.to_string())
 }
 
+fn strategy_quantities(event: &UniformOrderEvent) -> Result<Vec<(String, f64)>> {
+    if let Some(owners) = crypto_cta_manager::nav::paced::paced_allocations(
+        &event.from_key_text,
+        event.amount_update,
+    )? {
+        return Ok(owners
+            .into_iter()
+            .map(|leg| (leg.strategy, leg.quantity))
+            .collect());
+    }
+    let name = if is_system_close_from_key(&event.from_key_text) {
+        UNALLOCATED_STRATEGY.to_string()
+    } else {
+        strategy_from_fill(event)
+    };
+    Ok(vec![(name, event.amount_update)])
+}
+
 fn rebalance_unallocated(
     initial: &mut BTreeMap<StrategySymbol, f64>,
     account_initial: &BTreeMap<String, f64>,
@@ -576,7 +595,7 @@ fn rebalance_unallocated(
 fn replay_strategy_quantities(
     initial: &BTreeMap<StrategySymbol, f64>,
     fill_events: &[&UniformOrderEvent],
-) -> BTreeMap<StrategySymbol, f64> {
+) -> Result<BTreeMap<StrategySymbol, f64>> {
     let mut states = initial
         .iter()
         .filter(|(_, quantity)| quantity.abs() > EPSILON)
@@ -584,17 +603,14 @@ fn replay_strategy_quantities(
         .collect::<BTreeMap<_, _>>();
     for event in fill_events {
         let side = if event.side_code == 1 { 1.0 } else { -1.0 };
-        let strategy = if is_system_close_from_key(&event.from_key_text) {
-            UNALLOCATED_STRATEGY.to_string()
-        } else {
-            strategy_from_fill(event)
-        };
-        *states.entry((strategy, event.symbol.clone())).or_default() += side * event.amount_update;
+        for (strategy, qty) in strategy_quantities(event)? {
+            *states.entry((strategy, event.symbol.clone())).or_default() += side * qty;
+        }
     }
-    states
+    Ok(states
         .into_iter()
         .filter(|(_, quantity)| quantity.abs() > EPSILON)
-        .collect()
+        .collect())
 }
 
 fn validate_replayed_current(
@@ -931,6 +947,17 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn paced_snapshot_replays_frozen_owners_without_a_router_position() {
+        let mut e = fill(100, None, 2, 0.12, 100.);
+        e.from_key_text =
+            r#"paced_exec:[["batch_exec:a",10,20,8],["batch_exec:b",12,10,4]]"#.into();
+        let owners = replay_strategy_quantities(&BTreeMap::new(), &[&e]).unwrap();
+        assert_eq!(owners.len(), 2);
+        assert!((owners[&("a".into(), "BTCUSDT".into())] + 0.08).abs() < 1e-12);
+        assert!((owners[&("b".into(), "BTCUSDT".into())] + 0.04).abs() < 1e-12);
     }
 
     #[test]

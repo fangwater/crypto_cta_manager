@@ -680,160 +680,187 @@ pub async fn report_acquisition_cost(
                 && event.price.is_finite()
                 && event.price > 0.0
         }) {
-            let signed_qty = match event.side_code {
-                1 => event.amount_update,
-                2 => -event.amount_update,
+            let sign = match event.side_code {
+                1 => 1.,
+                2 => -1.,
                 _ => continue,
             };
-            let event_strategy = nav::strategy_from_from_key(&event.from_key_text);
-            if strategy_name.is_some_and(|selected| selected != event_strategy) {
-                continue;
-            }
-            let actual_fee = history.estimated_fee_quote(source, event)?;
-            totals.actual_fill_count = totals.actual_fill_count.saturating_add(1);
-            totals.actual_turnover_usdt += (signed_qty * event.price).abs();
-            totals.actual_fee_usdt += actual_fee;
-            let key = (
-                source_id.clone(),
-                event_strategy,
-                event.symbol.as_str().to_owned(),
-            );
-            let Some(indices) = by_key.get(&key) else {
-                totals.unmatched_fill_count = totals.unmatched_fill_count.saturating_add(1);
-                totals.unmatched_fill_notional_usdt += (signed_qty * event.price).abs();
-                continue;
-            };
-            let signal_ts_us = if event.signal_ts_us > 0 {
-                event.signal_ts_us
-            } else {
-                event.update_ts_us
-            };
-            let position = indices
-                .partition_point(|index| virtual_fills[*index].received_at_us <= signal_ts_us);
-            let Some(index) = position.checked_sub(1).map(|position| indices[position]) else {
-                totals.unmatched_fill_count = totals.unmatched_fill_count.saturating_add(1);
-                totals.unmatched_fill_notional_usdt += (signed_qty * event.price).abs();
-                continue;
-            };
-            let fill = &mut virtual_fills[index];
-            if unavailable.get(&key).is_some_and(|times| {
-                times
-                    .iter()
-                    .any(|ts| *ts >= fill.received_at_us && *ts <= signal_ts_us)
-            }) {
-                totals.unmatched_fill_count += 1;
-                totals.unmatched_fill_notional_usdt += (signed_qty * event.price).abs();
-                continue;
-            }
-            if signal_ts_us.saturating_sub(fill.received_at_us) > MAX_VIRTUAL_REFERENCE_AGE_US {
-                totals.stale_reference_fill_count =
-                    totals.stale_reference_fill_count.saturating_add(1);
-                totals.stale_reference_fill_notional_usdt += (signed_qty * event.price).abs();
-                continue;
-            }
-            if signed_qty * fill.delta_qty <= 0.0 {
-                totals.opposite_fill_count = totals.opposite_fill_count.saturating_add(1);
-                totals.opposite_fill_notional_usdt += (signed_qty * event.price).abs();
-                continue;
-            }
-            fill.actual_matched_qty += signed_qty;
-            fill.actual_signed_notional_usdt += signed_qty * event.price;
-            fill.actual_fee_usdt += actual_fee;
-            fill.matched_fill_count = fill.matched_fill_count.saturating_add(1);
-            let side = if signed_qty > 0.0 { "buy" } else { "sell" };
-            let liquidity = history.liquidity_role_name(event);
-            let target_delay = delay_bucket(event.update_ts_us - fill.received_at_us);
-            let order_delay = delay_bucket(event.update_ts_us - signal_ts_us);
-            let execution_mode = match (liquidity, fill.target_signal.abs()) {
-                ("taker", 1) => "forced_signal_taker",
-                ("taker", _) => "fallback_or_other_taker",
-                ("maker", _) => "maker",
-                _ => "unclassified",
-            };
-            let reference_turnover = (signed_qty * fill.virtual_vwap).abs();
-            let price_shortfall = signed_qty * (event.price - fill.virtual_vwap);
-            let first_minute_shortfall = signed_qty * (event.price - fill.first_price);
-            let five_sample_drift = signed_qty * (fill.first_price - fill.virtual_vwap);
-            totals.first_minute_shortfall_usdt += first_minute_shortfall;
-            totals.five_sample_drift_usdt += five_sample_drift;
-            fill_diagnostics.push((
-                index,
-                AcquisitionFillDiagnostic {
-                    source_id: source_id.clone(),
-                    strategy_name: nav::strategy_from_from_key(&event.from_key_text),
-                    symbol: event.symbol.as_str().to_owned(),
-                    target_received_at_us: fill.received_at_us,
-                    order_signal_ts_us: signal_ts_us,
-                    fill_ts_us: event.update_ts_us,
-                    client_order_id: event.client_order_id,
-                    side,
-                    liquidity,
-                    actual_qty: signed_qty,
-                    actual_price: event.price,
-                    virtual_price: fill.virtual_vwap,
-                    target_delay_us: event.update_ts_us - fill.received_at_us,
-                    order_delay_us: event.update_ts_us - signal_ts_us,
-                    target_signal: fill.target_signal,
-                    execution_mode,
-                    reference_turnover_usdt: reference_turnover,
-                    price_shortfall_usdt: price_shortfall,
-                    first_minute_shortfall_usdt: first_minute_shortfall,
-                    five_sample_drift_usdt: five_sample_drift,
-                    price_shortfall_bps: if reference_turnover > 0.0 {
-                        price_shortfall / reference_turnover * 10_000.0
-                    } else {
-                        0.0
-                    },
-                },
-            ));
-            for (values, bucket) in [
-                (&mut by_strategy, fill.strategy_name.as_str()),
-                (&mut by_symbol, event.symbol.as_str()),
-                (&mut by_side, side),
-                (&mut by_liquidity, liquidity),
-                (&mut by_target_delay, target_delay),
-                (&mut by_order_delay, order_delay),
-                (
-                    &mut by_target_signal,
-                    match fill.target_signal {
-                        -2 => "signal_-2",
-                        -1 => "signal_-1",
-                        0 => "signal_0",
-                        1 => "signal_1",
-                        2 => "signal_2",
-                        _ => "signal_invalid",
-                    },
-                ),
-                (&mut by_execution_mode, execution_mode),
-            ] {
-                values.entry(bucket.to_string()).or_default().add(
-                    signed_qty,
-                    event.price,
-                    fill.virtual_vwap,
-                    fill.first_price,
-                    actual_fee,
-                    fill.virtual_fee_rate,
+            let allocations =
+                nav::paced::paced_allocations(&event.from_key_text, event.amount_update)?;
+            let single = allocations.is_none().then(|| nav::paced::PacedAllocation {
+                strategy: nav::strategy_from_from_key(&event.from_key_text),
+                quantity: event.amount_update,
+                generation_us: 0,
+            });
+            // A physical fill can be partially matched. Count it once per outcome,
+            // but use the exact owner quantities for all notional/fee measures.
+            let (mut counted, mut matched, mut unmatched, mut stale, mut opposite) =
+                (false, false, false, false, false);
+            for leg in single.into_iter().chain(allocations.into_iter().flatten()) {
+                let event_strategy = leg.strategy;
+                if strategy_name.is_some_and(|selected| selected != event_strategy) {
+                    continue;
+                }
+                let signed_qty = sign * leg.quantity;
+                let actual_fee = history.estimated_fee_quote(source, event)?
+                    * (leg.quantity / event.amount_update);
+                counted = true;
+                totals.actual_turnover_usdt += (signed_qty * event.price).abs();
+                totals.actual_fee_usdt += actual_fee;
+                let key = (
+                    source_id.clone(),
+                    event_strategy,
+                    event.symbol.as_str().to_owned(),
                 );
+                let Some(indices) = by_key.get(&key) else {
+                    unmatched = true;
+                    totals.unmatched_fill_notional_usdt += (signed_qty * event.price).abs();
+                    continue;
+                };
+                let signal_ts_us = if event.signal_ts_us > 0 {
+                    event.signal_ts_us
+                } else {
+                    event.update_ts_us
+                };
+                // For a shared order the router timestamp is not an owner generation.
+                // A later publication cannot become the benchmark of an older hand.
+                let owner_ts_us = if leg.generation_us > 0 {
+                    leg.generation_us.min(signal_ts_us)
+                } else {
+                    signal_ts_us
+                };
+                let position = indices
+                    .partition_point(|index| virtual_fills[*index].received_at_us <= owner_ts_us);
+                let Some(index) = position.checked_sub(1).map(|position| indices[position]) else {
+                    unmatched = true;
+                    totals.unmatched_fill_notional_usdt += (signed_qty * event.price).abs();
+                    continue;
+                };
+                let fill = &mut virtual_fills[index];
+                if unavailable.get(&key).is_some_and(|times| {
+                    times
+                        .iter()
+                        .any(|ts| *ts >= fill.received_at_us && *ts <= owner_ts_us)
+                }) {
+                    unmatched = true;
+                    totals.unmatched_fill_notional_usdt += (signed_qty * event.price).abs();
+                    continue;
+                }
+                if signal_ts_us.saturating_sub(fill.received_at_us) > MAX_VIRTUAL_REFERENCE_AGE_US {
+                    stale = true;
+                    totals.stale_reference_fill_notional_usdt += (signed_qty * event.price).abs();
+                    continue;
+                }
+                if signed_qty * fill.delta_qty <= 0.0 {
+                    opposite = true;
+                    totals.opposite_fill_notional_usdt += (signed_qty * event.price).abs();
+                    continue;
+                }
+                matched = true;
+                fill.actual_matched_qty += signed_qty;
+                fill.actual_signed_notional_usdt += signed_qty * event.price;
+                fill.actual_fee_usdt += actual_fee;
+                fill.matched_fill_count = fill.matched_fill_count.saturating_add(1);
+                let side = if signed_qty > 0.0 { "buy" } else { "sell" };
+                let liquidity = history.liquidity_role_name(event);
+                let target_delay = delay_bucket(event.update_ts_us - fill.received_at_us);
+                let order_delay = delay_bucket(event.update_ts_us - signal_ts_us);
+                let execution_mode = match (liquidity, fill.target_signal.abs()) {
+                    ("taker", 1) => "forced_signal_taker",
+                    ("taker", _) => "fallback_or_other_taker",
+                    ("maker", _) => "maker",
+                    _ => "unclassified",
+                };
+                let reference_turnover = (signed_qty * fill.virtual_vwap).abs();
+                let price_shortfall = signed_qty * (event.price - fill.virtual_vwap);
+                let first_minute_shortfall = signed_qty * (event.price - fill.first_price);
+                let five_sample_drift = signed_qty * (fill.first_price - fill.virtual_vwap);
+                totals.first_minute_shortfall_usdt += first_minute_shortfall;
+                totals.five_sample_drift_usdt += five_sample_drift;
+                fill_diagnostics.push((
+                    index,
+                    AcquisitionFillDiagnostic {
+                        source_id: source_id.clone(),
+                        strategy_name: key.1.clone(),
+                        symbol: event.symbol.as_str().to_owned(),
+                        target_received_at_us: fill.received_at_us,
+                        order_signal_ts_us: signal_ts_us,
+                        fill_ts_us: event.update_ts_us,
+                        client_order_id: event.client_order_id,
+                        side,
+                        liquidity,
+                        actual_qty: signed_qty,
+                        actual_price: event.price,
+                        virtual_price: fill.virtual_vwap,
+                        target_delay_us: event.update_ts_us - fill.received_at_us,
+                        order_delay_us: event.update_ts_us - signal_ts_us,
+                        target_signal: fill.target_signal,
+                        execution_mode,
+                        reference_turnover_usdt: reference_turnover,
+                        price_shortfall_usdt: price_shortfall,
+                        first_minute_shortfall_usdt: first_minute_shortfall,
+                        five_sample_drift_usdt: five_sample_drift,
+                        price_shortfall_bps: if reference_turnover > 0.0 {
+                            price_shortfall / reference_turnover * 10_000.0
+                        } else {
+                            0.0
+                        },
+                    },
+                ));
+                for (values, bucket) in [
+                    (&mut by_strategy, fill.strategy_name.as_str()),
+                    (&mut by_symbol, event.symbol.as_str()),
+                    (&mut by_side, side),
+                    (&mut by_liquidity, liquidity),
+                    (&mut by_target_delay, target_delay),
+                    (&mut by_order_delay, order_delay),
+                    (
+                        &mut by_target_signal,
+                        match fill.target_signal {
+                            -2 => "signal_-2",
+                            -1 => "signal_-1",
+                            0 => "signal_0",
+                            1 => "signal_1",
+                            2 => "signal_2",
+                            _ => "signal_invalid",
+                        },
+                    ),
+                    (&mut by_execution_mode, execution_mode),
+                ] {
+                    values.entry(bucket.to_string()).or_default().add(
+                        signed_qty,
+                        event.price,
+                        fill.virtual_vwap,
+                        fill.first_price,
+                        actual_fee,
+                        fill.virtual_fee_rate,
+                    );
+                }
+                for (values, bucket) in [
+                    (
+                        &mut by_symbol_liquidity,
+                        format!("{}|{}", event.symbol, liquidity),
+                    ),
+                    (
+                        &mut by_symbol_target_delay,
+                        format!("{}|{}", event.symbol, target_delay),
+                    ),
+                ] {
+                    values.entry(bucket).or_default().add(
+                        signed_qty,
+                        event.price,
+                        fill.virtual_vwap,
+                        fill.first_price,
+                        actual_fee,
+                        fill.virtual_fee_rate,
+                    );
+                }
             }
-            for (values, bucket) in [
-                (
-                    &mut by_symbol_liquidity,
-                    format!("{}|{}", event.symbol, liquidity),
-                ),
-                (
-                    &mut by_symbol_target_delay,
-                    format!("{}|{}", event.symbol, target_delay),
-                ),
-            ] {
-                values.entry(bucket).or_default().add(
-                    signed_qty,
-                    event.price,
-                    fill.virtual_vwap,
-                    fill.first_price,
-                    actual_fee,
-                    fill.virtual_fee_rate,
-                );
-            }
+            totals.actual_fill_count += u64::from(counted);
+            totals.matched_fill_count += u64::from(matched);
+            totals.unmatched_fill_count += u64::from(unmatched);
+            totals.stale_reference_fill_count += u64::from(stale);
+            totals.opposite_fill_count += u64::from(opposite);
         }
     }
 
@@ -872,9 +899,6 @@ pub async fn report_acquisition_cost(
             totals.matched_virtual_turnover_usdt += matched_turnover;
             totals.actual_matched_turnover_usdt += actual_turnover;
             totals.actual_matched_fee_usdt += fill.actual_fee_usdt;
-            totals.matched_fill_count = totals
-                .matched_fill_count
-                .saturating_add(fill.matched_fill_count);
             totals.price_shortfall_usdt += price_shortfall.unwrap_or_default();
             totals.fee_shortfall_usdt += fee_shortfall.unwrap_or_default();
             totals.after_fee_shortfall_usdt += after_fee_shortfall.unwrap_or_default();

@@ -43,14 +43,28 @@ fn main() -> Result<()> {
             let event = decode_uniform_order(key, value)?;
             if event.amount_update <= 0.0
                 || (!args.symbols.is_empty() && !args.symbols.contains(&event.symbol))
-                || (!args.strategies.is_empty()
-                    && !args
-                        .strategies
-                        .contains(&strategy_from_from_key(&event.from_key_text)))
             {
                 return Ok(());
             }
-            events.push(event);
+            if let Some(owners) = crypto_cta_manager::nav::paced::paced_allocations(
+                &event.from_key_text,
+                event.amount_update,
+            )? {
+                for owner in owners {
+                    if args.strategies.is_empty() || args.strategies.contains(&owner.strategy) {
+                        let mut part = event.clone();
+                        part.amount_update = owner.quantity;
+                        part.from_key_text = format!("batch_exec:{}", owner.strategy);
+                        events.push(part);
+                    }
+                }
+            } else if args.strategies.is_empty()
+                || args
+                    .strategies
+                    .contains(&strategy_from_from_key(&event.from_key_text))
+            {
+                events.push(event);
+            }
             Ok(())
         },
     )?;

@@ -23,6 +23,7 @@ pub mod allocation;
 pub mod daily;
 mod funding_estimate;
 pub mod minute_marks;
+pub mod paced;
 mod sampling;
 use minute_marks::MinuteMarks;
 
@@ -590,12 +591,22 @@ impl PreparedFill {
             && is_system_position_close(&strategy_from_from_key(&self.event.from_key_text));
     }
 
-    fn strategy(&self) -> String {
-        if self.initial_position_close {
-            INITIAL_POSITION_STRATEGY.to_string()
-        } else {
-            strategy_from_from_key(&self.event.from_key_text)
-        }
+    fn allocations(&self) -> Result<impl Iterator<Item = (String, f64)>> {
+        let owners = paced::paced_allocations(&self.event.from_key_text, self.event.amount_update)?;
+        let single = owners.is_none().then(|| {
+            let name = if self.initial_position_close {
+                INITIAL_POSITION_STRATEGY.to_string()
+            } else {
+                strategy_from_from_key(&self.event.from_key_text)
+            };
+            (name, self.event.amount_update)
+        });
+        Ok(single.into_iter().chain(
+            owners
+                .into_iter()
+                .flatten()
+                .map(|leg| (leg.strategy, leg.quantity)),
+        ))
     }
 }
 
@@ -1001,17 +1012,20 @@ impl CachedTimelineSource {
                 // still establish historical visibility before that repair.
                 .and_modify(|ts| *ts = (*ts).min(fill.fill_ts_us()))
                 .or_insert(fill.fill_ts_us());
-            let strategy = fill.strategy();
-            strategies
-                .entry(
-                    if prepared.strategy_allocation_active && is_system_position_close(&strategy) {
-                        UNALLOCATED_STRATEGY.to_string()
-                    } else {
-                        strategy
-                    },
-                )
-                .and_modify(|ts| *ts = (*ts).min(fill.fill_ts_us()))
-                .or_insert(fill.fill_ts_us());
+            for (strategy, _) in fill.allocations()? {
+                strategies
+                    .entry(
+                        if prepared.strategy_allocation_active
+                            && is_system_position_close(&strategy)
+                        {
+                            UNALLOCATED_STRATEGY.to_string()
+                        } else {
+                            strategy
+                        },
+                    )
+                    .and_modify(|ts| *ts = (*ts).min(fill.fill_ts_us()))
+                    .or_insert(fill.fill_ts_us());
+            }
             if next_checkpoint.is_some_and(|ts| ts <= fill.fill_ts_us()) {
                 let ts = checkpoint_start(fill.fill_ts_us());
                 state.activate_snapshot_at(ts);
@@ -1532,7 +1546,14 @@ impl TimelineSourceState {
             .entry(key.clone())
             .or_insert_with(|| VenueState::new(&fill.event));
         state
-            .apply_fill(&fill.event, fill.side, &self.fee_rates, fill.liquidity, ts)
+            .apply_fill(
+                &fill.event,
+                fill.event.amount_update,
+                fill.side,
+                &self.fee_rates,
+                fill.liquidity,
+                ts,
+            )
             .with_context(|| {
                 format!(
                     "failed to apply source {} record {}",
@@ -1540,8 +1561,10 @@ impl TimelineSourceState {
                 )
             })?;
 
-        let strategy = fill.strategy();
-        if !(self.strategy_allocation_active && is_system_position_close(&strategy)) {
+        for (strategy, quantity) in fill.allocations()? {
+            if self.strategy_allocation_active && is_system_position_close(&strategy) {
+                continue;
+            }
             let strategy_key = (
                 strategy,
                 fill.event.symbol.as_str().to_owned(),
@@ -1552,7 +1575,14 @@ impl TimelineSourceState {
                 .entry(strategy_key)
                 .or_insert_with(|| VenueState::new(&fill.event));
             strategy_state
-                .apply_fill(&fill.event, fill.side, &self.fee_rates, fill.liquidity, ts)
+                .apply_fill(
+                    &fill.event,
+                    quantity,
+                    fill.side,
+                    &self.fee_rates,
+                    fill.liquidity,
+                    ts,
+                )
                 .with_context(|| {
                     format!(
                         "failed to apply strategy attribution for source {} record {}",
@@ -1728,6 +1758,7 @@ impl VenueState {
     fn apply_fill(
         &mut self,
         event: &NavEvent,
+        quantity: f64,
         side: Side,
         fee_rates: &FeeRates,
         liquidity: LiquidityRole,
@@ -1741,7 +1772,6 @@ impl VenueState {
                 event.venue
             );
         }
-        let quantity = event.amount_update;
         if !quantity.is_finite() || quantity <= 0.0 {
             bail!("fill quantity must be finite and positive");
         }
@@ -2762,6 +2792,7 @@ fn estimate_source_events_with_snapshot_and_liquidity<E: Into<Arc<NavEvent>>>(
         state
             .apply_fill(
                 &fill.event,
+                fill.event.amount_update,
                 fill.side,
                 &fee_rates,
                 fill.liquidity,
@@ -3124,12 +3155,13 @@ fn rebuild_nav_timeline_with_cache(
         if cached_source.is_none() {
             for fill in &fills {
                 available_symbols.insert(fill.event.symbol.as_str().to_owned());
-                let strategy = fill.strategy();
-                available_strategies.insert(
-                    (strategy_allocation_active && is_system_position_close(&strategy))
-                        .then(|| UNALLOCATED_STRATEGY.to_owned())
-                        .unwrap_or(strategy),
-                );
+                for (strategy, _) in fill.allocations()? {
+                    available_strategies.insert(
+                        (strategy_allocation_active && is_system_position_close(&strategy))
+                            .then(|| UNALLOCATED_STRATEGY.to_owned())
+                            .unwrap_or(strategy),
+                    );
+                }
             }
         }
         source_events.push(TimelineSourceEvents {
@@ -3652,11 +3684,12 @@ fn replay_strategy_pnl<'a>(
             .then_with(|| x.event.record_key.cmp(&y.event.record_key))
     });
     for (index, fill) in fills {
-        let fill_strategy = fill.strategy();
-        let is_strategy_fill = fill_strategy == request.strategy_name
-            || (runtimes[index].strategy_allocation_active
-                && request.strategy_name == UNALLOCATED_STRATEGY
-                && is_system_position_close(&fill_strategy));
+        let is_strategy_fill = fill.allocations()?.any(|(fill_strategy, _)| {
+            fill_strategy == request.strategy_name
+                || (runtimes[index].strategy_allocation_active
+                    && request.strategy_name == UNALLOCATED_STRATEGY
+                    && is_system_position_close(&fill_strategy))
+        });
         runtimes[index].apply_fill(&fill)?;
         if is_strategy_fill {
             minute_marks::apply(prices, &mut runtimes, &symbols, fill.fill_ts_us())?;
@@ -6676,6 +6709,64 @@ mod tests {
             15.0,
         );
         assert_close(complete.summary.realized_pnl_before_fee_quote, 15.0);
+    }
+
+    #[test]
+    fn paced_partial_fills_keep_one_account_fact_and_independent_fifo_fees() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("trade01");
+        let shared = |ts, price, qty, a, b, role| {
+            let mut e = event(ts, "BTCUSDT", 1, 1, price, qty);
+            e.client_order_id = 77;
+            e.amount_initial = 0.30;
+            e.from_key_text =
+                format!(r#"paced_exec:[["batch_exec:a",123,20,{a}],["batch_exec:b",125,10,{b}]]"#);
+            e.from_key = e.from_key_text.as_bytes().to_vec();
+            e.fill_liquidity = Some(role);
+            e
+        };
+        write_events(
+            &path,
+            &[
+                shared(1, 100., 0.12, 8, 4, crate::model::FillLiquidity::Maker),
+                shared(2, 110., 0.09, 6, 3, crate::model::FillLiquidity::Taker),
+                strategy_event_at(3, 3, "BTCUSDT", 1, 2, 120., 0.14, "a"),
+            ],
+        );
+        let mut source = source_at("trade01", &path, 0.001);
+        source.maker_fee_rate = Some(-0.0001);
+        source.taker_fee_rate = Some(0.0003);
+        source.estimated_fee_rate = None;
+        let report = rebuild_nav_timeline_from_rocksdb_with_snapshots(
+            &app_config(vec![source]),
+            timeline_request(1, 3, Vec::new(), Vec::new()),
+            &SourcePositionSnapshots::new(),
+        )
+        .unwrap();
+        assert_eq!(report.available_strategies, ["a", "b"]);
+        assert_eq!(report.summary.fill_count, 3);
+        let summary = |name| {
+            report
+                .strategy_points
+                .iter()
+                .find(|p| p.strategy == name)
+                .unwrap()
+                .summary
+        };
+        let a = summary("a");
+        let b = summary("b");
+        assert_eq!((a.fill_count, b.fill_count), (3, 2));
+        assert_close(a.realized_pnl_before_fee_quote, 2.2);
+        assert_close(b.floating_pnl_quote, 1.1);
+        assert_close(b.estimated_trading_fee_quote, 4. * -0.0001 + 3.3 * 0.0003);
+        assert_close(
+            a.estimated_trading_fee_quote + b.estimated_trading_fee_quote,
+            report.summary.estimated_trading_fee_quote,
+        );
+        assert_close(
+            a.nav_change_after_fee_quote + b.nav_change_after_fee_quote,
+            report.summary.nav_change_after_fee_quote,
+        );
     }
 
     #[test]

@@ -300,6 +300,7 @@ fn decode_uniform_record(
     let from_key_len = decoder.u32("from_key_len")? as usize;
     let from_key = decoder.bytes(from_key_len, "from_key")?.to_vec();
     let from_key_text = String::from_utf8_lossy(&from_key).into_owned();
+    crate::nav::paced::decode(&from_key_text, amount_update, Some(amount_initial))?;
 
     let bbo_spread = if decoder.remaining() == 0 {
         String::new()
