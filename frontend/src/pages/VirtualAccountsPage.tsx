@@ -97,6 +97,7 @@ export function VirtualAccountsPage() {
       && !canAddVirtualChild(accounts, selected, child.virtual_id))) throw new Error('子 Virtual 引用会形成循环')
     composition = composeVirtual(nextBindings, nextChildren, accounts)
   } catch (reason) { compositionError = reason instanceof Error ? reason.message : String(reason) }
+  const totalShares = composition.reduce((sum, binding) => sum + binding.shares, 0)
   const dirty = selectedAccount
     ? name.trim() !== selectedAccount.name || JSON.stringify(nextBindings) !== JSON.stringify(selectedAccount.bindings) || JSON.stringify(nextChildren) !== JSON.stringify(selectedAccount.children)
     : !!name.trim() || bindings.length > 0 || children.length > 0
@@ -229,6 +230,12 @@ export function VirtualAccountsPage() {
                   {compositionError ? <Alert tone="error">{compositionError}</Alert> : !validShares ? <Alert tone="error">请填写有效份数与配比。</Alert> : composition.length === 0 ? <FieldHint>当前组合没有底层策略。</FieldHint> : <div className="overflow-x-auto"><table className="w-full text-left text-xs">
                     <thead className="text-muted"><tr><th className="p-2">发布名 / 仓位策略</th><th className="p-2">下单模板</th><th className="p-2 text-right">合计份数</th></tr></thead>
                     <tbody>{composition.map(binding => <tr key={binding.binding_name} className="border-t border-border-soft"><td className="break-all p-2">{binding.binding_name}{binding.position_strategy_name !== binding.binding_name && <span className="block text-muted">{binding.position_strategy_name}</span>}</td><td className="break-all p-2">{binding.order_strategy_name}</td><td className="p-2 text-right tabular-nums">{binding.shares}</td></tr>)}</tbody>
+                    <tfoot>
+                      <tr className="border-t border-border font-semibold text-ink">
+                        <th scope="row" colSpan={2} className="p-2">所有策略份数合计</th>
+                        <td className="p-2 text-right tabular-nums">{Number.isFinite(totalShares) ? Number(totalShares.toPrecision(15)) : '超出有效范围'}</td>
+                      </tr>
+                    </tfoot>
                   </table></div>}
                   <FieldHint>相同发布名的贡献相加，仓位策略和下单模板必须一致；实际账户再乘自己的跟随倍率。</FieldHint>
                 </div>
