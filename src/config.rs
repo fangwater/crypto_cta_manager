@@ -242,6 +242,20 @@ pub struct MonitorConfig {
     /// Unfinished or mismatched position value below this USDT amount is
     /// treated as ignorable dust instead of an alert.
     pub position_residual_usdt: f64,
+    /// Manager ledger handoff file. cta_web writes its current account and
+    /// strategy FIFO quantities here after each dashboard refresh; cta_monitor
+    /// compares them with Exec Viz. Unset disables the ledger drift check.
+    pub manager_ledger_path: Option<PathBuf>,
+    /// Manager-vs-Exec settled ledger difference above this USDT value alerts.
+    pub ledger_drift_usdt: f64,
+    /// A ledger difference must persist this long before alerting; also the
+    /// maximum age of the Manager ledger file.
+    pub ledger_drift_grace_secs: u64,
+    /// Unmatched Exec fills younger than this may still gain an order record.
+    pub unmatched_fill_grace_secs: u64,
+    /// Only unmatched fills recorded within this window are reported, so the
+    /// alert recovers after the condition stops.
+    pub unmatched_fill_window_secs: u64,
     /// Empty means monitor any symbol seen on the configured venue feed.
     pub market_symbols: Vec<String>,
     /// Host label prepended to every DingTalk alert, such as "[el01]".
@@ -458,6 +472,11 @@ impl Default for MonitorConfig {
             recent_order_records: 2_000,
             position_tolerance: 1e-8,
             position_residual_usdt: 50.0,
+            manager_ledger_path: None,
+            ledger_drift_usdt: 200.0,
+            ledger_drift_grace_secs: 900,
+            unmatched_fill_grace_secs: 60,
+            unmatched_fill_window_secs: 3_600,
             market_symbols: vec![
                 "BTCUSDT".to_string(),
                 "ETHUSDT".to_string(),
@@ -687,6 +706,15 @@ impl AppConfig {
             || self.monitor.position_residual_usdt < 0.0
         {
             bail!("monitor.position_residual_usdt must be finite and non-negative");
+        }
+        if !self.monitor.ledger_drift_usdt.is_finite() || self.monitor.ledger_drift_usdt < 0.0 {
+            bail!("monitor.ledger_drift_usdt must be finite and non-negative");
+        }
+        if self.monitor.ledger_drift_grace_secs == 0 {
+            bail!("monitor.ledger_drift_grace_secs must be greater than zero");
+        }
+        if self.monitor.unmatched_fill_window_secs <= self.monitor.unmatched_fill_grace_secs {
+            bail!("monitor.unmatched_fill_window_secs must exceed unmatched_fill_grace_secs");
         }
         if self.monitor.market_heartbeat_hours > 24 {
             bail!("monitor.market_heartbeat_hours must be between 0 and 24");

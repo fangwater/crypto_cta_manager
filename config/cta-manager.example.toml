@@ -128,6 +128,19 @@ position_tolerance = 0.00000001
 # Unfinished or mismatched position value below this USDT amount is dust and
 # does not alert.
 position_residual_usdt = 50
+# Manager-vs-Exec ledger drift. cta_web writes its current account and
+# strategy FIFO quantities to this absolute path after each dashboard refresh;
+# cta_monitor compares them with settled Exec Viz rows. Set the same path for
+# both processes; leaving it unset disables the drift check.
+# manager_ledger_path = "/home/el01/crypto_cta_manager/run/manager-ledger.json"
+# A settled difference above this USDT value that persists for
+# ledger_drift_grace_secs alerts. The grace is also the maximum ledger age.
+ledger_drift_usdt = 200
+ledger_drift_grace_secs = 900
+# Fills only in trade_updates_unmatched (no uniform_orders quantity) alert once
+# older than the grace, while recorded within the window.
+unmatched_fill_grace_secs = 60
+unmatched_fill_window_secs = 3600
 # Host label prepended to every DingTalk alert, such as "[el01]". Empty means
 # no host prefix.
 host_tag = "el01"

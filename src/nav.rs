@@ -1346,6 +1346,27 @@ impl NavTimelineCache {
         )
     }
 
+    /// Current account and named-strategy FIFO quantities of every enabled
+    /// source, for the monitor's Manager-vs-Exec ledger comparison. Uses the
+    /// same strategy-allocation generation as the dashboard. Inverse-contract
+    /// venues are omitted because their FIFO is kept in quote face value.
+    pub fn ledger_positions(&self) -> BTreeMap<String, crate::manager_ledger::ManagerSourceLedger> {
+        self.config
+            .sources
+            .iter()
+            .filter(|source| source.enabled)
+            .filter_map(|source| {
+                let cached = self.sources.get(&(source.id.clone(), true))?;
+                let comparable = cached.prepared.strategy_allocation_active
+                    || cached.prepared.snapshot_ts_us.is_none();
+                Some((
+                    source.id.clone(),
+                    ledger_positions_from_state(&cached.end_state, comparable),
+                ))
+            })
+            .collect()
+    }
+
     /// Strategy exports use the same resolved fees, anchors and fills as this
     /// dashboard generation, including catalog-only fee settings.
     pub fn rebuild_strategy_pnl(&self, request: StrategyPnlRequest) -> Result<StrategyPnlReport> {
@@ -3994,6 +4015,50 @@ fn unallocated_symbol_totals(runtime: &TimelineSourceState) -> BTreeMap<String, 
         totals.entry(symbol).or_default().add(residual);
     }
     totals
+}
+
+fn ledger_positions_from_state(
+    runtime: &TimelineSourceState,
+    strategies_comparable: bool,
+) -> crate::manager_ledger::ManagerSourceLedger {
+    // Linear and spot FIFO lots are base quantities; the mark is irrelevant.
+    let net = |state: &VenueState| state.fifo.long_quantity(1.0) - state.fifo.short_quantity(1.0);
+    let mut accounts = BTreeMap::<String, crate::manager_ledger::LedgerQuantity>::new();
+    for ((symbol, venue_code), state) in &runtime.states {
+        if state.fifo.inverse {
+            continue;
+        }
+        let entry = accounts
+            .entry(crate::exec_routing::target_symbol(symbol, *venue_code))
+            .or_default();
+        entry.qty += net(state);
+        let mark = runtime
+            .latest_marks
+            .get(&(symbol.clone(), *venue_code))
+            .copied()
+            .unwrap_or(state.latest_fill_price);
+        if mark.is_finite() && mark > 0.0 {
+            entry.mark = Some(mark);
+        }
+    }
+    let strategies = strategies_comparable.then(|| {
+        let mut strategies = BTreeMap::<String, BTreeMap<String, f64>>::new();
+        for ((strategy, symbol, venue_code), state) in &runtime.strategy_states {
+            if state.fifo.inverse || !is_cta_strategy(strategy) {
+                continue;
+            }
+            *strategies
+                .entry(strategy.clone())
+                .or_default()
+                .entry(crate::exec_routing::target_symbol(symbol, *venue_code))
+                .or_default() += net(state);
+        }
+        strategies
+    });
+    crate::manager_ledger::ManagerSourceLedger {
+        accounts,
+        strategies,
+    }
 }
 
 /// Residual base quantities owned by `__unallocated__` per symbol and venue:
@@ -7548,6 +7613,55 @@ mod tests {
                 .keys()
                 .any(|(s, _, _)| s == INITIAL_POSITION_STRATEGY)
         );
+    }
+
+    #[test]
+    fn ledger_positions_export_account_and_named_strategy_quantities() {
+        let config = app_config(vec![
+            source("fresh", Some(0.0)),
+            source("anchored", Some(0.0)),
+        ]);
+        let snapshots = Arc::new(BTreeMap::from([(
+            "anchored".into(),
+            position_snapshot("anchored", 1, 1.0, Some(100.0)),
+        )]));
+        let events = || NavSourceHistory {
+            events: vec![
+                strategy_event_at(2, 2, "BTCUSDT", 1, 1, 100.0, 2.0, "alpha"),
+                strategy_event_at(3, 3, "BTCUSDT", 1, 2, 110.0, 0.5, "beta"),
+                strategy_event_at(4, 4, "BTCUSDT", 1, 2, 120.0, 0.25, "system_position_close"),
+                strategy_event_at(5, 5, "ETHUSDT", 0, 1, 10.0, 3.0, "alpha"),
+            ]
+            .into_iter()
+            .map(Arc::<NavEvent>::from)
+            .collect(),
+            ..Default::default()
+        };
+        let histories = Arc::new(BTreeMap::from([
+            ("fresh".into(), events()),
+            ("anchored".into(), events()),
+        ]));
+        let cache =
+            NavTimelineCache::build(config, snapshots, Arc::new(BTreeMap::new()), histories)
+                .unwrap();
+        let ledgers = cache.ledger_positions();
+
+        let fresh = &ledgers["fresh"];
+        assert_close(fresh.accounts["BTCUSDT"].qty, 1.25);
+        assert_eq!(fresh.accounts["BTCUSDT"].mark, Some(120.0));
+        // Spot markets use the Exec target symbol.
+        assert_close(fresh.accounts["ETH"].qty, 3.0);
+        let strategies = fresh.strategies.as_ref().unwrap();
+        assert_close(strategies["alpha"]["BTCUSDT"], 2.0);
+        assert_close(strategies["alpha"]["ETH"], 3.0);
+        assert_close(strategies["beta"]["BTCUSDT"], -0.5);
+        assert!(!strategies.keys().any(|s| is_system_position_close(s)));
+
+        // Account opening inventory without a strategy anchor is not comparable
+        // per strategy, but the account ledger still includes it.
+        let anchored = &ledgers["anchored"];
+        assert_close(anchored.accounts["BTCUSDT"].qty, 2.25);
+        assert!(anchored.strategies.is_none());
     }
 
     #[test]
