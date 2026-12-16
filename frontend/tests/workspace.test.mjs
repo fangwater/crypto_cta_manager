@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { overviewAmounts, overviewAlerts, isExternalOverview, nativeSourceStatus } from '../src/lib/accountOverview.ts'
+import { nominalLeveragePair, overviewAmounts, overviewAlerts, isExternalOverview, nativeSourceStatus } from '../src/lib/accountOverview.ts'
 
 import { isNativeFuturesVenue, liveAccountEquity, moneyWithUnit, quoteUnit } from '../src/format.ts'
 
@@ -74,4 +74,13 @@ test('FR coverage excludes stale or unavailable balances', () => {
     assert.deepEqual(overviewAmounts([cta, { ...fr, collection_status }], 'equity'), { value: 100, covered: 1 })
     assert.deepEqual(overviewAmounts([cta], 'equity'), { value: 100, covered: 1 })
   }
+})
+
+test('nominal leverage keeps actual first and unavailable values distinct from zero', () => {
+  assert.equal(nominalLeveragePair(1.9823, 2), '1.98 / 2×')
+  assert.equal(nominalLeveragePair(1.996, 2.507), '2 / 2.51×')
+  assert.equal(nominalLeveragePair(1.5, 2.5), '1.5 / 2.5×')
+  assert.equal(nominalLeveragePair(null, 2), '— / 2×')
+  assert.equal(nominalLeveragePair(0, null), '0 / —×')
+  assert.equal(nominalLeveragePair(undefined, null), '—')
 })

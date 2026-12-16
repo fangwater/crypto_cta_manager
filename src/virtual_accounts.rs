@@ -2,13 +2,14 @@
 //! catalog so every publish/archive path freezes the same multiplied shares.
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 
 use crate::strategy_catalog::{SaveBindingRequest, validate_nonnegative_multiplier};
 
 mod graph;
+pub(crate) mod share_roll;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VirtualBinding {

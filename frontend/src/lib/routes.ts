@@ -50,7 +50,7 @@ export const configNav: Array<{
     id: 'nominal-leverage',
     href: routes.configNominalLeverage,
     label: '策略金额',
-    hint: '设置每份策略金额与账户名义杠杆显示',
+    hint: '设置每份金额、目标名义杠杆率与自动滚仓',
   },
   {
     id: 'order',

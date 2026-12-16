@@ -11,7 +11,7 @@ const time = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
   hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
 })
-const origins: Record<string, string> = { manual: '手动调整', virtual: 'Virtual 组合调整', follow: '跟随设置调整', external: '外部修改' }
+const origins: Record<string, string> = { share_roll: '自动份数滚仓', manual: '手动调整', virtual: 'Virtual 组合调整', follow: '跟随设置调整', external: '外部修改' }
 
 export function AccountStrategySharesHistory({ sourceId, revision, markets = [] }: {
   sourceId: string

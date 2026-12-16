@@ -103,6 +103,8 @@ pub struct OverviewRow {
     pub max_drawdown_15d_percent: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nominal_leverage: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_nominal_leverage: Option<f64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub nominal_leverage_partial: bool,
     pub margin: Option<f64>,
@@ -424,11 +426,7 @@ impl AccountOverview {
                                         history.drain(..keep);
                                     }
                                 }
-                                hub.state
-                                    .write()
-                                    .map_err(|_| anyhow::anyhow!("account overview lock poisoned"))?
-                                    .latest
-                                    .insert(row.source_id.clone(), row);
+                                hub.set_latest(row)?;
                                 Ok(())
                             })
                             .await;
@@ -443,6 +441,22 @@ impl AccountOverview {
                 }
             }
         });
+    }
+
+    pub(crate) fn set_latest(&self, row: AccountObservation) -> Result<()> {
+        self.state
+            .write()
+            .map_err(|_| anyhow::anyhow!("account overview lock poisoned"))?
+            .latest
+            .insert(row.source_id.clone(), row);
+        Ok(())
+    }
+
+    /// Use only a live observation from this process for automated allocation.
+    pub(crate) fn latest_equity(&self, source: &str) -> Option<(i64, f64)> {
+        let state = self.state.read().ok()?;
+        let sample = state.latest.get(source)?;
+        Some((sample.equity_at_ms, sample.equity))
     }
 
     pub fn report(
@@ -608,6 +622,7 @@ fn make_row(
         position_unpriced_assets: vec![],
         max_drawdown_15d_percent: max_drawdown.map(|value| value * 100.0),
         nominal_leverage: None,
+        target_nominal_leverage: None,
         nominal_leverage_partial: false,
         margin,
         margin_kind,

@@ -86,9 +86,33 @@ export function getAuthStatus(signal?: AbortSignal) {
   return requestJson<AuthStatus>('/auth/status', { signal })
 }
 
+export interface ShareRollSettings {
+  following: boolean
+  pending: boolean
+  target_leverage: number | null
+  current_leverage: number | null
+  nominal_usdt: number | null
+  partial: boolean
+  missing_strategies: string[]
+  interval_days: number
+  next_roll_ms: number | null
+  last_roll_ms: number | null
+  last_error: string | null
+}
+
+export interface ShareRollRequest {
+  target_leverage: number
+  interval_days: number
+  enabled: boolean
+}
+
+export function setAccountShareRoll(sourceId: string, body: ShareRollRequest) {
+  return requestJson<void>(`/catalog/accounts/${encodeURIComponent(sourceId)}/share-roll`, { method: 'PUT', body })
+}
+
 export interface NominalLeverageSettings {
   strategies: Array<{ strategy_name: string; amount_per_share_usdt: number | null; can_configure: boolean }>
-  accounts: Array<{ source_id: string; account: string; enabled: boolean; can_configure: boolean }>
+  accounts: Array<{ source_id: string; account: string; enabled: boolean; can_configure: boolean; roll?: ShareRollSettings }>
 }
 
 export function getNominalLeverageSettings(signal?: AbortSignal) {

@@ -588,3 +588,17 @@ CREATE INDEX cta_account_strategy_shares_history_strategy_idx
 CREATE INDEX cta_account_strategy_shares_history_time_idx
     ON cta_account_strategy_shares_history (source_id, last_changed_at_us DESC, change_id DESC)
     WHERE initial_shares IS DISTINCT FROM final_shares;
+
+-- A null due date keeps automatic share changes off, even with a saved target.
+CREATE TABLE cta_account_share_rolls (
+    source_id text PRIMARY KEY REFERENCES cta_order_sources(source_id) ON DELETE CASCADE,
+    target_leverage double precision NOT NULL CHECK (
+        target_leverage > 0 AND target_leverage < 'Infinity'::double precision
+    ),
+    interval_days integer NOT NULL DEFAULT 7 CHECK (interval_days > 0),
+    configured_by bigint REFERENCES cta_users(user_id),
+    next_roll_ms bigint,
+    last_roll_ms bigint,
+    last_error text,
+    CHECK (next_roll_ms IS NULL OR configured_by IS NOT NULL)
+);

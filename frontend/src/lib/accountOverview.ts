@@ -16,6 +16,7 @@ export interface OverviewRow extends SourceSyncState {
   position_unpriced_assets?: string[]
   max_drawdown_15d_percent: number | null
   nominal_leverage?: number | null
+  target_nominal_leverage?: number | null
   nominal_leverage_partial?: boolean
   margin: number | null
   margin_kind?: 'initial' | 'ltp_frozen' | null
@@ -100,4 +101,12 @@ export function overviewAmounts(rows: OverviewRow[], key: 'equity' | 'today_prof
 
 export function overviewAlerts(rows: OverviewRow[], key: 'leverage_alert' | 'timeout_alert') {
   return summarize(rows.map(row => row[key] == null ? null : Number(row[key])))
+}
+
+const leverageFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2, useGrouping: false })
+
+export function nominalLeveragePair(actual?: number | null, target?: number | null) {
+  const ratio = (value?: number | null) => value != null && Number.isFinite(value) ? leverageFormat.format(value) : '—'
+  if (!Number.isFinite(actual) && !Number.isFinite(target)) return '—'
+  return `${ratio(actual)} / ${ratio(target)}×`
 }

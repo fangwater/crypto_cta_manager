@@ -101,7 +101,13 @@ impl Targets {
     /// Only publication configuration/authorization changes invalidate the
     /// catalog. Session creation/deletion uses session_mutations instead.
     pub async fn edit(self: &Arc<Self>, lock: &Arc<RwLock<()>>) -> Edit {
-        let guard = lock.clone().write_owned().await;
+        self.edit_locked(lock.clone().write_owned().await)
+    }
+
+    pub(super) fn edit_locked(
+        self: &Arc<Self>,
+        guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+    ) -> Edit {
         self.ready.store(false, Ordering::Release);
         Edit {
             _guard: guard,

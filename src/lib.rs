@@ -42,3 +42,7 @@ mod treasury_rate_limit;
 pub mod virtual_accounts;
 pub mod viz_snapshot;
 pub mod web;
+
+#[cfg(test)]
+#[path = "../tests/postgres_schema/database.rs"]
+mod test_database;

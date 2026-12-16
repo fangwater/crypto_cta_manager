@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
-import { getNominalLeverageSettings, setAccountNominalLeverage, setStrategyNominalAmount, type NominalLeverageSettings } from '../../api'
+import { getNominalLeverageSettings, setAccountNominalLeverage, setAccountShareRoll, setStrategyNominalAmount, type NominalLeverageSettings } from '../../api'
 import { useAuth } from '../../components/AuthGate'
 import { ConfigShell } from '../../components/ConfigShell'
-import { Badge } from '../../components/ui/Badge'
+import { ShareRollRow } from './ShareRollRow'
 import { Button } from '../../components/ui/Button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../../components/ui/Card'
 import { Input } from '../../components/ui/Field'
@@ -41,8 +41,39 @@ export function StrategyAmountsPage() {
       : <>
         <Card>
           <CardHeader>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <CardTitle>账户名义杠杆率与自动份数滚仓</CardTitle>
+              <Button type="button" size="sm" disabled={saving} onClick={() => void withWrite(async () => {
+                setSettings(await getNominalLeverageSettings())
+                return '账户数据已刷新'
+              })}>刷新账户数据</Button>
+            </div>
+            <CardDescription>目标默认取当前名义杠杆率。开启后从保存时起计时，默认每 7 天按实时权益 × 目标杠杆率调整一次。</CardDescription>
+            <CardDescription>按当前配比缩放 Virtual 跟随倍率或独立策略份数，向下保留两位小数。低于 0.01 将调至 0 并停止对应贡献。关闭总览显示不会暂停滚仓。</CardDescription>
+          </CardHeader>
+          <CardContent className="divide-y divide-border-soft">
+            {settings.accounts.map(item => <ShareRollRow key={item.source_id} item={item} saving={saving}
+              onDisplay={() => void withWrite(async () => {
+                const enabled = !item.enabled
+                await setAccountNominalLeverage(item.source_id, enabled)
+                setSettings(current => current && ({ ...current, accounts: current.accounts.map(account =>
+                  account.source_id === item.source_id ? { ...account, enabled } : account,
+                ) }))
+                return `${item.account} 名义杠杆率已${enabled ? '显示' : '隐藏'}`
+              })}
+              onSave={request => void withWrite(async () => {
+                await setAccountShareRoll(item.source_id, request)
+                setSettings(await getNominalLeverageSettings())
+                return `${item.account} 已保存，自动滚仓${request.enabled ? '已开启' : '已关闭'}`
+              })}
+            />)}
+            {settings.accounts.length === 0 && <p className="text-sm text-muted">没有可用账户</p>}
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader>
             <CardTitle>每份策略金额（USDT）</CardTitle>
-            <CardDescription>留空并保存可清除金额。账户包含未配置金额的启用策略时，总览会标记「部分策略」。</CardDescription>
+            <CardDescription>留空并保存可清除金额。任一启用策略缺少金额，整个账户将触发告警并禁止滚仓。</CardDescription>
           </CardHeader>
           <CardContent>
             <Input className="mb-3 max-w-sm" type="search" aria-label="搜索策略" placeholder="搜索策略" value={search} onChange={event => setSearch(event.target.value)} />
@@ -53,9 +84,7 @@ export function StrategyAmountsPage() {
                 const amount = value ? Number(value) : null
                 void withWrite(async () => {
                   await setStrategyNominalAmount(item.strategy_name, amount)
-                  setSettings(current => current && ({ ...current, strategies: current.strategies.map(strategy =>
-                    strategy.strategy_name === item.strategy_name ? { ...strategy, amount_per_share_usdt: amount } : strategy,
-                  ) }))
+                  setSettings(await getNominalLeverageSettings())
                   return `${item.strategy_name} 已保存`
                 })
               }}>
@@ -68,31 +97,6 @@ export function StrategyAmountsPage() {
               </form>)}
               {strategies?.length === 0 && <p className="py-4 text-sm text-muted">没有匹配的策略</p>}
             </div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader>
-            <CardTitle>账户显示</CardTitle>
-            <CardDescription>开启后，账户监控总览会显示该账户的名义杠杆率。</CardDescription>
-          </CardHeader>
-          <CardContent className="grid gap-x-5 sm:grid-cols-2">
-            {settings.accounts.map(item => <div key={item.source_id} className="flex items-center justify-between gap-2 border-b border-border-soft py-2">
-              <span className="min-w-0 break-words text-sm" title={item.source_id}>{item.account}</span>
-              <div className="flex shrink-0 items-center gap-2">
-                <Badge tone={item.enabled ? 'success' : 'neutral'}>{item.enabled ? '已开启' : '已关闭'}</Badge>
-                {item.can_configure && <Button type="button" size="sm" disabled={saving} aria-label={`${item.enabled ? '关闭' : '开启'} ${item.account} 名义杠杆率`} onClick={() => {
-                  const enabled = !item.enabled
-                  void withWrite(async () => {
-                    await setAccountNominalLeverage(item.source_id, enabled)
-                    setSettings(current => current && ({ ...current, accounts: current.accounts.map(account =>
-                      account.source_id === item.source_id ? { ...account, enabled } : account,
-                    ) }))
-                    return `${item.account} 名义杠杆率已${enabled ? '开启' : '关闭'}`
-                  })
-                }}>{item.enabled ? '关闭' : '开启'}</Button>}
-              </div>
-            </div>)}
-            {settings.accounts.length === 0 && <p className="text-sm text-muted">没有可用账户</p>}
           </CardContent>
         </Card>
       </>}

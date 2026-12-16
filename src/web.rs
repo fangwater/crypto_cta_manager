@@ -704,6 +704,10 @@ pub async fn serve(config: AppConfig, bind: SocketAddr, refresh_interval_secs: u
             "/api/catalog/accounts/{source_id}/nominal-leverage",
             put(nominal_leverage::save_account),
         )
+        .route(
+            "/api/catalog/accounts/{source_id}/share-roll",
+            put(nominal_leverage::save_roll),
+        )
         .route("/api/account-overview/nav", get(nav_monitor::report))
         .route(
             "/api/integrations/account-overview/nav",
@@ -913,6 +917,7 @@ pub async fn serve(config: AppConfig, bind: SocketAddr, refresh_interval_secs: u
     let persistence = state.targets.clone();
     let shutdown_persistence = persistence.clone();
     tokio::spawn(refresh_loop(state.clone()));
+    nominal_leverage::spawn(state.clone());
     spawn_configuration_publisher(state);
     info!(%bind, refresh_interval_secs, "CTA web API started");
 

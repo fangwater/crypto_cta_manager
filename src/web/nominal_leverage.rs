@@ -1,5 +1,7 @@
 use super::*;
+mod roll;
 use crate::account_overview::{OverviewResponse, OverviewRow, SAMPLE_FRESH_MS};
+pub(super) use roll::{save_roll, spawn};
 
 fn supports_account(source: &SourceConfig, config: &AppConfig) -> bool {
     source.enabled
@@ -27,13 +29,21 @@ impl NominalExposure {
         }
     }
 
+    fn complete_ratio(&self, equity: f64) -> Option<f64> {
+        let ratio = self.amount_usdt / equity;
+        (self.has_configured_amount
+            && !self.has_unconfigured_amount
+            && ratio.is_finite()
+            && ratio > 0.0)
+            .then_some(ratio)
+    }
+
     fn apply(&self, row: &mut OverviewRow, now_ms: i64) {
-        let fresh = row.date_ms.is_some_and(|observed| {
-            (0..=SAMPLE_FRESH_MS).contains(&now_ms.saturating_sub(observed))
-        });
         if self.has_configured_amount
-            && fresh
-            && let Some(equity) = row.equity.filter(|value| value.is_finite() && *value > 0.0)
+            && let Some(equity) = row
+                .date_ms
+                .zip(row.equity)
+                .and_then(|s| fresh_equity(s, now_ms))
         {
             let ratio = self.amount_usdt / equity;
             if ratio.is_finite() {
@@ -44,48 +54,125 @@ impl NominalExposure {
     }
 }
 
+#[derive(Default)]
+struct AccountData {
+    enabled: bool,
+    exposure: NominalExposure,
+    roll: RollSetting,
+}
+
+#[derive(Default, Serialize)]
+struct RollSetting {
+    following: bool,
+    pending: bool,
+    target_leverage: Option<f64>,
+    interval_days: i32,
+    next_roll_ms: Option<i64>,
+    last_roll_ms: Option<i64>,
+    last_error: Option<String>,
+    current_leverage: Option<f64>,
+    nominal_usdt: Option<f64>,
+    partial: bool,
+    missing_strategies: BTreeSet<String>,
+}
+
+fn fresh_equity((at, equity): (i64, f64), now: i64) -> Option<f64> {
+    ((0..=SAMPLE_FRESH_MS).contains(&now.saturating_sub(at)) && equity.is_finite() && equity > 0.0)
+        .then_some(equity)
+}
+
+async fn account_data(state: &WebState, ids: &[&str]) -> Result<BTreeMap<String, AccountData>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT s.source_id, COALESCE(l.enabled, false) AS enabled,
+               EXISTS (SELECT 1 FROM cta_account_follows f WHERE f.source_id = s.source_id) AS following,
+               EXISTS (SELECT 1 FROM cta_follow_publish_queue q WHERE q.source_id = s.source_id) AS pending,
+               r.target_leverage, COALESCE(r.interval_days, 7) AS interval_days,
+               r.next_roll_ms, r.last_roll_ms, r.last_error,
+               b.position_strategy_name, b.shares, a.amount_per_share_usdt
+        FROM cta_order_sources s
+        LEFT JOIN cta_account_nominal_leverage l USING (source_id)
+        LEFT JOIN cta_account_share_rolls r USING (source_id)
+        LEFT JOIN cta_account_strategy_bindings b ON b.source_id = s.source_id AND b.shares > 0
+        LEFT JOIN cta_position_strategy_nominal_amounts a ON a.strategy_name = b.position_strategy_name
+        WHERE s.source_id = ANY($1)
+        ORDER BY s.source_id, b.binding_name
+        "#,
+    ).bind(ids).fetch_all(&state.pool).await?;
+    let mut data = BTreeMap::new();
+    for row in rows {
+        let entry = data
+            .entry(row.try_get::<String, _>("source_id")?)
+            .or_insert(AccountData {
+                enabled: row.try_get("enabled")?,
+                roll: RollSetting {
+                    following: row.try_get("following")?,
+                    pending: row.try_get("pending")?,
+                    target_leverage: row.try_get("target_leverage")?,
+                    interval_days: row.try_get("interval_days")?,
+                    next_roll_ms: row.try_get("next_roll_ms")?,
+                    last_roll_ms: row.try_get("last_roll_ms")?,
+                    last_error: row.try_get("last_error")?,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        if let Some(shares) = row.try_get("shares")? {
+            let amount = row.try_get("amount_per_share_usdt")?;
+            entry.exposure.add(shares, amount);
+            if amount.is_none() {
+                entry
+                    .roll
+                    .missing_strategies
+                    .insert(row.try_get("position_strategy_name")?);
+            }
+        }
+    }
+    for (id, entry) in &mut data {
+        let exposure = &entry.exposure;
+        entry.roll.partial = exposure.has_unconfigured_amount;
+        if !entry.roll.partial && exposure.amount_usdt.is_finite() && exposure.amount_usdt > 0.0 {
+            entry.roll.nominal_usdt = Some(exposure.amount_usdt);
+        }
+        entry.roll.current_leverage = state
+            .account_overview
+            .latest_equity(id)
+            .and_then(|sample| fresh_equity(sample, unix_now_ms()))
+            .and_then(|equity| exposure.complete_ratio(equity));
+    }
+    Ok(data)
+}
+
 pub(super) async fn apply_to_overview(state: &WebState, report: &mut OverviewResponse) {
-    let source_ids: Vec<_> = state
+    let ids: Vec<_> = state
         .config
         .sources
         .iter()
-        .filter(|source| {
-            supports_account(source, &state.config)
-                && report.accounts.iter().any(|row| row.source_id == source.id)
+        .filter(|s| {
+            supports_account(s, &state.config)
+                && report.accounts.iter().any(|r| r.source_id == s.id)
         })
-        .map(|source| source.id.as_str())
+        .map(|s| s.id.as_str())
         .collect();
-    if source_ids.is_empty() {
+    if ids.is_empty() {
         return;
     }
-    let result = sqlx::query_as::<_, (String, f64, Option<f64>)>(
-        r#"
-        SELECT b.source_id, b.shares, a.amount_per_share_usdt
-        FROM cta_account_nominal_leverage l
-        JOIN cta_account_strategy_bindings b USING (source_id)
-        LEFT JOIN cta_position_strategy_nominal_amounts a
-            ON a.strategy_name = b.position_strategy_name
-        WHERE l.enabled AND b.shares > 0 AND l.source_id = ANY($1)
-        ORDER BY b.source_id, b.binding_name
-        "#,
-    )
-    .bind(&source_ids)
-    .fetch_all(&state.pool)
-    .await;
-    let rows = match result {
-        Ok(rows) => rows,
+    let data = match account_data(state, &ids).await {
+        Ok(data) => data,
         Err(error) => {
             warn!(%error, "unavailable account nominal leverage");
             return;
         }
     };
-    let mut exposures = BTreeMap::<_, NominalExposure>::new();
-    for (source_id, shares, amount) in rows {
-        exposures.entry(source_id).or_default().add(shares, amount);
-    }
     for row in &mut report.accounts {
-        if let Some(exposure) = exposures.get(&row.source_id) {
-            exposure.apply(row, report.generated_at_ms);
+        if let Some(entry) = data.get(&row.source_id) {
+            // Missing amounts block the account even if the ratio is hidden or stale.
+            row.nominal_leverage_partial = entry.roll.partial;
+            if entry.enabled {
+                entry.exposure.apply(row, report.generated_at_ms);
+                row.target_nominal_leverage =
+                    entry.roll.target_leverage.or(entry.roll.current_leverage);
+            }
         }
     }
 }
@@ -103,6 +190,7 @@ struct AccountSetting {
     account: String,
     enabled: bool,
     can_configure: bool,
+    roll: RollSetting,
 }
 
 #[derive(Serialize)]
@@ -137,26 +225,33 @@ pub(super) async fn settings(
     strategies.sort_by(|a, b| a.strategy_name.cmp(&b.strategy_name));
 
     let aliases = postgres::load_source_aliases(&state.pool).await?;
-    let enabled: BTreeSet<_> = sqlx::query_scalar::<_, String>(
-        "SELECT source_id FROM cta_account_nominal_leverage WHERE enabled",
-    )
-    .fetch_all(&state.pool)
-    .await?
-    .into_iter()
-    .collect();
-    let accounts = state
+    let sources: Vec<_> = state
         .config
         .sources
         .iter()
-        .filter(|source| supports_account(source, &state.config) && visible.0.contains(&source.id))
-        .map(|source| AccountSetting {
-            source_id: source.id.clone(),
-            account: aliases
-                .get(&source.id)
-                .cloned()
-                .unwrap_or_else(|| source.display_name().to_owned()),
-            enabled: enabled.contains(&source.id),
-            can_configure: configurable.0.contains(&source.id),
+        .filter(|s| supports_account(s, &state.config) && visible.0.contains(&s.id))
+        .collect();
+    let ids: Vec<_> = sources.iter().map(|s| s.id.as_str()).collect();
+    let mut data = account_data(&state, &ids).await?;
+    let accounts = sources
+        .into_iter()
+        .filter_map(|source| {
+            let mut entry = data.remove(&source.id)?;
+            entry.roll.missing_strategies.retain(|name| {
+                strategies
+                    .binary_search_by(|s| s.strategy_name.cmp(name))
+                    .is_ok()
+            });
+            Some(AccountSetting {
+                source_id: source.id.clone(),
+                account: aliases
+                    .get(&source.id)
+                    .cloned()
+                    .unwrap_or_else(|| source.display_name().to_owned()),
+                enabled: entry.enabled,
+                roll: entry.roll,
+                can_configure: configurable.0.contains(&source.id),
+            })
         })
         .collect();
     Ok((

@@ -8,7 +8,7 @@ import { useAccountOverview } from '../hooks/useAccountOverview'
 import { money } from '../format'
 import { routes } from '../lib/routes'
 import { accountVenueLabel } from '../lib/workspace'
-import { isExternalOverview, nativeSourceStatus, overviewAlerts, overviewAmounts, type OverviewCoverage, type OverviewRow } from '../lib/accountOverview'
+import { isExternalOverview, nativeSourceStatus, nominalLeveragePair, overviewAlerts, overviewAmounts, type OverviewCoverage, type OverviewRow } from '../lib/accountOverview'
 import './workspace.css'
 
 type ValueKey = 'settlement_interest_cny' | 'settlement_fee_rebate_cny' | 'yesterday_equity' | 'equity' | 'today_profit' | 'profit_percent' | 'long_position' | 'short_position' | 'long_leverage' | 'short_leverage' | 'net_position' | 'max_drawdown_15d_percent' | 'nominal_leverage' | 'margin' | 'margin_percent' | 'date_ms' | 'queried_at_ms'
@@ -25,7 +25,7 @@ const accountColumns: Column[] = [
   { key: 'short_leverage', label: '空头杠杆', digits: 4, reason: '缺少有效持仓或正权益' },
   { key: 'net_position', label: '轧差', reason: '缺少有效的多空持仓' },
   { key: 'max_drawdown_15d_percent', label: '15日最大回撤(%)', digits: 4, reason: '历史权益记录尚未覆盖15日' },
-  { key: 'nominal_leverage', label: '名义杠杆率', digits: 4, reason: '需要开启账户显示、设置每份策略金额，并取得有效的实时权益' },
+  { key: 'nominal_leverage', label: '名义杠杆率', reason: '需要开启账户显示、设置每份策略金额，并取得有效的实时权益' },
   { key: 'margin', label: '保证金', reason: '尚未收到交易所初始保证金' },
   { key: 'margin_percent', label: '保证金占比(%)', digits: 4, reason: '缺少保证金或正权益' },
   { key: 'date_ms', label: '日期', reason: '尚未收到权益数据时间' },
@@ -80,8 +80,9 @@ export function WorkspacePage() {
   function sortColumn(key: SortKey, label: string) {
     const active = sort.key === key
     const Icon = active ? sort.descending ? ArrowDown : ArrowUp : ArrowDownUp
-    return <th scope="col" key={key} className={sideClass(key)} aria-sort={active ? sort.descending ? 'descending' : 'ascending' : 'none'}><button type="button" className="overview-sort" onClick={() => setSort({ key, descending: active ? !sort.descending : key !== 'account' })}>{label}<Icon size={12} /></button></th>
+    return <th scope="col" key={key} className={sideClass(key)} aria-sort={active ? sort.descending ? 'descending' : 'ascending' : 'none'}><button type="button" className="overview-sort" onClick={() => setSort({ key, descending: active ? !sort.descending : key !== 'account' })}>{key === 'nominal_leverage' ? <span>{label}<small>实际 / 目标</small></span> : label}<Icon size={12} /></button></th>
   }
+  const blocked = !date && nominalLeverageAvailable ? rows.filter(row => row.nominal_leverage_partial) : []
   const externalIssues = data?.external_status?.some(status => status.status !== 'live')
   const externalPending = !!externalIssues && !accounts.some(isExternalOverview)
   const coverage = { rows: rows.length, pending: externalPending }
@@ -103,6 +104,10 @@ export function WorkspacePage() {
       </div>
     </section>
     {error && <Alert tone="error" className="mb-4">更新失败：{error}。{data ? '当前保留上次数据。' : '请刷新重试。'}</Alert>}
+    {blocked.length > 0 && <Alert role="alert" tone="error" className="mb-4 break-words">
+      <strong>禁止滚仓</strong> · {blocked.map(row => row.account).join('、')} 有启用策略缺少每份金额。
+      <a href={routes.configNominalLeverage} className="ml-2 underline">查看并补齐策略金额</a>
+    </Alert>}
     {externalIssues && <Alert tone="warning" className="mb-4">外部账户正在同步或数据已过期。顶部小计仅计入有有效数据的账户。</Alert>}
     {rows.some(row => row.account_kind === 'fr' || row.account_kind === 'mm') && <p className="mb-4 text-sm text-muted">FR/MM 今日盈利 = 已实现交易盈亏 + 实际资金费 − 手续费 − 借贷利息，约每 5 分钟更新。{rows.some(row => row.account_kind === 'fr') && 'FR 减仓留下的单腿盈亏，按数量计入两腿平仓或恢复对冲的当天。'}权益及权益回撤反映账户净值。</p>}
     <section className="overview-panel" aria-labelledby="overview-table-title">
@@ -174,7 +179,8 @@ function AccountRow({ row, index, columns, dated }: { row: OverviewRow; index: n
       const className = alert ? 'overview-stale' : profit && value != null && value !== 0 ? value > 0 ? 'overview-positive' : 'overview-negative' : time ? 'overview-time' : column.key === 'equity' ? 'overview-equity' : ''
       const side = sideClass(column.key)
       const nominal = column.key === 'nominal_leverage'
-      const formatted = value == null ? '—' : time ? dateTime.format(value) : column.digits != null ? value.toFixed(column.digits) + (nominal ? '×' : '') : number(value, row.quote_currency ?? '')
+      const formatted = nominal ? (dated ? '—' : nominalLeveragePair(value, row.target_nominal_leverage))
+        : value == null ? '—' : time ? dateTime.format(value) : column.digits != null ? value.toFixed(column.digits) : number(value, row.quote_currency ?? '')
       const fundsDate = column.key === 'date_ms' && row.funds_as_of_ms != null && value === row.funds_as_of_ms
       const historicalFunds = row.funds_status === 'historical' && (fundsDate || column.key === 'equity' || column.key === 'margin')
       const dailyFundsMissing = row.quote_currency === 'CNY' && value == null && ['yesterday_equity', 'today_profit', 'profit_percent'].includes(column.key)
@@ -197,7 +203,7 @@ function AccountRow({ row, index, columns, dated }: { row: OverviewRow; index: n
           value == null ? '估值不可用' : undefined].filter(Boolean).join(' · ')
         : undefined
       const nominalTitle = nominal ? dated ? '名义杠杆率仅提供最新值'
-        : value == null ? column.reason : 'Σ（策略份数 × 每份金额）÷ 当前账户权益' + (row.nominal_leverage_partial ? '，仅计入已配置金额的策略' : '')
+        : value == null ? column.reason : '实际 / 目标。实际名义杠杆率 = Σ（策略份数 × 每份金额）÷ 当前账户权益' + (row.nominal_leverage_partial ? '，仅计入已配置金额的策略' : '')
         : undefined
       const title = nominalTitle ?? sdkNote ?? positionTitle ?? (historicalFunds ? row.funds_historical_reason ?? '历史资金观察'
         : fundsDate ? '柜台资金观察时间（上海时间）'
@@ -210,7 +216,7 @@ function AccountRow({ row, index, columns, dated }: { row: OverviewRow; index: n
           : undefined)
       return <td key={column.key} className={className} title={title}>
         {side && value != null ? <span className={`overview-side-value ${side}`}>{formatted}</span> : formatted}
-        {nominal && value != null && row.nominal_leverage_partial && <small className="block text-amber-700">部分策略</small>}
+        {nominal && !dated && row.nominal_leverage_partial && <small className="block text-rose-700">{value != null ? '部分策略 · ' : '缺金额 · '}禁止滚仓</small>}
         {!dated && column.key.startsWith('settlement_') && row.settlement_archive && <small className="block text-muted">结算至 {row.settlement_archive.through_day}</small>}
         {ltpMargin && column.key === 'margin' && value != null && <span className="block text-[10px] text-muted">LTP 占用</span>}
         {partialPosition && value != null && <sup aria-label="仅已定价持仓">*</sup>}
