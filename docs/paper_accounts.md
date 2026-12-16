@@ -43,3 +43,7 @@ Manager 不下发目标，而是按理论 TWAP／VWAP 模拟执行，只展示�
   界面主曲线标为"模拟净值（理论 TWAP/VWAP）"，账户类型显示为 "Paper · 国内期货模拟"。
 - 不做：柜台资金、结算、成本分析、执行快照和持仓回放；访问这些接口时返回"没有执行库"。
 - 执行设置只在 TOML 中配置，修改后需要重启 Manager，并重新计算全部历史。
+- 历史回填：`cn_futures_paper_backfill --config … --source <paper> --input batches.jsonl --actor <用户> [--execute]`，
+  只用于 Paper 账本。每行 `{"decision_us","trading_day","strategy_group"?,"strategies"}`，按决策时间严格递增；
+  多个策略组可以交错，未写组的行使用 `--group`。同一组每行都要带完整成员名单。账本不存在时按全部组初始化，
+  锚点默认是第一批前一分钟；写入的批次必须晚于账本里已有的全部事件，所以往前补历史要先备份并清空该账户账本。

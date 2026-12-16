@@ -21,10 +21,11 @@ struct Args {
     config: PathBuf,
     #[arg(long)]
     source: String,
-    /// The strategy group the batches belong to.
+    /// The strategy group of lines that name none.
     #[arg(long)]
-    group: String,
-    /// JSON lines: {"decision_us", "trading_day", "strategies": {member: {market: lots}}}.
+    group: Option<String>,
+    /// JSON lines: {"decision_us", "trading_day", "strategy_group"?, "strategies": {member: {market: lots}}}.
+    /// Lines of several groups interleave in decision order.
     #[arg(long)]
     input: PathBuf,
     /// Manager user recorded as the actor.
@@ -45,6 +46,8 @@ struct Args {
 struct Line {
     decision_us: i64,
     trading_day: String,
+    #[serde(default)]
+    strategy_group: Option<String>,
     strategies: netting::Strategies,
 }
 
@@ -58,7 +61,7 @@ async fn main() -> Result<()> {
         .find(|s| s.id == args.source && s.enabled)
         .context("unknown or disabled source")?;
     ensure!(source.is_paper(), "backfill is limited to paper sources");
-    let lines: Vec<Line> = std::fs::read_to_string(&args.input)?
+    let mut lines: Vec<Line> = std::fs::read_to_string(&args.input)?
         .lines()
         .filter(|line| !line.trim().is_empty())
         .map(serde_json::from_str)
@@ -71,11 +74,23 @@ async fn main() -> Result<()> {
             .all(|w| w[0].decision_us < w[1].decision_us),
         "backfill decisions must be strictly increasing"
     );
-    let members: BTreeSet<String> = lines[0].strategies.keys().cloned().collect();
-    ensure!(
-        lines.iter().all(|l| l.strategies.keys().eq(members.iter())),
-        "every batch must carry the same complete member roster"
-    );
+    let mut groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for line in &mut lines {
+        let group = line
+            .strategy_group
+            .clone()
+            .or_else(|| args.group.clone())
+            .context("a line names no strategy group and --group is absent")?;
+        let members: BTreeSet<String> = line.strategies.keys().cloned().collect();
+        let roster = groups
+            .entry(group.clone())
+            .or_insert_with(|| members.clone());
+        ensure!(
+            *roster == members,
+            "every batch of {group} must carry the same complete member roster"
+        );
+        line.strategy_group = Some(group);
+    }
     let start_us = args.start_us.unwrap_or(lines[0].decision_us - 60_000_000);
     ensure!(
         start_us < lines[0].decision_us,
@@ -83,21 +98,22 @@ async fn main() -> Result<()> {
     );
     for line in &lines {
         println!(
-            "{} trading_day={} {}",
+            "{} trading_day={} {} {}",
             chrono::DateTime::from_timestamp_micros(line.decision_us)
                 .context("decision time")?
                 .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
                 .format("%Y-%m-%d %H:%M:%S%:z"),
             line.trading_day,
+            line.strategy_group.as_deref().unwrap_or_default(),
             serde_json::to_string(&line.strategies)?
         );
     }
     if !args.execute {
         println!(
-            "dry run: {} batches for {} / {}; add --execute to write",
+            "dry run: {} batches for {} / {:?}; add --execute to write",
             lines.len(),
             args.source,
-            args.group
+            groups.keys().collect::<Vec<_>>()
         );
         return Ok(());
     }
@@ -112,7 +128,7 @@ async fn main() -> Result<()> {
             .context("unknown Manager actor")?;
     if store::load(&pool, &args.source).await?.is_none() {
         let request = Initialize {
-            strategy_groups: BTreeMap::from([(args.group.clone(), members.clone())]),
+            strategy_groups: groups.clone(),
             contracts: BTreeMap::new(),
             positions: BTreeMap::new(),
             note: args.note.clone(),
@@ -128,9 +144,10 @@ async fn main() -> Result<()> {
         let state = store::load(&pool, &args.source)
             .await?
             .context("paper ledger disappeared")?;
+        let group = line.strategy_group.context("group resolved above")?;
         let request = TargetBatch {
-            strategy_group: args.group.clone(),
-            batch_id: format!("{}-backfill-{}", args.group, line.decision_us),
+            batch_id: format!("{group}-backfill-{}", line.decision_us),
+            strategy_group: group,
             expected_revision: state.revision,
             decision_us: line.decision_us,
             trading_day: Some(line.trading_day),
