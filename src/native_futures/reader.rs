@@ -328,6 +328,11 @@ pub(super) fn with_db<T>(
     source: &Source,
     scan: impl FnOnce(&DB) -> Result<T>,
 ) -> Result<T> {
+    ensure!(
+        !source.is_paper(),
+        "paper account {} has no execution store; its NAV is simulated by Manager",
+        source.id
+    );
     let _guard = if source.sync.is_some() {
         Some(super::sync::replica_read_lock(&source.rocksdb_path)?)
     } else {

@@ -318,7 +318,8 @@ function AccountCard({
         </div>
         <div className="flex flex-wrap items-center justify-end gap-2">
           <Badge tone={account.venue === 'binance-coin-futures' ? 'warning' : 'brand'}>{executionMarketLabel(account.venue)}</Badge>
-          {account.venue === 'binance-futures' && <FundingStatusBadge value={account.funding} />}
+          {account.kind === 'paper' && <Badge tone="warning">Paper · 理论净值</Badge>}
+          {account.venue === 'binance-futures' && account.kind !== 'paper' && <FundingStatusBadge value={account.funding} />}
           {(account.unified_account || isUnifiedVenue(account.venue)) && (
             <Badge tone={account.unified_account ? 'brand' : 'neutral'}>统一账户</Badge>
           )}

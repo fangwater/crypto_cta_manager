@@ -290,6 +290,45 @@ impl Replay {
         Ok(())
     }
 
+    /// A paper account's Manager-simulated moves stand in for Exec's records.
+    pub(crate) fn use_paper_moves(
+        &mut self,
+        paper: Vec<crate::native_futures::paper::Move>,
+        start: i64,
+        end: i64,
+        symbols: &[String],
+    ) -> Result<()> {
+        ensure!(
+            self.anchor.store_id == crate::native_futures::paper::store_id(&self.anchor.source_id),
+            "paper moves require a paper attribution anchor"
+        );
+        ensure!(start >= self.anchor.snapshot_us, "所选起点早于策略归因快照");
+        let mut traded = BTreeMap::new();
+        let mut moves = Vec::with_capacity(paper.len());
+        for mv in paper.into_iter().filter(|mv| mv.at <= end) {
+            ensure!(
+                mv.at > self.anchor.snapshot_us && self.members.contains(&mv.strategy),
+                "paper move outside the registered roster"
+            );
+            traded.entry(mv.market.clone()).or_insert(mv.at);
+            if wanted(&mv.market, symbols) {
+                moves.push(Move {
+                    at: mv.at,
+                    market: mv.market,
+                    strategy: mv.strategy,
+                    lots: mv.lots,
+                    price: mv.price,
+                    fill: Some(mv.fill),
+                });
+            }
+        }
+        self.traded = traded;
+        let selected = select_markets(&self.available(end), symbols)?;
+        self.moves = moves;
+        self.positions.retain(|(_, key), _| selected.contains(key));
+        Ok(())
+    }
+
     pub(crate) fn fee_shares(&mut self) -> impl Iterator<Item = &mut Fill> {
         self.moves.iter_mut().filter_map(|m| m.fill.as_mut())
     }
@@ -791,6 +830,7 @@ mod tests {
             rocksdb_path: temp.into(),
             enabled: true,
             sync: None,
+            paper: None,
         };
         let request = netting::Initialize {
             strategy_groups: BTreeMap::from([(
@@ -1042,6 +1082,118 @@ mod tests {
         assert_eq!(result.strategies.len(), 1);
         assert_eq!(result.strategies[0].name, "alpha");
         assert_eq!(result.strategies[0].summary.nav_after_fees_cny, Some(-2.));
+    }
+
+    /// Paper accounts: Manager-simulated moves replace Exec records and
+    /// carry the configured fee rate for their offset.
+    #[test]
+    fn paper_moves_value_strategies_with_their_configured_fees() {
+        use crate::native_futures::paper;
+        let request = netting::Initialize {
+            strategy_groups: BTreeMap::from([(
+                "g".into(),
+                BTreeSet::from(["alpha".into(), "beta".into()]),
+            )]),
+            contracts: BTreeMap::new(),
+            positions: BTreeMap::new(),
+            note: "paper ledger".into(),
+        };
+        let mut anchor = paper::anchor("paper01", request.note.clone()).unwrap();
+        anchor.snapshot_us = BASE;
+        let portfolio = netting::Portfolio::initialize(
+            "paper01",
+            &request,
+            &netting::ExecLedger::new(),
+            anchor,
+        )
+        .unwrap();
+        let receipt = serde_json::to_value(&portfolio).unwrap();
+        let mut replay =
+            Replay::from_receipts(portfolio, vec![(0, "initialize".into(), Some(receipt))])
+                .unwrap();
+        let key = market_key(M).unwrap();
+        let fill = |side, lots: i64, at| Fill {
+            key_us: at,
+            source_id: "paper01".into(),
+            venue: key.0.clone(),
+            symbol: key.1.clone(),
+            trading_day: DAY.into(),
+            trade_id: format!("paper:{at}"),
+            side,
+            offset: Offset::Open,
+            lots,
+            price: 100.,
+            received_us: at,
+            commission_cny: None,
+            provisional_commission_cny: None,
+            archived_fee_rate: Some(reference::Fee {
+                per_lot: 2.,
+                notional_rate: 0.,
+            }),
+        };
+        let at = BASE + MINUTE_US;
+        let moves = vec![
+            paper::Move {
+                at,
+                market: key.clone(),
+                strategy: "alpha".into(),
+                lots: 2,
+                price: 100.,
+                fill: fill(Side::Buy, 2, at),
+            },
+            paper::Move {
+                at,
+                market: key.clone(),
+                strategy: "beta".into(),
+                lots: -1,
+                price: 100.,
+                fill: fill(Side::Sell, 1, at),
+            },
+        ];
+        let end = at + MINUTE_US;
+        replay
+            .use_paper_moves(moves.clone(), BASE, end, &[])
+            .unwrap();
+        let prices = BTreeMap::from([(
+            key.clone(),
+            MarketPrices {
+                multiplier: 10.,
+                closes: BTreeMap::from([(at, 100.), (end, 103.)]),
+                ..Default::default()
+            },
+        )]);
+        let available = replay.available(end);
+        let result = replay
+            .build(
+                &prices,
+                &BTreeMap::new(),
+                &available,
+                &available,
+                (BASE, end, end, 80, false, None),
+            )
+            .unwrap();
+        let strategy = |name: &str| {
+            result
+                .strategies
+                .iter()
+                .find(|row| row.name == name)
+                .unwrap()
+                .summary
+                .clone()
+        };
+        // alpha: +2 lots × 3 × 10 − 2 lots × 2 fee; beta: −1 × 3 × 10 − 2.
+        assert_eq!(strategy("alpha").nav_after_fees_cny, Some(56.));
+        assert_eq!(strategy("beta").nav_after_fees_cny, Some(-32.));
+        assert_eq!(
+            result.report.summary.as_ref().unwrap().nav_after_fees_cny,
+            Some(24.)
+        );
+        assert_eq!(result.report.fees.estimated_count, 2);
+
+        // An Exec-anchored ledger never accepts simulated moves.
+        let temp = tempfile::tempdir().unwrap();
+        let (_db, _source, mut exec) = fixture(temp.path(), |_| {});
+        assert!(exec.use_paper_moves(moves, BASE, end, &[]).is_err());
     }
 
     #[test]

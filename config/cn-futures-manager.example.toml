@@ -49,3 +49,23 @@ enabled = true
 # adapter = "ctp"
 # rocksdb_path = "/home/operator/ctp_live01/flow/persist_manager"
 # enabled = true
+
+# Paper account: no Exec, store, broker or plan reader. Manager simulates each
+# strategy independently at its group's theoretical TWAP/VWAP (1–60 trading
+# minutes) and prices fills with these open/close rates (per_lot CNY plus
+# notional_rate). Requires [market_data]. Initialize its netting ledger flat.
+# [[sources]]
+# id = "cn_paper01"
+# account = "国内模拟"
+# adapter = "paper"
+# [sources.paper]
+# execution = { model = "twap", minutes = 5 }
+# groups = { cn-01 = { model = "vwap", minutes = 15 } }
+# [sources.paper.fees]
+# open = { per_lot = 0.0, notional_rate = 0.0001 }
+# close_today = { per_lot = 0.0, notional_rate = 0.0001 }
+# close_yesterday = { per_lot = 0.0, notional_rate = 0.0001 }
+# [sources.paper.product_fees.rb]
+# open = { per_lot = 0.0, notional_rate = 0.0001 }
+# close_today = { per_lot = 0.0, notional_rate = 0.0001 }
+# close_yesterday = { per_lot = 0.0, notional_rate = 0.0001 }

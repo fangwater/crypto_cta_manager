@@ -112,6 +112,7 @@ async fn native_observation_preserves_permission_boundaries_and_never_submits_or
                 rocksdb_path: primary.clone(),
                 enabled: true,
                 sync: None,
+                paper: None,
             },
             Source {
                 id: "hidden".into(),
@@ -120,6 +121,7 @@ async fn native_observation_preserves_permission_boundaries_and_never_submits_or
                 rocksdb_path: tmp.path().join("hidden"),
                 enabled: true,
                 sync: None,
+                paper: None,
             },
         ],
     };

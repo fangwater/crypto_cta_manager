@@ -422,6 +422,7 @@ async fn native_nav_http_preserves_gross_anchor_permissions_fee_history_and_trad
             rocksdb_path: primary,
             enabled: true,
             sync: None,
+            paper: None,
         }],
     };
     web::register_sources(&pool, &config).await?;

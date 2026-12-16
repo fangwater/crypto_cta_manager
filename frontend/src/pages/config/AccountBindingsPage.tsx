@@ -73,7 +73,7 @@ export function AccountBindingsPage() {
   const [error, setError] = useState<string | null>(null)
 
   const publicAccounts = useMemo(() => (dashboard?.accounts ?? []).filter(a =>
-    a.enabled && a.access_level === 'configure' && (a.configurable || isNativeFuturesVenue(a.venue))
+    a.enabled && a.access_level === 'configure' && (a.configurable || a.kind === 'paper' || isNativeFuturesVenue(a.venue))
   ), [dashboard])
   const accounts = useMemo(() => publicAccounts.flatMap(a => a.execution_sources?.length ? a.execution_sources : [a]), [publicAccounts])
   const selectedPublicAccount = publicAccounts.find(a => a.source_id === sourceId || a.execution_sources?.some(leg => leg.source_id === sourceId))

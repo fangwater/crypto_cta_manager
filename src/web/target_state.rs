@@ -614,7 +614,8 @@ async fn dispatch(
     } = *context;
     let mut writes = Vec::new();
     for target in &prepared {
-        for binding in &target.bindings {
+        // Paper bindings stop at the archive below; they have no Exec Redis.
+        for binding in target.bindings.iter().filter(|b| !b.source.is_paper()) {
             let account = &binding.account;
             writes.push(StrategyWrite {
                 source: binding.source,
@@ -692,7 +693,16 @@ async fn dispatch(
         for binding in &target.bindings {
             let account = &binding.account;
             let key = (account.source_id.clone(), account.binding_name.clone());
-            if let Some(published) = confirmed.remove(&key) {
+            if binding.source.is_paper() {
+                // Archived above; theoretical NAV is the paper account's execution.
+                publishes.push(BindingPublishResult {
+                    source_id: key.0,
+                    binding_name: key.1,
+                    shares: account.shares,
+                    published: None,
+                    error: None,
+                });
+            } else if let Some(published) = confirmed.remove(&key) {
                 publishes.push(BindingPublishResult {
                     source_id: key.0,
                     binding_name: key.1,
@@ -1527,5 +1537,62 @@ mod tests {
         assert_eq!(messages[1].strategy.targets["BTCUSDT"].qty, 2.0);
         assert!(messages[2].published_accounts.is_empty());
         drop(stalled);
+    }
+
+    /// Paper bindings must archive like any account, yet never reach Redis,
+    /// Exec reload IPC or the exchange account-mode check.
+    #[tokio::test]
+    async fn paper_binding_archives_target_without_exec_delivery() {
+        let (_dir, mut state, source_id, _, _) = super::super::tests::timeline_test_state(90);
+        state.cache.write().await.loaded = None;
+        let (hub, receive) = ReloadNotifyHub::capture();
+        state.reload_notify = hub;
+        let source = &mut Arc::make_mut(&mut state.config).sources[0];
+        source.kind = crate::config::SourceKind::Paper;
+        source.exec_config_url = None;
+        source.exec_viz_url = None;
+        source.gateway_prefix = None;
+        // No startup mode verification exists, and none is needed for paper.
+        state.account_modes = Arc::new(account_mode::AccountModes::default());
+        let mut catalog = Catalog::default();
+        catalog.entries.insert("live".into(), entry("live", 0.0, 1));
+        catalog.orders.push(strategy_catalog::OrderStrategy {
+            strategy_name: "twap".into(),
+            order_parameters: Default::default(),
+            updated_at_us: 1,
+        });
+        catalog.bindings.push(strategy_catalog::AccountBinding {
+            source_id: source_id.clone(),
+            binding_name: "live".into(),
+            position_strategy_name: "live".into(),
+            order_strategy_name: "twap".into(),
+            shares: 2.0,
+            updated_at_us: 1,
+        });
+        catalog.fees.insert(source_id.clone(), 0.0001.into());
+        state
+            .targets
+            .install(catalog, &state.position_archive)
+            .unwrap();
+        let writer = spawn_store(&state, Store::RocksDb);
+        let response = send(&state, "live", 1.5, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["publishes"][0]["source_id"], source_id.as_str());
+        assert!(body["publishes"][0]["published"].is_null());
+        assert!(body["publishes"][0]["error"].is_null());
+        assert!(receive().is_none());
+        tokio::time::timeout(Duration::from_secs(2), state.targets.drain_archive())
+            .await
+            .unwrap();
+        writer.abort();
+        let messages = state.position_archive.scan_from(0).unwrap();
+        let last = messages.last().unwrap();
+        assert_eq!(last.published_accounts[0].source_id, source_id);
+        assert_eq!(last.published_accounts[0].shares, 2.0);
+        assert_eq!(last.strategy.targets["BTCUSDT"].qty, 1.5);
     }
 }

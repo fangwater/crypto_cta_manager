@@ -1898,6 +1898,7 @@ pub(crate) mod tests {
             account: "trade01".to_string(),
             alias: None,
             venue: "binance-futures".to_string(),
+            kind: Default::default(),
             rocksdb_path: "/tmp/orders".into(),
             enabled: true,
             monitor_enabled: true,

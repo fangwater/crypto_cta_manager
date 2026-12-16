@@ -4550,6 +4550,7 @@ mod tests {
             account: id.to_string(),
             alias: None,
             venue: "multi-venue".to_string(),
+            kind: Default::default(),
             rocksdb_path: PathBuf::from(format!("/tmp/{id}/persist_manager")),
             enabled: true,
             monitor_enabled: true,
@@ -5044,6 +5045,7 @@ mod tests {
 
     pub(super) fn source_at(id: &str, path: &std::path::Path, fee_rate: f64) -> SourceConfig {
         SourceConfig {
+            kind: Default::default(),
             rocksdb_path: path.to_path_buf(),
             ..source(id, Some(fee_rate))
         }
@@ -8005,6 +8007,7 @@ mod tests {
         }
 
         let source = SourceConfig {
+            kind: Default::default(),
             rocksdb_path: temp.path().to_path_buf(),
             ..source("trade01", Some(0.001))
         };

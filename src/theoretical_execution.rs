@@ -16,6 +16,11 @@ pub enum ExecutionModel {
 
 impl ExecutionModel {
     pub fn for_source(source: &SourceConfig) -> Result<Self> {
+        // Paper accounts have no Exec backend; they execute at the
+        // theoretical 3-minute VWAP/TWAP pair.
+        if source.is_paper() {
+            return Ok(Self::Vwap3m);
+        }
         let values = crate::market_rules::source_values(source)?;
         Ok(
             match crate::market_rules::execution_backend(&source.venue, &values)? {
@@ -106,22 +111,29 @@ pub fn select_reference(models: &mut ExecutionModels, reference: ExecutionModel)
 
 pub fn references(config: &AppConfig, sources: &[String]) -> Result<Vec<ExecutionModel>> {
     let models = resolve_models(config, sources)?;
-    Ok(references_for_models(&models))
+    Ok(references_for_models(config, &models))
 }
 
-pub(crate) fn references_for_models(models: &ExecutionModels) -> Vec<ExecutionModel> {
-    if models
-        .values()
-        .any(|model| *model == ExecutionModel::Vwap3m)
-    {
-        vec![
-            ExecutionModel::Vwap3m,
-            ExecutionModel::Twap3m,
-            ExecutionModel::InstantTaker,
-        ]
-    } else {
-        vec![ExecutionModel::Twap5m]
+pub(crate) fn references_for_models(
+    config: &AppConfig,
+    models: &ExecutionModels,
+) -> Vec<ExecutionModel> {
+    let mut three_minute = models
+        .iter()
+        .filter(|(_, model)| **model == ExecutionModel::Vwap3m)
+        .map(|(id, _)| id)
+        .peekable();
+    if three_minute.peek().is_none() {
+        return vec![ExecutionModel::Twap5m];
     }
+    let mut references = vec![ExecutionModel::Vwap3m, ExecutionModel::Twap3m];
+    // Paper accounts are limited to theoretical TWAP/VWAP; the instant taker
+    // reference remains for live RapidX sources only.
+    let paper = |id: &String| config.sources.iter().any(|s| &s.id == id && s.is_paper());
+    if three_minute.any(|id| !paper(id)) {
+        references.push(ExecutionModel::InstantTaker);
+    }
+    references
 }
 
 pub fn resolve_models(config: &AppConfig, sources: &[String]) -> Result<ExecutionModels> {
@@ -199,6 +211,44 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ExecutionModel::Vwap3m).unwrap(),
             "\"vwap3m\""
+        );
+    }
+
+    #[test]
+    fn paper_sources_use_only_theoretical_twap_and_vwap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config: AppConfig =
+            toml::from_str(include_str!("../config/cta-manager.example.toml")).unwrap();
+        let mut paper = config.sources[0].clone();
+        paper.id = "paper01".into();
+        paper.kind = crate::config::SourceKind::Paper;
+        paper.env_path = None;
+        paper.rocksdb_path = "/dev/null/cta-paper/paper01".into();
+        assert_eq!(
+            ExecutionModel::for_source(&paper).unwrap(),
+            ExecutionModel::Vwap3m
+        );
+        let mut rapidx = config.sources[0].clone();
+        rapidx.id = "rapidx01".into();
+        rapidx.env_path = Some(dir.path().join("rapidx.env"));
+        std::fs::write(
+            rapidx.env_path.as_ref().unwrap(),
+            "TRADE_ENGINE_EXEC_BACKEND='rapidx'\n",
+        )
+        .unwrap();
+        config.sources = vec![paper, rapidx];
+        assert_eq!(
+            references(&config, &["paper01".into()]).unwrap(),
+            [ExecutionModel::Vwap3m, ExecutionModel::Twap3m]
+        );
+        // A live RapidX source in the same scope keeps its instant taker reference.
+        assert_eq!(
+            references(&config, &[]).unwrap(),
+            [
+                ExecutionModel::Vwap3m,
+                ExecutionModel::Twap3m,
+                ExecutionModel::InstantTaker
+            ]
         );
     }
 }

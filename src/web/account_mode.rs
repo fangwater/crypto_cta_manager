@@ -84,7 +84,8 @@ impl AccountModes {
         source: &SourceConfig,
         targets: &BTreeMap<String, TargetPosition>,
     ) -> std::result::Result<(), PublishFailure> {
-        if !targets_require_trading_account_mode(targets) {
+        // A paper account has no exchange account whose mode could matter.
+        if source.is_paper() || !targets_require_trading_account_mode(targets) {
             return Ok(());
         }
         let required = required_trading_account_mode(&source.venue);

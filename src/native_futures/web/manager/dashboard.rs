@@ -183,6 +183,15 @@ pub(in super::super) fn start_observing(service: &Service) {
         .build()
         .expect("native funds HTTP client");
     for (id, updates) in &service.overview.0 {
+        if super::super::netting::is_paper(service, id) {
+            // No execution store, broker funds or holdings replay to observe.
+            updates.send_replace(Sample {
+                collection: Some("live"),
+                collection_reason: Some("模拟账户：净值由 Manager 按策略组理论 TWAP/VWAP 模拟"),
+                ..Default::default()
+            });
+            continue;
+        }
         let service = service.clone();
         let id = id.clone();
         let updates = updates.clone();
@@ -946,6 +955,14 @@ pub(super) async fn dashboard(
         let saved = saved_equity(&s, id).await;
         let funds = current_funds(&sample, &saved, now);
         let portfolio = crate::native_futures::netting::store::load(&s.pool, id).await?;
+        let paper = source.is_paper();
+        // A paper account's NAV starts at its strategy ledger.
+        let first_anchor_us = first_anchor_us.or_else(|| {
+            portfolio
+                .as_ref()
+                .filter(|_| paper)
+                .map(|p| p.anchor.snapshot_us)
+        });
         let strategy_anchor = portfolio
             .filter(|p| p.targets.keys().all(|name| scope.can_view(name)))
             .map(|p| p.anchor.snapshot_us);
@@ -980,6 +997,7 @@ pub(super) async fn dashboard(
         // domestic allocator uses its own native execution plan interface.
         accounts.push(json!({
             "source_id": id, "account": account, "venue": source.adapter, "enabled": true,
+            "kind": if paper { "paper" } else { "exec" },
             "gateway_prefix": null, "configurable": false, "target_proxy_enabled": false,
             "execution_monitor_url": s.config.execution_monitor_urls.get(id),
             "access_level": if can_configure { "configure" } else { "view" },

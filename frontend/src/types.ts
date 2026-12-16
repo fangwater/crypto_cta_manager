@@ -105,6 +105,8 @@ export interface DashboardAccount extends SourceSyncState {
   account: string
   venue: string
   enabled: boolean
+  /** `paper`: Manager-only account; targets are archived, NAV is theoretical only. */
+  kind?: 'exec' | 'paper'
   gateway_prefix: string | null
   execution_monitor_url?: string | null
   configurable: boolean

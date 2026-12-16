@@ -34,6 +34,14 @@ pub(super) async fn nav_monitor(
     get_source(&s, &access, &query.source_id)?;
     let id = &query.source_id;
     let now = crate::native_futures::now_us() / 1000;
+    if super::super::netting::is_paper(&s, id) {
+        return body(json!({
+            "source_id": id, "generated_at_ms": now, "interval_hours": 4,
+            "valuation": "paper_simulated_twap_vwap_completed_minute_close",
+            "funding": "not_applicable", "complete": false, "loading": false,
+            "unavailable_reason": "模拟账户没有柜台净值；请在净值页查看模拟净值", "points": [],
+        }));
+    }
     let sample = s.overview.sample(id);
     let anchor = nav::store::first(&s.pool, id).await?;
     let start = anchor
@@ -108,6 +116,9 @@ pub(super) async fn account(
     if view == View::Strategies {
         return Err(unavailable("请通过分策略 PnL 查看可核验的策略归因"));
     }
+    if super::super::netting::is_paper(&s, id) {
+        return paper_view(&s, &user, id, query, view, false).await;
+    }
     account_view(&s, &user, id, query, view).await
 }
 
@@ -120,6 +131,9 @@ pub(super) async fn strategy(
     let sources = selected(&s, &access, query.source_ids.as_deref())?;
     let id = only_source(&sources)?;
     let view = query.view.unwrap_or_default();
+    if super::super::netting::is_paper(&s, id) {
+        return paper_view(&s, &user, id, query, view, true).await;
+    }
     let Some(ledger) = crate::native_futures::netting::store::load(&s.pool, id).await? else {
         return Err(unavailable("该账户尚无原生策略归因起始快照"));
     };
@@ -221,6 +235,107 @@ pub(super) async fn strategy(
         vec![]
     };
     project(result.report, result.strategies, references, end, view)
+}
+
+/// A paper account's account and strategy NAV: Manager-simulated moves of
+/// every strategy replace Exec's records. There are no reference curves, since
+/// the simulation already is the theoretical execution.
+async fn paper_view(
+    s: &Service,
+    user: &AuthUser,
+    id: &str,
+    mut query: TimelineQuery,
+    view: View,
+    strategies: bool,
+) -> Result<Response, ApiError> {
+    use crate::native_futures::paper;
+    let Some(ledger) = crate::native_futures::netting::store::load(&s.pool, id).await? else {
+        return Err(unavailable("模拟账户尚未初始化策略账本"));
+    };
+    if !can_view_targets(s, user, &ledger).await? {
+        return Err(forbidden());
+    }
+    let settings = s
+        .config
+        .sources
+        .iter()
+        .find(|source| source.id == id)
+        .and_then(|source| source.paper.clone())
+        .ok_or_else(forbidden)?;
+    let anchor_us = ledger.anchor.snapshot_us;
+    query.restrict_to_baseline(anchor_us)?;
+    let symbols = query.symbols();
+    let window = query.nav_window(Some(anchor_us))?;
+    let (start, end, max_points) = window.window()?;
+    if end - start > nav::MAX_WINDOW_US {
+        return Err(unavailable("当前分钟行情计价仅支持最长 31 天的区间"));
+    }
+    let now = crate::native_futures::now_us();
+    let end = end.min(now);
+    let events = paper::load_events(&s.pool, id, ledger.revision, end).await?;
+    let groups = paper::strategy_groups(&ledger, &events);
+    let markets = paper::markets(&events).map_err(bad)?;
+    let prices = paper::prices(s.market_data.as_deref(), &markets, anchor_us, end)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                source_id = id,
+                ?error,
+                "paper execution minute prices unavailable"
+            );
+            unavailable("无法读取模拟成交所需的合约分钟行情，请检查行情服务")
+        })?;
+    let covered = nav::service::covered_end(&prices, end);
+    let moves = paper::simulate(id, &settings, &groups, &events, &prices, covered)
+        .map_err(|error| unavailable(format!("模拟成交不可用：{error:#}")))?;
+    let mut replay = nav::attribution::Replay::load(&s.pool, ledger)
+        .await
+        .map_err(|error| {
+            tracing::warn!(source_id=id,error=?error,"paper strategy ledger history unavailable");
+            unavailable("模拟账户的策略账本历史不完整")
+        })?;
+    replay
+        .use_paper_moves(moves, start, covered, &symbols)
+        .map_err(|error| unavailable(error.to_string()))?;
+    let (prices, effective_end) = replay
+        .price_window(s.market_data.as_deref(), start, covered)
+        .await
+        .map_err(|error| {
+            tracing::warn!(source_id = id, ?error, "paper NAV minute query unavailable");
+            unavailable("无法读取模拟持仓的分钟行情，请检查行情服务")
+        })?;
+    if effective_end < start {
+        return Ok((StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+            "code": "nav_pricing_unavailable", "error": "分钟行情尚未覆盖所选起点，正在等待已完成分钟",
+            "loading": true, "available_from_us": anchor_us, "covered_through_us": effective_end,
+        }))).into_response());
+    }
+    let mut result = replay
+        .timeline(
+            prices,
+            None,
+            nav::service::Query {
+                start_us: start,
+                end_us: effective_end,
+                through_us: effective_end,
+                max_points,
+                symbols: &symbols,
+                symbol_curves: view == View::Symbols,
+                interval_us: Some(BROWSER_STEP_US),
+            },
+        )
+        .await
+        .map_err(|error| {
+            tracing::warn!(source_id=id,error=?error,"paper NAV valuation unavailable");
+            unavailable("模拟持仓的已完成分钟行情覆盖不足；无法形成完整净值曲线")
+        })?;
+    result.report.valuation = "paper_simulated_twap_vwap_completed_minute_close";
+    let strategy_rows = if strategies {
+        result.strategies
+    } else {
+        vec![]
+    };
+    project(result.report, strategy_rows, vec![], end, view)
 }
 
 async fn can_view_targets(

@@ -591,11 +591,16 @@ function NavPage() {
   const settlement = native && selectedSymbols === null ? timeline?.report.settlement : null
   const account = dashboard?.accounts?.find(item => item.source_id === scope)
   const strategyChart = chartMode === 'strategies' || chartMode === 'strategyFunding'
+  // Paper accounts never trade: their NAV is theoretical TWAP/VWAP execution.
+  const paper = account?.kind === 'paper'
   const fundingLabel = (key: NavSeriesKey) => {
-    const label = navSeriesLabel(key, referenceForSeries(key, timeline?.theoretical)?.execution_model, native)
+    const label = navSeriesLabel(key, referenceForSeries(key, timeline?.theoretical)?.execution_model, native, paper)
     return usesEstimatedFunding ? label.replace('Funding', '估算 Funding').replace('funding', '估算 funding') : label
   }
   const availableSeries = (key: NavSeriesKey) => {
+    // Crypto paper: only theoretical curves. Domestic paper: the account curve
+    // itself is the simulation, labelled as such.
+    if (paper && !native && !key.startsWith('theoretical_')) return false
     if (key === 'interest_cny' || key === 'fee_rebate_cny') {
       return pnlMode === 'account' && Boolean(settlement?.days.length)
     }
@@ -612,7 +617,10 @@ function NavPage() {
       ? seriesOptions
       : seriesOptions.filter((key) => !key.startsWith('theoretical_'))
   ).filter(availableSeries)
-  const portfolioVisibleSeries = visibleSeries.filter((key) => portfolioSeriesOptions.includes(key))
+  const selectedPortfolioSeries = visibleSeries.filter((key) => portfolioSeriesOptions.includes(key))
+  const portfolioVisibleSeries = paper && selectedPortfolioSeries.length === 0
+    ? portfolioSeriesOptions
+    : selectedPortfolioSeries
   const chartComparisonEndUs = timeline && chartMode === 'portfolio' && !noSymbolsSelected
     ? portfolioComparisonEndUs(timeline.report.points, portfolioVisibleSeries, timeline.theoretical)
     : null
@@ -1080,6 +1088,7 @@ function NavPage() {
                   mode={chartMode}
                   feeMode={feeMode}
                   native={native}
+                  paper={paper}
                   tradingSegments={native ? timeline.report.trading_segments_ms : undefined}
                 />
               )}
@@ -1442,7 +1451,7 @@ function NavPage() {
               return (
               <div className="source-row" key={source.source_id}>
                 <div className="source-identity">
-                  <span className="venue-mark">{source.configured_venue === 'ctp' ? 'CTP' : source.configured_venue === 'yida' ? 'YD' : okx ? 'O' : 'B'}</span>
+                  <span className="venue-mark">{source.configured_venue === 'ctp' ? 'CTP' : source.configured_venue === 'yida' ? 'YD' : source.configured_venue === 'paper' ? 'PP' : okx ? 'O' : 'B'}</span>
                   <div>
                     <strong>
                       {source.account}

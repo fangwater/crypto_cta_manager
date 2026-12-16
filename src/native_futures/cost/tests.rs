@@ -278,6 +278,7 @@ fn atomic_maintenance_preserves_revisions_requires_explicit_replace_and_rejects_
         rocksdb_path: temp.path().join("exec"),
         enabled: true,
         sync: None,
+        paper: None,
     }];
     let mut p = pack();
     let old = reference::install(&config, &p, false).unwrap();

@@ -95,6 +95,27 @@ async fn save(
     request: &impl Serialize,
     receipt: &impl Serialize,
 ) -> Result<()> {
+    save_at(
+        tx,
+        state,
+        metadata,
+        request,
+        receipt,
+        super::super::now_us(),
+    )
+    .await
+}
+
+/// Records an event received at `received_us`; only paper backfill passes a
+/// past time, since Manager's receive time is what the paper simulator replays.
+async fn save_at(
+    tx: &mut Transaction<'_, Postgres>,
+    state: &Portfolio,
+    metadata: EventMeta<'_>,
+    request: &impl Serialize,
+    receipt: &impl Serialize,
+    received_us: i64,
+) -> Result<()> {
     let EventMeta {
         id,
         kind,
@@ -112,7 +133,7 @@ async fn save(
     .await?;
     sqlx::query("INSERT INTO cta_native_netting_events(source_id,event_id,revision,kind,fingerprint,batch_id,factual_identity,request,receipt,actor_user_id,received_at_us) VALUES($1,$2,$3,$4,$5,$6,NULL,$7,$8,$9,$10)")
         .bind(&state.source_id).bind(id).bind(state.revision).bind(kind).bind(hash).bind(batch)
-        .bind(serde_json::to_value(request)?).bind(serde_json::to_value(receipt)?).bind(user_id).bind(super::super::now_us()).execute(&mut **tx).await?;
+        .bind(serde_json::to_value(request)?).bind(serde_json::to_value(receipt)?).bind(user_id).bind(received_us).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -321,6 +342,59 @@ pub async fn batch(
         },
         request,
         &receipt,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(serde_json::to_value(receipt)?)
+}
+
+/// Paper accounts only: records a historical target batch as if Manager had
+/// received it at its decision time. No Exec exists behind a paper ledger, so a
+/// backdated target can only change the simulated NAV, never an order. Batches
+/// must still arrive in decision order after the paper anchor.
+pub async fn paper_backfill_batch(
+    pool: &PgPool,
+    source: &str,
+    request: &TargetBatch,
+    user_id: i64,
+) -> Result<serde_json::Value> {
+    valid_id(&request.batch_id)?;
+    let hash = fingerprint(request)?;
+    let id = format!("batch:{}", request.batch_id);
+    let mut tx = pool.begin().await?;
+    let state = locked(&mut tx, source).await?;
+    ensure!(
+        state.anchor.store_id == crate::native_futures::paper::store_id(source),
+        "backfill is limited to paper ledgers"
+    );
+    if let Some(previous) = existing(&mut tx, source, &id, &hash).await? {
+        return Ok(previous);
+    }
+    let latest: Option<i64> = sqlx::query_scalar(
+        "SELECT max(received_at_us) FROM cta_native_netting_events WHERE source_id=$1 AND kind<>'initialize'",
+    )
+    .bind(source)
+    .fetch_one(&mut *tx)
+    .await?;
+    require(
+        latest.is_none_or(|at| at < request.decision_us),
+        "backfilled batches must follow every recorded event",
+    )?;
+    let (next, receipt) = state.batch(request, request.decision_us)?;
+    catalog(&mut tx, &next).await?;
+    save_at(
+        &mut tx,
+        &next,
+        EventMeta {
+            id: &id,
+            kind: "target_batch",
+            hash: &hash,
+            batch: Some(&request.batch_id),
+            user_id,
+        },
+        request,
+        &receipt,
+        request.decision_us,
     )
     .await?;
     tx.commit().await?;
