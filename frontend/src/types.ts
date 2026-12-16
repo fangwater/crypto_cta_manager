@@ -735,7 +735,7 @@ export interface HealthResponse {
 
 export type FeeMode = 'after' | 'before'
 export type ChartMode = 'nav' | 'exposure'
-export type TimelineChartMode = 'portfolio' | 'symbols' | 'strategies' | 'strategyFunding'
+export type TimelineChartMode = 'portfolio' | 'symbols' | 'sectors' | 'strategies' | 'strategyFunding'
 export type ActualNavSeriesKey =
   | 'nav_change_before_fee_quote'
   | 'nav_change_after_fee_quote'

@@ -775,7 +775,7 @@ async fn nav_report(s: &Service, id: &str, query: NavQuery) -> Result<nav::Repor
 
 struct BrowserNav<'a> {
     symbols: &'a [String],
-    symbol_curves: bool,
+    curves: nav::Curves,
     interval_us: i64,
 }
 
@@ -881,7 +881,7 @@ async fn account_nav_report(
             ));
         }
     };
-    let (end, symbols, symbol_curves, interval_us) = if let Some(browser) = browser {
+    let (end, symbols, curves, interval_us) = if let Some(browser) = browser {
         // The browser normally asks for wall-clock now. Return the exact
         // evidenced cut as the effective end. Never move the requested start.
         let effective_end = end.min(through);
@@ -899,11 +899,11 @@ async fn account_nav_report(
         (
             effective_end,
             browser.symbols,
-            browser.symbol_curves,
+            browser.curves,
             Some(browser.interval_us),
         )
     } else {
-        (end, &[][..], false, None)
+        (end, &[][..], nav::Curves::None, None)
     };
     let replay_anchor = if let Some(history) = s.account_history(&anchor) {
         history.replay(&anchor, &mut fills, start, end)?
@@ -949,7 +949,7 @@ async fn account_nav_report(
             through_us: through,
             max_points,
             symbols,
-            symbol_curves,
+            curves,
             interval_us,
         },
     )

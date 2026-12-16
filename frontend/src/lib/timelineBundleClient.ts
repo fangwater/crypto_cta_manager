@@ -12,7 +12,7 @@ interface Query {
   symbols?: string[]
   maxPoints?: number
   includeTheoretical?: boolean
-  view?: 'portfolio' | 'symbols' | 'strategies'
+  view?: 'portfolio' | 'symbols' | 'sectors' | 'strategies'
   signal?: AbortSignal
 }
 type ApiErrorClass = new (message: string, status: number, pricing?: PricingState, historyLoading?: boolean) => Error

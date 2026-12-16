@@ -34,6 +34,8 @@ pub(crate) enum View {
     #[default]
     Portfolio,
     Symbols,
+    /// Domestic futures: contracts summed by sector.
+    Sectors,
     Strategies,
     Theoretical,
 }

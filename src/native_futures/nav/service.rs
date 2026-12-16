@@ -56,7 +56,7 @@ pub(crate) struct Query<'a> {
     pub through_us: i64,
     pub max_points: usize,
     pub symbols: &'a [String],
-    pub symbol_curves: bool,
+    pub curves: super::Curves,
     pub interval_us: Option<i64>,
 }
 
@@ -73,7 +73,7 @@ pub(crate) async fn timeline(
         through_us,
         max_points,
         symbols,
-        symbol_curves,
+        curves,
         interval_us,
     } = query;
     let unavailable = |reason: &str| {
@@ -139,7 +139,7 @@ pub(crate) async fn timeline(
             end_us,
             source_through_us: through_us,
             max_points,
-        }, &symbols, symbol_curves, interval_us)).await?
+        }, &symbols, curves, interval_us)).await?
     }.await;
     match assemble {
         Ok(report) => report,

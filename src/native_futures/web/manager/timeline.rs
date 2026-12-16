@@ -79,7 +79,7 @@ pub(super) async fn nav_monitor(
                 },
                 Some(BrowserNav {
                     symbols: &[],
-                    symbol_curves: false,
+                    curves: nav::Curves::None,
                     interval_us: MONITOR_STEP_US,
                 }),
             )
@@ -217,7 +217,7 @@ pub(super) async fn strategy(
                 through_us: through,
                 max_points,
                 symbols: &symbols,
-                symbol_curves: view == View::Symbols,
+                curves: curves_of(view),
                 interval_us: Some(BROWSER_STEP_US),
             },
         )
@@ -320,7 +320,7 @@ async fn paper_view(
                 through_us: effective_end,
                 max_points,
                 symbols: &symbols,
-                symbol_curves: view == View::Symbols,
+                curves: curves_of(view),
                 interval_us: Some(BROWSER_STEP_US),
             },
         )
@@ -424,7 +424,7 @@ async fn account_view(
         window,
         Some(BrowserNav {
             symbols: &symbols,
-            symbol_curves: view == View::Symbols,
+            curves: curves_of(view),
             interval_us: BROWSER_STEP_US,
         }),
     )
@@ -567,6 +567,15 @@ fn curve(kind: CurveKind, key: String, points: &[nav::Point]) -> Result<ActualCu
     Ok((kind, key, points))
 }
 
+/// The per-key curves a view samples.
+fn curves_of(view: View) -> nav::Curves {
+    match view {
+        View::Symbols => nav::Curves::Markets,
+        View::Sectors => nav::Curves::Sectors,
+        View::Portfolio | View::Strategies | View::Theoretical => nav::Curves::None,
+    }
+}
+
 fn project(
     report: nav::Report,
     strategy: Vec<nav::attribution::StrategySummary>,
@@ -583,6 +592,14 @@ fn project(
         .as_ref()
         .ok_or_else(|| unavailable(report.reason.as_deref().unwrap_or("暂无可计价的账户净值")))?;
     let mut curves = vec![curve(CurveKind::Portfolio, String::new(), &report.points)?];
+    // Sector curves travel as symbol curves named by their sector.
+    for sector in &report.sectors {
+        curves.push(curve(
+            CurveKind::Symbol,
+            sector.name.to_owned(),
+            &sector.points,
+        )?);
+    }
     let mut markets = Vec::with_capacity(report.markets.len());
     for market in &report.markets {
         let name = format!("{}:{}", market.venue, market.symbol);

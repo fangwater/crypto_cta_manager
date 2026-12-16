@@ -423,7 +423,7 @@ impl Replay {
             end_us,
             through_us,
             max_points,
-            symbol_curves,
+            curves,
             interval_us,
             ..
         } = query;
@@ -438,7 +438,7 @@ impl Replay {
                     end_us,
                     through_us,
                     max_points,
-                    symbol_curves,
+                    curves,
                     interval_us,
                 ),
             )
@@ -506,6 +506,8 @@ struct WindowFees {
     portfolio: Fees,
     markets: BTreeMap<Market, Fees>,
     strategies: BTreeMap<String, Fees>,
+    /// Only the sectors with a curve.
+    sectors: BTreeMap<&'static str, Fees>,
 }
 
 fn apply(
@@ -539,6 +541,11 @@ fn apply(
         .entry(mv.strategy.clone())
         .or_default()
         .add(volume, fill.commission_cny, estimated, rate)?;
+    for name in super::sectors::of(&mv.market.1) {
+        if let Some(sector) = window.sectors.get_mut(name) {
+            sector.add(volume, fill.commission_cny, estimated, rate)?;
+        }
+    }
     position.apply(
         mv.lots,
         mv.price,
@@ -551,6 +558,9 @@ struct WindowCurves {
     portfolio: Sampler,
     markets: BTreeMap<Market, Sampler>,
     strategies: BTreeMap<String, Sampler>,
+    /// Sector curves and each selected contract's sectors.
+    sectors: BTreeMap<&'static str, Sampler>,
+    sector_keys: BTreeMap<Market, Vec<&'static str>>,
 }
 
 impl WindowCurves {
@@ -589,6 +599,28 @@ impl WindowCurves {
                 max,
             );
         }
+        // Sectors sum their contracts at this valuation, before sampling.
+        let keys = &self.sector_keys;
+        let sum = |markets: &BTreeMap<Market, Amounts>, name: &str| {
+            keys.iter()
+                .filter(|(_, names)| names.contains(&name))
+                .filter_map(|(key, _)| markets.get(key))
+                .fold(Amounts::default(), |mut total, value| {
+                    total += *value;
+                    total
+                })
+        };
+        for (name, curve) in &mut self.sectors {
+            curve.add(
+                point(
+                    at,
+                    sum(&frame.markets, name),
+                    sum(&baseline.markets, name),
+                    fees.sectors.get(name).unwrap_or(&no_fees),
+                )?,
+                max,
+            );
+        }
         Ok(())
     }
 }
@@ -617,12 +649,12 @@ impl Replay {
         rates: &BTreeMap<Market, Vec<AccountRates>>,
         available: &BTreeSet<Market>,
         selected: &BTreeSet<Market>,
-        (start, end, through, max_points, symbol_curves, interval_us): (
+        (start, end, through, max_points, curves, interval_us): (
             i64,
             i64,
             i64,
             usize,
-            bool,
+            super::Curves,
             Option<i64>,
         ),
     ) -> Result<StrategyReport> {
@@ -668,12 +700,27 @@ impl Replay {
             .count()
             + usize::from(start < end);
         let sampler = || Sampler::new(tick_count, max_points);
-        let mut fees = WindowFees::default();
+        let sector_keys: BTreeMap<Market, Vec<&'static str>> = selected
+            .iter()
+            .filter(|_| curves == super::Curves::Sectors)
+            .map(|key| (key.clone(), super::sectors::of(&key.1)))
+            .collect();
+        let sector_names: BTreeSet<&'static str> =
+            sector_keys.values().flatten().copied().collect();
+        let mut fees = WindowFees {
+            sectors: sector_names
+                .iter()
+                .map(|name| (*name, Fees::default()))
+                .collect(),
+            ..WindowFees::default()
+        };
         let mut curves = WindowCurves {
             portfolio: sampler(),
+            sectors: sector_names.iter().map(|name| (*name, sampler())).collect(),
+            sector_keys,
             markets: selected
                 .iter()
-                .filter(|_| symbol_curves)
+                .filter(|_| curves == super::Curves::Markets)
                 .map(|key| (key.clone(), sampler()))
                 .collect(),
             strategies: activity
@@ -759,6 +806,12 @@ impl Replay {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let sectors = super::sectors::names()
+            .filter_map(|name| {
+                let points = curves.sectors.remove(name)?.points;
+                Some(super::SectorCurve { name, points })
+            })
+            .collect();
         let reason = (fees.portfolio.missing_count != 0)
             .then(|| "部分归因成交缺少可验证的 CNY 手续费依据".into());
         let points = curves.portfolio.points;
@@ -777,6 +830,7 @@ impl Replay {
                 fees: fees.portfolio,
                 summary: Some(final_summary),
                 markets: market_summaries,
+                sectors,
                 sampled: points.len() < tick_count,
                 points,
                 available_symbols: available.iter().map(market_name).collect(),
@@ -1071,7 +1125,7 @@ mod tests {
                 &BTreeMap::new(),
                 &available,
                 &available,
-                (BASE, end, requested, 80, true, None),
+                (BASE, end, requested, 80, super::Curves::Markets, None),
             )
             .unwrap();
         assert_eq!(result.report.end_us, cut);
@@ -1112,11 +1166,12 @@ mod tests {
             Replay::from_receipts(portfolio, vec![(0, "initialize".into(), Some(receipt))])
                 .unwrap();
         let key = market_key(M).unwrap();
-        let fill = |side, lots: i64, at| Fill {
+        let rebar = market_key("SHFE:rb2705").unwrap();
+        let fill = |market: &Market, side, lots: i64, at| Fill {
             key_us: at,
             source_id: "paper01".into(),
-            venue: key.0.clone(),
-            symbol: key.1.clone(),
+            venue: market.0.clone(),
+            symbol: market.1.clone(),
             trading_day: DAY.into(),
             trade_id: format!("paper:{at}"),
             side,
@@ -1139,7 +1194,7 @@ mod tests {
                 strategy: "alpha".into(),
                 lots: 2,
                 price: 100.,
-                fill: fill(Side::Buy, 2, at),
+                fill: fill(&key, Side::Buy, 2, at),
             },
             paper::Move {
                 at,
@@ -1147,21 +1202,39 @@ mod tests {
                 strategy: "beta".into(),
                 lots: -1,
                 price: 100.,
-                fill: fill(Side::Sell, 1, at),
+                fill: fill(&key, Side::Sell, 1, at),
+            },
+            paper::Move {
+                at,
+                market: rebar.clone(),
+                strategy: "alpha".into(),
+                lots: -1,
+                price: 100.,
+                fill: fill(&rebar, Side::Sell, 1, at),
             },
         ];
         let end = at + MINUTE_US;
         replay
             .use_paper_moves(moves.clone(), BASE, end, &[])
             .unwrap();
-        let prices = BTreeMap::from([(
-            key.clone(),
-            MarketPrices {
-                multiplier: 10.,
-                closes: BTreeMap::from([(at, 100.), (end, 103.)]),
-                ..Default::default()
-            },
-        )]);
+        let prices = BTreeMap::from([
+            (
+                key.clone(),
+                MarketPrices {
+                    multiplier: 10.,
+                    closes: BTreeMap::from([(at, 100.), (end, 103.)]),
+                    ..Default::default()
+                },
+            ),
+            (
+                rebar.clone(),
+                MarketPrices {
+                    multiplier: 10.,
+                    closes: BTreeMap::from([(at, 100.), (end, 98.)]),
+                    ..Default::default()
+                },
+            ),
+        ]);
         let available = replay.available(end);
         let result = replay
             .build(
@@ -1169,7 +1242,7 @@ mod tests {
                 &BTreeMap::new(),
                 &available,
                 &available,
-                (BASE, end, end, 80, false, None),
+                (BASE, end, end, 80, super::Curves::Sectors, None),
             )
             .unwrap();
         let strategy = |name: &str| {
@@ -1181,14 +1254,37 @@ mod tests {
                 .summary
                 .clone()
         };
-        // alpha: +2 lots × 3 × 10 − 2 lots × 2 fee; beta: −1 × 3 × 10 − 2.
-        assert_eq!(strategy("alpha").nav_after_fees_cny, Some(56.));
+        // alpha: copper +2 lots × 3 × 10 − 2 lots × 2 fee, rebar short 1 × 2 × 10 − 2;
+        // beta: copper −1 × 3 × 10 − 2.
+        assert_eq!(strategy("alpha").nav_after_fees_cny, Some(74.));
         assert_eq!(strategy("beta").nav_after_fees_cny, Some(-32.));
         assert_eq!(
             result.report.summary.as_ref().unwrap().nav_after_fees_cny,
-            Some(24.)
+            Some(42.)
         );
-        assert_eq!(result.report.fees.estimated_count, 2);
+        assert_eq!(result.report.fees.estimated_count, 3);
+        // Sector curves sum their contracts, fees included; 全商品 sums the commodities.
+        let sectors: Vec<_> = result
+            .report
+            .sectors
+            .iter()
+            .map(|curve| (curve.name, curve.points.last().unwrap().nav_after_fees_cny))
+            .collect();
+        assert_eq!(
+            sectors,
+            [
+                ("黑色", Some(18.)),
+                ("有色", Some(24.)),
+                ("全商品", Some(42.))
+            ]
+        );
+        assert!(
+            result
+                .report
+                .markets
+                .iter()
+                .all(|market| market.points.is_empty())
+        );
 
         // An Exec-anchored ledger never accepts simulated moves.
         let temp = tempfile::tempdir().unwrap();

@@ -106,6 +106,7 @@ impl Cache {
             timeline_proto::View::Symbols => 1,
             timeline_proto::View::Strategies => 2,
             timeline_proto::View::Theoretical => 3,
+            timeline_proto::View::Sectors => 4,
         };
         Ok((
             NO_STORE,

@@ -337,7 +337,7 @@ fn complete_endpoints_do_not_hide_a_missing_active_minute() {
             max_points: 2,
         },
         &[],
-        false,
+        super::Curves::None,
         Some(15 * 60_000_000),
     );
     assert!(result.is_err());

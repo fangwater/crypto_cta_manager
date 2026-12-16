@@ -293,7 +293,7 @@ function NavPage() {
   const [navPricingLoading, setNavPricingLoading] = useState(false)
   const [navHistoryLoading, setNavHistoryLoading] = useState(false)
   const [timelineRevision, setTimelineRevision] = useState(0)
-  const timelineView = chartMode === 'symbols' ? 'symbols' : chartMode === 'strategies' || chartMode === 'strategyFunding' ? 'strategies' : 'portfolio'
+  const timelineView = chartMode === 'symbols' || chartMode === 'sectors' ? chartMode : chartMode === 'strategies' || chartMode === 'strategyFunding' ? 'strategies' : 'portfolio'
   const initialized = useRef(false)
   const scopeReady = Boolean(dashboard?.report.sources.some((source) => source.source_id === scope))
   const selectedSource = useMemo(
@@ -581,6 +581,11 @@ function NavPage() {
         }),
     [selectedStrategySet, timeline, strategyFunding, chartMode, feeMode],
   )
+  useEffect(() => {
+    if (chartMode === 'sectors' && !native) setChartMode('portfolio')
+  }, [chartMode, native])
+  // The sector view's symbol curves are the server's sector sums.
+  const curveSymbolPoints = timeline?.report.symbol_points ?? []
   const noSymbolsSelected = selectedSymbols?.length === 0
   const noStrategiesSelected = selectedStrategySet.size === 0
   const displayed = displayedFunding(pnlMode, timeline?.funding, estimate)
@@ -1014,6 +1019,13 @@ function NavPage() {
                 >
                   分合约
                 </button>
+                {native && <button
+                  type="button"
+                  className={chartMode === 'sectors' ? 'is-active' : ''}
+                  onClick={() => setChartMode('sectors')}
+                >
+                  分板块
+                </button>}
                 <button
                   type="button"
                   className={
@@ -1042,6 +1054,11 @@ function NavPage() {
               {chartMode === 'symbols' && (
                 <span className="symbol-series-count">
                   {selectedSet.size} 条合约曲线
+                </span>
+              )}
+              {chartMode === 'sectors' && (
+                <span className="symbol-series-count">
+                  {curveSymbolPoints.length} 条板块曲线
                 </span>
               )}
               {pnlMode === 'strategy' && strategyChart && (
@@ -1082,10 +1099,10 @@ function NavPage() {
                   settlement={settlement ?? undefined}
                   fundingIsEstimate={usesEstimatedFunding}
                   strategyFunding={estimate?.strategies}
-                  symbolPoints={timeline.report.symbol_points}
+                  symbolPoints={curveSymbolPoints}
                   strategyPoints={visibleStrategyPoints}
                   visibleSeries={portfolioVisibleSeries}
-                  mode={chartMode}
+                  mode={chartMode === 'sectors' ? 'symbols' : chartMode}
                   feeMode={feeMode}
                   native={native}
                   paper={paper}
@@ -1166,6 +1183,25 @@ function NavPage() {
                   ))}
                 </div>
               </aside>
+            ) : chartMode === 'sectors' ? (
+              <aside className="symbol-curve-picker" aria-label="分板块汇总">
+                <div className="symbol-curve-picker__header">
+                  <strong>板块</strong>
+                </div>
+                <div className="symbol-curve-picker__list">
+                  {curveSymbolPoints.map((curve) => {
+                    const last = curve.points[curve.points.length - 1]
+                    const value = last ? (feeMode === 'after' ? last.nav_change_after_fee_quote : last.nav_change_before_fee_quote) : 0
+                    return (
+                      <label key={curve.symbol}>
+                        <span>{curve.symbol}</span>
+                        <span style={{ marginLeft: 'auto' }}>{integer(value)}</span>
+                      </label>
+                    )
+                  })}
+                </div>
+                <p className="chart-notice">按「分合约」中选中的合约汇总；全商品为化工、黑色、有色、油脂、贵金属、橡胶、硅之和，表外品种计入其他。</p>
+              </aside>
             ) : (
               <aside className="symbol-curve-picker" aria-label="分策略曲线选择">
                 <div className="symbol-curve-picker__header">
@@ -1214,8 +1250,8 @@ function NavPage() {
                     ? 0
                     : chartMode === 'portfolio'
                       ? timeline.report.points.length
-                      : chartMode === 'symbols'
-                        ? timeline.report.symbol_points.reduce(
+                      : chartMode === 'symbols' || chartMode === 'sectors'
+                        ? curveSymbolPoints.reduce(
                             (count, item) => count + item.points.length,
                             0,
                           )
@@ -1244,7 +1280,7 @@ function NavPage() {
               <h2 id="position-chart-title">仓位与杠杆率</h2>
             </div>
             <span className="symbol-series-count">
-              {chartMode === 'symbols' ? '分合约净仓位' : '组合仓位'}
+              {chartMode === 'symbols' ? '分合约净仓位' : chartMode === 'sectors' ? '分板块净仓位' : '组合仓位'}
               {leverageEquityQuote === null ? '，权益不可用' : ''}
             </span>
           </div>
@@ -1253,8 +1289,8 @@ function NavPage() {
               {timeline && !noSymbolsSelected && (
                 <PositionLeverageChart
                   points={timeline.report.points}
-                  symbolPoints={timeline.report.symbol_points}
-                  mode={chartMode === 'symbols' ? 'symbols' : 'portfolio'}
+                  symbolPoints={curveSymbolPoints}
+                  mode={chartMode === 'symbols' || chartMode === 'sectors' ? 'symbols' : 'portfolio'}
                   equityQuote={leverageEquityQuote}
                   currency={currency}
                 />

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub(crate) mod attribution;
 pub(crate) mod comparison;
 pub(crate) mod history;
+pub mod sectors;
 pub mod service;
 pub mod source;
 pub mod store;
@@ -579,6 +580,22 @@ pub struct MarketSummary {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub points: Vec<Point>,
 }
+/// The curves a NAV report samples besides the portfolio's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Curves {
+    #[default]
+    None,
+    Markets,
+    /// Contracts summed by sector at every valuation, before sampling.
+    Sectors,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SectorCurve {
+    pub name: &'static str,
+    pub points: Vec<Point>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -595,6 +612,8 @@ pub struct Report {
     pub fees: Fees,
     pub summary: Option<Point>,
     pub markets: Vec<MarketSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sectors: Vec<SectorCurve>,
     pub points: Vec<Point>,
     pub sampled: bool,
     pub available_symbols: Vec<String>,
@@ -646,6 +665,7 @@ impl Report {
             fees: Fees::default(),
             summary: None,
             markets: vec![],
+            sectors: vec![],
             points: vec![],
             sampled: false,
             available_symbols: vec![],
@@ -818,7 +838,7 @@ impl Sampler {
 }
 
 pub fn build(input: Inputs<'_>) -> Result<Report> {
-    build_selected(input, &[], false, None)
+    build_selected(input, &[], Curves::None, None)
 }
 
 fn available_markets(anchor: &Anchor, fills: &[Fill], end_us: i64) -> BTreeSet<Market> {
@@ -838,7 +858,7 @@ fn available_markets(anchor: &Anchor, fills: &[Fill], end_us: i64) -> BTreeSet<M
 fn build_selected(
     input: Inputs<'_>,
     requested: &[String],
-    curves: bool,
+    curves: Curves,
     interval_us: Option<i64>,
 ) -> Result<Report> {
     let Inputs {
@@ -962,15 +982,45 @@ fn build_selected(
     let mut portfolio = Sampler::new(tick_count, max_points);
     let mut market_curves: BTreeMap<_, _> = selected
         .iter()
-        .filter(|_| curves)
+        .filter(|_| curves == Curves::Markets)
         .map(|key| (key.clone(), Sampler::new(tick_count, max_points)))
         .collect();
+    // Sector curves sum their contracts at every valuation before sampling.
+    let sector_keys: BTreeMap<Market, Vec<&'static str>> = selected
+        .iter()
+        .filter(|_| curves == Curves::Sectors)
+        .map(|key| (key.clone(), sectors::of(&key.1)))
+        .collect();
+    let mut sector_curves: BTreeMap<&'static str, Sampler> = sector_keys
+        .values()
+        .flatten()
+        .map(|name| (*name, Sampler::new(tick_count, max_points)))
+        .collect();
+    let mut sector_fees: BTreeMap<&'static str, Fees> = sector_curves
+        .keys()
+        .map(|name| (*name, Fees::default()))
+        .collect();
+    let sector_sum = |values: &BTreeMap<Market, Amounts>, name: &str| {
+        totals(
+            sector_keys
+                .iter()
+                .filter(|(_, names)| names.contains(&name))
+                .filter_map(|(key, _)| values.get(key)),
+        )
+    };
 
     if start_us < end_us {
         portfolio.add(point(start_us, baseline, baseline, &fees)?, max_points);
         for (key, curve) in &mut market_curves {
             curve.add(
                 point(start_us, initial[key], initial[key], &by_market[key])?,
+                max_points,
+            );
+        }
+        for (name, curve) in &mut sector_curves {
+            let value = sector_sum(&initial, name);
+            curve.add(
+                point(start_us, value, value, &sector_fees[name])?,
                 max_points,
             );
         }
@@ -992,6 +1042,12 @@ fn build_selected(
                 .get_mut(&key)
                 .context("missing native fee ledger")?
                 .add(volume, fill.commission_cny, estimated, rate)?;
+            for name in sector_keys.get(&key).into_iter().flatten() {
+                sector_fees
+                    .get_mut(name)
+                    .context("missing native sector fee ledger")?
+                    .add(volume, fill.commission_cny, estimated, rate)?;
+            }
             next += 1;
         }
         let values = valuation(&ledgers, prices, tick)?;
@@ -1003,6 +1059,17 @@ fn build_selected(
             for (key, curve) in &mut market_curves {
                 curve.add(
                     point(tick, values[key], initial[key], &by_market[key])?,
+                    max_points,
+                );
+            }
+            for (name, curve) in &mut sector_curves {
+                curve.add(
+                    point(
+                        tick,
+                        sector_sum(&values, name),
+                        sector_sum(&initial, name),
+                        &sector_fees[name],
+                    )?,
                     max_points,
                 );
             }
@@ -1041,6 +1108,12 @@ fn build_selected(
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    let sectors = sectors::names()
+        .filter_map(|name| {
+            let points = sector_curves.remove(name)?.points;
+            Some(SectorCurve { name, points })
+        })
+        .collect();
     let points = portfolio.points;
     let sampled = points.len() < tick_count;
     let reason = (fees.missing_count > 0).then(|| {
@@ -1060,6 +1133,7 @@ fn build_selected(
         fees,
         summary: Some(summary),
         markets,
+        sectors,
         points,
         sampled,
         available_symbols: available.iter().map(market_name).collect(),

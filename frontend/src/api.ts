@@ -260,7 +260,7 @@ export function getHealth(signal?: AbortSignal) {
 
 export interface TimelineQuery {
   recentDay?: boolean
-  view?: 'portfolio' | 'symbols' | 'strategies'
+  view?: 'portfolio' | 'symbols' | 'sectors' | 'strategies'
   includeTheoretical?: boolean
   startMs?: number
   endMs?: number
