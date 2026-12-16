@@ -69,6 +69,7 @@ async fn atomic_batches_survive_reconnects_and_serialize_writers() -> Result<()>
         rocksdb_path: primary.clone(),
         enabled: true,
         sync: None,
+        paper: None,
     };
     let anchor_us = now_us() - 10_000_000;
     let market = "SHFE:sn2612";

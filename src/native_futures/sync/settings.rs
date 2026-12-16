@@ -92,7 +92,7 @@ pub fn validate_config(config: &Config) -> Result<()> {
             roots.iter().all(|r| disjoint(r, &root)),
             "replica_root overlaps another Manager store"
         );
-        for source in &config.sources {
+        for source in config.sources.iter().filter(|s| !s.is_paper()) {
             let path = resolved(&source.rocksdb_path)?;
             if let Some(remote) = &source.sync {
                 ensure!(
@@ -137,11 +137,16 @@ pub fn validate_config(config: &Config) -> Result<()> {
         );
         ensure!(
             roots.iter().all(|r| disjoint(r, &root))
-                && config
-                    .sources
-                    .iter()
-                    .all(|s| resolved(&s.rocksdb_path).is_ok_and(|p| disjoint(&p, &root))),
+                && config.sources.iter().all(|s| s.is_paper()
+                    || resolved(&s.rocksdb_path).is_ok_and(|p| disjoint(&p, &root))),
             "export journal overlaps an execution or Manager store"
+        );
+        ensure!(
+            export
+                .source_ids
+                .iter()
+                .all(|id| !config.sources.iter().any(|s| &s.id == id && s.is_paper())),
+            "paper sources have no execution store to export"
         );
         if let Some(url) = &export.account_funds_url {
             let url = reqwest::Url::parse(url).context("invalid account_funds_url")?;

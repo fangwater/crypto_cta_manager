@@ -97,7 +97,13 @@ pub(super) fn spawn(state: WebState) {
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             timer.tick().await;
-            for source in state.config.sources.iter().filter(|source| source.enabled) {
+            // Paper accounts have no exchange equity to reconstruct.
+            for source in state
+                .config
+                .sources
+                .iter()
+                .filter(|source| source.enabled && !source.is_paper())
+            {
                 if retry_after
                     .get(&source.id)
                     .is_some_and(|at| Instant::now() < *at)

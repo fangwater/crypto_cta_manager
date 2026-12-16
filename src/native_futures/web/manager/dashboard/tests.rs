@@ -26,6 +26,7 @@ fn snapshot(tmp: &std::path::Path) -> Result<reader::Snapshot> {
         rocksdb_path: primary.clone(),
         enabled: true,
         sync: None,
+        paper: None,
     };
     let pool = crate::rocks_source::ReaderPool::new(&tmp.join("secondary"), &[&primary])?;
     let mut cache = reader::Cache::default();

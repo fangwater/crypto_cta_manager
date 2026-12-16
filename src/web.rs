@@ -130,6 +130,8 @@ pub struct DashboardAccount {
     pub account: String,
     pub venue: String,
     pub enabled: bool,
+    /// `exec` (live Exec) or `paper` (theoretical NAV only, no delivery).
+    pub kind: crate::config::SourceKind,
     /// Execution legs inside this business account; native accounts have none.
     pub execution_sources: Vec<DashboardAccount>,
     pub gateway_prefix: Option<String>,
@@ -2356,7 +2358,7 @@ async fn rebuild_timeline_snapshot_projected(
     let models = include_theory.then(|| {
         let models = crate::theoretical_execution::resolve_models(&state.config, &sources)?;
         Ok::<_, anyhow::Error>(
-            crate::theoretical_execution::references_for_models(&models)
+            crate::theoretical_execution::references_for_models(&state.config, &models)
                 .into_iter()
                 .map(|reference| {
                     let mut comparison = models.clone();
@@ -5278,6 +5280,19 @@ async fn publish_binding_with_projection(
             tracing::debug!(source_id, binding_name, filtered = ?projection.filtered, "account target projection selected its owned markets");
         }
     }
+    if source.is_paper() {
+        // The archive written by the caller is the paper account's whole
+        // execution input; there is no Exec Redis to deliver to.
+        return Ok(OrderStrategyView {
+            source_id: source_id.to_owned(),
+            strategy_name: binding_name.to_owned(),
+            order_parameters: order.order_parameters.clone(),
+            symbol_overrides: BTreeMap::new(),
+            updated_at_us: None,
+            target_count: targets.len(),
+            nonzero_target_count: targets.values().filter(|t| t.qty != 0.0).count(),
+        });
+    }
     state
         .redis_runtime
         .validate_cta_targets(source_id, &targets)
@@ -5355,7 +5370,8 @@ fn resolve_publish_source<'a>(
             message: format!("source_id is disabled: {source_id}"),
         });
     }
-    if source.exec_config_url.is_none() {
+    // Paper targets are archived for theoretical NAV and never reach an Exec.
+    if source.exec_config_url.is_none() && !source.is_paper() {
         return Err(PublishFailure {
             status: StatusCode::NOT_FOUND,
             message: "order configuration is unavailable for this source".to_string(),
@@ -6195,6 +6211,7 @@ async fn build_dashboard(
                 enabled: source.enabled,
                 execution_sources: Vec::new(),
                 gateway_prefix: source.gateway_prefix.clone(),
+                kind: source.kind,
                 configurable: source.exec_config_url.is_some(),
                 target_proxy_enabled: source.target_proxy.is_some(),
                 open_position_symbol_count: None,
@@ -7533,6 +7550,7 @@ mod tests {
                 account: "trade01".into(),
                 alias: None,
                 venue: "binance-futures".into(),
+                kind: Default::default(),
                 rocksdb_path: std::path::PathBuf::from("/tmp/missing"),
                 enabled: true,
                 monitor_enabled: true,
@@ -7589,6 +7607,7 @@ mod tests {
             account: "trade01".into(),
             alias: None,
             venue: "binance-futures".into(),
+            kind: Default::default(),
             rocksdb_path: std::path::PathBuf::from("/tmp/missing"),
             enabled: true,
             monitor_enabled: true,

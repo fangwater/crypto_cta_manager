@@ -80,7 +80,8 @@ export function isUnifiedVenue(venue: string) {
 }
 
 export function isNativeFuturesVenue(venue?: string) {
-  return venue === 'ctp' || venue === 'yida'
+  // `paper`: a domestic paper account simulated by the CN Manager.
+  return venue === 'ctp' || venue === 'yida' || venue === 'paper'
 }
 
 export function quoteUnit(native: boolean) {

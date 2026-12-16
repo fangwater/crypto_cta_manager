@@ -134,7 +134,51 @@ pub struct AppConfig {
     pub funding: FundingConfig,
     #[serde(default)]
     pub funding_rates: FundingRateConfig,
+    #[serde(deserialize_with = "deserialize_sources")]
     pub sources: Vec<SourceConfig>,
+}
+
+/// Paper sources have no Exec store. Every Exec RocksDB reader keys off
+/// `rocksdb_path`, so it is pinned below `/dev/null`: such a path can never
+/// exist, store probes see "absent" and any open attempt fails instead of
+/// touching another account's store.
+const PAPER_STORE_ROOT: &str = "/dev/null/cta-paper";
+
+fn deserialize_sources<'de, D>(deserializer: D) -> std::result::Result<Vec<SourceConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut sources = Vec::<SourceConfig>::deserialize(deserializer)?;
+    for source in &mut sources {
+        if source.is_paper() {
+            if source.rocksdb_path.as_os_str().is_empty() {
+                source.rocksdb_path = Path::new(PAPER_STORE_ROOT).join(&source.id);
+            }
+            // No Exec health or account IPC exists to monitor.
+            source.monitor_enabled = false;
+        }
+    }
+    Ok(sources)
+}
+
+/// `exec` sources publish to a live Exec. `paper` sources keep strategy
+/// bindings and the target archive only; Manager reports theoretical NAV for
+/// them and never delivers their targets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    #[default]
+    Exec,
+    Paper,
+}
+
+impl SourceKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exec => "exec",
+            Self::Paper => "paper",
+        }
+    }
 }
 
 /// Independent, opt-in owner-only signal retention control.
@@ -304,6 +348,11 @@ pub struct SourceConfig {
     #[serde(default)]
     pub alias: Option<String>,
     pub venue: String,
+    /// Account kind; defaults to a live Exec source.
+    #[serde(default)]
+    pub kind: SourceKind,
+    /// Exec persist_manager store. Required for Exec sources, omitted for paper.
+    #[serde(default)]
     pub rocksdb_path: PathBuf,
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -825,7 +874,7 @@ impl AppConfig {
                 );
             }
         }
-        for source in &self.sources {
+        for source in self.sources.iter().filter(|source| !source.is_paper()) {
             if source.enabled && source.rocksdb_path == self.kline.rocksdb_path {
                 bail!(
                     "kline.rocksdb_path must not reuse an Exec persist_manager path: {}",
@@ -849,7 +898,7 @@ impl AppConfig {
                     && !resolved_hot.starts_with(&resolved_cold),
                 "cold root overlaps hot DB"
             );
-            for source in &self.sources {
+            for source in self.sources.iter().filter(|source| !source.is_paper()) {
                 let resolved_source = resolve_storage_path(&source.rocksdb_path)?;
                 anyhow::ensure!(
                     !resolved_cold.starts_with(&resolved_source)
@@ -885,7 +934,14 @@ impl AppConfig {
             if source.venue.trim().is_empty() {
                 bail!("source {} has an empty venue", source.id);
             }
-            if !source.rocksdb_path.is_absolute() {
+            if source.is_paper() {
+                source.validate_paper()?;
+                anyhow::ensure!(
+                    crate::managed_accounts::parent_id(self, &source.id).is_none(),
+                    "paper source {} cannot be an execution leg of a managed account",
+                    source.id
+                );
+            } else if !source.rocksdb_path.is_absolute() {
                 bail!(
                     "source {} rocksdb_path must be absolute: {}",
                     source.id,
@@ -934,7 +990,7 @@ impl AppConfig {
             if !ids.insert(source.id.clone()) {
                 bail!("duplicate source id: {}", source.id);
             }
-            if source.enabled && !paths.insert(source.rocksdb_path.clone()) {
+            if source.enabled && !source.is_paper() && !paths.insert(source.rocksdb_path.clone()) {
                 bail!(
                     "enabled sources must not share rocksdb_path: {}",
                     source.rocksdb_path.display()
@@ -970,6 +1026,33 @@ impl AppConfig {
 }
 
 impl SourceConfig {
+    pub fn is_paper(&self) -> bool {
+        self.kind == SourceKind::Paper
+    }
+
+    /// A paper account carries only identity, venue, fees and bindings. Any
+    /// Exec endpoint would make it look deliverable, so all are rejected.
+    fn validate_paper(&self) -> Result<()> {
+        let id = &self.id;
+        anyhow::ensure!(
+            self.rocksdb_path == Path::new(PAPER_STORE_ROOT).join(id),
+            "paper source {id} must not set rocksdb_path"
+        );
+        let exec_fields = [
+            ("gateway_prefix", self.gateway_prefix.is_some()),
+            ("exec_config_url", self.exec_config_url.is_some()),
+            ("exec_viz_url", self.exec_viz_url.is_some()),
+            ("ipc_namespace", self.ipc_namespace.is_some()),
+            ("account_ipc_service", self.account_ipc_service.is_some()),
+            ("env_path", self.env_path.is_some()),
+            ("target_proxy", self.target_proxy.is_some()),
+        ];
+        if let Some((field, _)) = exec_fields.iter().find(|(_, set)| *set) {
+            bail!("paper source {id} must not set {field}");
+        }
+        Ok(())
+    }
+
     pub fn nav_fee_rates(&self) -> Result<FeeRates> {
         let legacy = self.estimated_fee_rate;
         let rates = FeeRates {
@@ -1006,6 +1089,9 @@ impl SourceConfig {
     }
 
     pub fn account_ipc_service_name(&self) -> Option<String> {
+        if self.is_paper() {
+            return None;
+        }
         let namespace = self
             .ipc_namespace
             .as_deref()
@@ -1030,6 +1116,9 @@ impl SourceConfig {
     }
 
     pub fn reload_notify_service_name(&self) -> Option<String> {
+        if self.is_paper() {
+            return None;
+        }
         let namespace = self
             .ipc_namespace
             .as_deref()
@@ -1275,6 +1364,7 @@ mod tests {
             account: id.to_string(),
             alias: None,
             venue: "binance-futures".to_string(),
+            kind: Default::default(),
             rocksdb_path: PathBuf::from(path),
             enabled: true,
             monitor_enabled: true,
@@ -1290,6 +1380,66 @@ mod tests {
             legacy_share_unit_usdt: None,
             env_path: None,
             target_proxy: None,
+        }
+    }
+
+    #[test]
+    fn paper_source_has_no_exec_store_or_endpoints() {
+        let mut settings: toml::Value =
+            toml::from_str(include_str!("../config/cta-manager.example.toml")).unwrap();
+        let paper: toml::Value = toml::from_str(
+            r#"
+            id = "paper01"
+            account = "paper01"
+            venue = "binance-futures"
+            kind = "paper"
+            estimated_fee_rate = 0.0004
+        "#,
+        )
+        .unwrap();
+        settings["sources"].as_array_mut().unwrap().push(paper);
+        let config: AppConfig = settings.clone().try_into().unwrap();
+        config.validate().unwrap();
+        let source = config.sources.iter().find(|s| s.id == "paper01").unwrap();
+        assert!(source.is_paper());
+        assert_eq!(
+            source.rocksdb_path,
+            Path::new("/dev/null/cta-paper/paper01")
+        );
+        assert!(!source.rocksdb_path.join("CURRENT").is_file());
+        assert!(!source.monitor_enabled);
+        assert_eq!(source.account_ipc_service_name(), None);
+        assert_eq!(source.reload_notify_service_name(), None);
+        assert!(
+            config
+                .sources
+                .iter()
+                .filter(|s| !s.is_paper())
+                .all(|s| s.kind == SourceKind::Exec)
+        );
+
+        for (field, value) in [
+            (
+                "rocksdb_path",
+                toml::Value::from("/srv/paper/persist_manager"),
+            ),
+            ("exec_config_url", "http://127.0.0.1:18161/".into()),
+            ("exec_viz_url", "http://127.0.0.1:10041/".into()),
+            ("gateway_prefix", "/paper01".into()),
+            ("env_path", "/srv/paper/env.sh".into()),
+            ("ipc_namespace", "paper01".into()),
+        ] {
+            let mut invalid = settings.clone();
+            let sources = invalid["sources"].as_array_mut().unwrap();
+            sources
+                .last_mut()
+                .unwrap()
+                .as_table_mut()
+                .unwrap()
+                .insert(field.into(), value);
+            let config: AppConfig = invalid.try_into().unwrap();
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains("paper source paper01"), "{field}: {error}");
         }
     }
 

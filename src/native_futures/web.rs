@@ -132,6 +132,7 @@ impl Service {
             &config
                 .sources
                 .iter()
+                .filter(|s| !s.is_paper())
                 .map(|s| s.rocksdb_path.as_path())
                 .collect::<Vec<_>>(),
         )?);

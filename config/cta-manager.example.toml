@@ -309,3 +309,14 @@ env_path = "/home/ubuntu/bitget_exec_trade01/env.sh"
 enabled = false
 ipc_namespace = "bitget_exec_trade01"
 # account_ipc_service defaults to "account_pubs/bitget_pm".
+
+# Paper account: bindings and target archive only. No Exec, RocksDB, Redis
+# delivery, account IPC or env.sh; Manager shows theoretical 3min VWAP/TWAP NAV.
+# Exec fields (rocksdb_path, exec_*_url, gateway_prefix, ipc_*, env_path,
+# target_proxy) are rejected. Theoretical fees use the account fee settings.
+# [[sources]]
+# id = "paper01"
+# account = "paper01"
+# kind = "paper"
+# venue = "binance-futures"
+# estimated_fee_rate = 0.0004

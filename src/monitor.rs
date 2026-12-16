@@ -2353,6 +2353,7 @@ mod tests {
             account: "src".to_string(),
             alias: None,
             venue: venue.to_string(),
+            kind: Default::default(),
             rocksdb_path: std::path::PathBuf::from("/tmp/nonexistent"),
             enabled: true,
             monitor_enabled: true,

@@ -20,6 +20,7 @@ fn source(path: &std::path::Path) -> Source {
         rocksdb_path: path.to_owned(),
         enabled: true,
         sync: None,
+        paper: None,
     }
 }
 fn db(path: &std::path::Path) -> DB {

@@ -330,6 +330,10 @@ pub(crate) fn execution_backend(
 }
 
 pub(crate) fn source_values(source: &SourceConfig) -> Result<BTreeMap<String, String>> {
+    if source.is_paper() {
+        // No Exec env: paper accounts use the public native venue rules.
+        return Ok(BTreeMap::new());
+    }
     let path = source.env_path();
     match std::fs::metadata(&path) {
         Ok(_) => crate::exchange_leverage::parse_env_file(&path),

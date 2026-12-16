@@ -149,11 +149,10 @@ async fn initialize(
                 .map_err(failure)?,
         );
     }
-    let note = request.note.clone();
-    let (anchor, exec_ledger) = with_source(&s, &id, move |source, db| {
-        model::Anchor::capture(source, db, note)
-    })
-    .await?;
+    if is_paper(&s, &id) && !request.positions.values().all(BTreeMap::is_empty) {
+        return Err(bad("模拟账户从空仓开始，不能填写起始持仓"));
+    }
+    let (anchor, exec_ledger) = cut(&s, &id, request.note.clone(), None).await?;
     let state =
         model::Portfolio::initialize(&id, &request, &exec_ledger, anchor).map_err(failure)?;
     body(
@@ -163,6 +162,41 @@ async fn initialize(
     )
 }
 
+pub(super) fn is_paper(s: &Service, id: &str) -> bool {
+    s.config
+        .sources
+        .iter()
+        .any(|source| source.enabled && source.id == id && source.is_paper())
+}
+
+/// A fresh cut of the account: of its Exec store, or for a paper account its
+/// own store-less anchor with no Exec attribution.
+async fn cut(
+    s: &Service,
+    id: &str,
+    note: String,
+    current: Option<model::Anchor>,
+) -> Result<(model::Anchor, model::ExecLedger), ApiError> {
+    if is_paper(s, id) {
+        if let Some(current) = current {
+            model::require(
+                current.store_id == crate::native_futures::paper::store_id(id),
+                "paper account ledger has a non-paper anchor",
+            )
+            .map_err(failure)?;
+        }
+        let anchor = crate::native_futures::paper::anchor(id, note).map_err(bad)?;
+        return Ok((anchor, model::ExecLedger::new()));
+    }
+    with_source(s, id, move |source, db| {
+        if let Some(current) = current {
+            current.verify(source, db)?;
+        }
+        model::Anchor::capture(source, db, note)
+    })
+    .await
+}
+
 async fn read(
     State(s): State<Service>,
     Extension(user): Extension<AuthUser>,
@@ -170,6 +204,13 @@ async fn read(
     Path(id): Path<String>,
 ) -> ApiResult {
     let state = authorized(&s, &user, &access, &id, false).await?;
+    if is_paper(&s, &id) {
+        return body(
+            json!({"portfolio":state,"net_targets":state.net_targets()?,"exec_ledger":{},
+            "stopped":state.stopped,"retired":state.retired,
+            "account_basis":"paper account: Manager simulates each strategy at its group's theoretical TWAP/VWAP; there is no Exec ledger"}),
+        );
+    }
     // Live strategy positions fold Exec's records, as crypto reads Exec RocksDB.
     let exec_ledger = with_source(&s, &id, |_, db| {
         crate::native_futures::records::strategy_positions(db, i64::MAX)
@@ -194,6 +235,9 @@ async fn rebase(
     }
     model::valid_id(&request.event_id).map_err(bad)?;
     let state = authorized(&s, &user, &access, &id, true).await?;
+    if is_paper(&s, &id) {
+        return Err(bad("模拟账户没有执行端存储可供重设锚点"));
+    }
     if let Some(receipt) = store::replay(
         &s.pool,
         &id,
@@ -271,13 +315,7 @@ async fn extend_scope(
     {
         return body(receipt);
     }
-    let note = request.note.clone();
-    let current = state.anchor;
-    let (anchor, exec_ledger) = with_source(&s, &id, move |source, db| {
-        current.verify(source, db)?;
-        model::Anchor::capture(source, db, note)
-    })
-    .await?;
+    let (anchor, exec_ledger) = cut(&s, &id, request.note.clone(), Some(state.anchor)).await?;
     let receipt = store::extend_scope(&s.pool, &id, &request, &anchor, &exec_ledger, user.user_id)
         .await
         .map_err(failure)?;
@@ -416,13 +454,8 @@ async fn retire(
         .await?
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "账户尚未初始化策略归因账本".into()))?
         .anchor;
-    let note = request.note.clone();
     // A fresh cut of the anchored execution store records the deletion point.
-    let (cut, _) = with_source(&s, &id, move |source, db| {
-        current.verify(source, db)?;
-        model::Anchor::capture(source, db, note)
-    })
-    .await?;
+    let (cut, _) = cut(&s, &id, request.note.clone(), Some(current)).await?;
     let receipt = store::retire(&s.pool, &id, &request, &cut, user.user_id)
         .await
         .map_err(failure)?;

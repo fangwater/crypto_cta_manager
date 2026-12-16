@@ -54,13 +54,25 @@ fn default_rows() -> usize {
 pub struct Source {
     pub id: String,
     pub account: String,
+    /// `yida`, `ctp`, or `paper` (Manager-simulated, no Exec behind it).
     pub adapter: String,
+    /// Exec persist_manager store; omitted for paper accounts.
+    #[serde(default)]
     pub rocksdb_path: PathBuf,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     /// Presence explicitly identifies a Manager-owned local replica.
     #[serde(default)]
     pub sync: Option<super::sync::Remote>,
+    /// Required for, and only for, `adapter = "paper"`.
+    #[serde(default)]
+    pub paper: Option<super::paper::Settings>,
+}
+
+impl Source {
+    pub fn is_paper(&self) -> bool {
+        self.adapter == "paper"
+    }
 }
 fn default_enabled() -> bool {
     true
@@ -164,8 +176,34 @@ impl Config {
             );
             ensure!(
                 !source.account.trim().is_empty()
-                    && matches!(source.adapter.as_str(), "yida" | "ctp"),
-                "domestic sources require an account name and adapter = yida or ctp"
+                    && matches!(source.adapter.as_str(), "yida" | "ctp" | "paper"),
+                "domestic sources require an account name and adapter = yida, ctp or paper"
+            );
+            if source.is_paper() {
+                ensure!(
+                    source.rocksdb_path.as_os_str().is_empty() && source.sync.is_none(),
+                    "paper source {} must not set rocksdb_path or sync",
+                    source.id
+                );
+                source
+                    .paper
+                    .as_ref()
+                    .with_context(|| {
+                        format!("paper source {} requires [sources.paper]", source.id)
+                    })?
+                    .validate()
+                    .with_context(|| format!("paper source {}", source.id))?;
+                ensure!(
+                    !self.exec_plan_readers.contains_key(&source.id)
+                        && !self.execution_monitor_urls.contains_key(&source.id),
+                    "paper source {} has no Exec plan reader or execution monitor",
+                    source.id
+                );
+                continue;
+            }
+            ensure!(
+                source.paper.is_none(),
+                "[sources.paper] requires adapter = paper"
             );
             let path = resolved(&source.rocksdb_path)?;
             if let Some(cache) = &market_cache {

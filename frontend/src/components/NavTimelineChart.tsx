@@ -51,6 +51,8 @@ interface Props {
   mode: TimelineChartMode
   feeMode: FeeMode
   native?: boolean
+  /** Paper account: no factual curve exists. */
+  paper?: boolean
   /** Native futures trading spans; when present, recesses are compressed. */
   tradingSegments?: [number, number][]
 }
@@ -111,7 +113,9 @@ export const navSeriesMeta: Record<
   },
 }
 
-export function navSeriesLabel(key: NavSeriesKey, model?: TheoreticalExecutionModel | null, native = false) {
+export function navSeriesLabel(key: NavSeriesKey, model?: TheoreticalExecutionModel | null, native = false, paper = false) {
+  // A domestic paper account's main curve is Manager's TWAP/VWAP simulation.
+  if (native && paper && key === 'nav_change_after_fee_quote') return '模拟净值（理论 TWAP/VWAP）'
   if (native && key === 'nav_change_after_fee_quote') return '实际净值'
   if (key.startsWith('theoretical_')) {
     const fee = key.endsWith('before_fee_quote') ? '费前' : '费后'
@@ -234,6 +238,7 @@ export function NavTimelineChart({
   mode,
   feeMode,
   native = false,
+  paper = false,
   tradingSegments,
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null)
@@ -254,7 +259,7 @@ export function NavTimelineChart({
       mode === 'portfolio'
         ? visibleSeries.map((key) => {
             const reference = referenceForSeries(key, theoretical)
-            const meta = { ...navSeriesMeta[key], label: navSeriesLabel(key, reference?.execution_model, native) }
+            const meta = { ...navSeriesMeta[key], label: navSeriesLabel(key, reference?.execution_model, native, paper) }
             const isTheoretical = isTheoreticalSeries(key)
             const isSettlement = key === 'interest_cny' || key === 'fee_rebate_cny'
             const data = isSettlement
@@ -427,6 +432,7 @@ export function NavTimelineChart({
   }, [
     feeMode,
     native,
+    paper,
     mode,
     points,
     strategyPoints,

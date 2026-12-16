@@ -5,6 +5,7 @@ pub mod funds;
 pub mod market_data;
 pub mod nav;
 pub mod netting;
+pub mod paper;
 pub mod reader;
 pub mod records;
 pub mod reference;
