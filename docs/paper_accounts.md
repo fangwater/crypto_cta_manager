@@ -25,7 +25,7 @@ Manager 不下发目标，而是按理论 TWAP／VWAP 模拟执行，只展示�
 设置 `adapter = "paper"`，并在 `[sources.paper]` 中配置执行和费率。示例见 `config/cn-futures-manager.example.toml` 末尾。
 
 - 执行：`execution` 是默认的 `{ model = "twap" | "vwap", minutes = 1..60 }`；`groups` 按 netting 策略组覆盖默认值。
-  窗口从接收目标后的第一个完整分钟开始，按交易时段跳过休市，计**交易分钟**；整个窗口收盘后，一次按窗口价成交。
+  窗口取接收目标之后行情实际发布的前 N 根**交易分钟**，休市、无夜盘品种的夜间、周末和节假日都自然跳过；整个窗口收盘后，一次按窗口价成交。
   价格口径：
   - 1 分钟窗口直接使用 provider 的分钟 TWAP／VWAP。
   - 多分钟 TWAP 是有成交分钟 VWAP 的等权平均。

@@ -125,7 +125,7 @@ impl Settings {
 }
 
 /// The netting anchor of a paper account: there is no store to cut.
-pub(crate) fn anchor(source_id: &str, note: String) -> Result<netting::Anchor> {
+pub fn anchor(source_id: &str, note: String) -> Result<netting::Anchor> {
     let anchor = netting::Anchor {
         source_id: source_id.into(),
         snapshot_us: super::now_us(),
@@ -137,7 +137,7 @@ pub(crate) fn anchor(source_id: &str, note: String) -> Result<netting::Anchor> {
     Ok(anchor)
 }
 
-pub(crate) fn store_id(source_id: &str) -> String {
+pub fn store_id(source_id: &str) -> String {
     format!("paper:{source_id}")
 }
 
@@ -465,39 +465,28 @@ fn intents(events: &[Event]) -> Result<Vec<Intent>> {
     Ok(intents)
 }
 
-/// Minute ends of the execution window, or `None` while it is incomplete.
+/// Minute ends of the execution window, or `None` while it is incomplete: the
+/// first `minutes` trading minutes the provider published after the target
+/// arrived. Published minutes skip recesses, nights without a session,
+/// weekends and holidays, which session clocks alone cannot tell apart.
 fn window(
     accepted_us: i64,
     minutes: usize,
     prices: &MarketPrices,
     end_us: i64,
 ) -> Result<Option<Vec<i64>>> {
-    ensure!(!prices.sessions.is_empty(), "缺少模拟执行交易时段");
-    let mut open = accepted_us
+    let first_open = accepted_us
         .checked_add(MINUTE_US - 1)
         .context("paper target time overflow")?
         .div_euclid(MINUTE_US)
         * MINUTE_US;
-    let mut ends = Vec::with_capacity(minutes);
-    for _ in 0..minutes {
-        let second = shanghai_second(open);
-        if !active(&prices.sessions, second) {
-            let wait = prices
-                .sessions
-                .iter()
-                .map(|&(session_open, _)| (session_open + 86_400 - second) % 86_400)
-                .min()
-                .context("缺少模拟执行交易时段")?;
-            open += i64::from(wait.div_ceil(60)) * MINUTE_US;
-        }
-        let close = open + MINUTE_US;
-        if close > end_us {
-            return Ok(None);
-        }
-        ends.push(close);
-        open = close;
-    }
-    Ok(Some(ends))
+    let ends: Vec<i64> = prices
+        .references
+        .range(first_open + MINUTE_US..=end_us)
+        .map(|(end, _)| *end)
+        .take(minutes)
+        .collect();
+    Ok((ends.len() == minutes).then_some(ends))
 }
 
 /// Theoretical window price and the native trading day of the window's last
@@ -552,20 +541,6 @@ fn window_price(
 
 fn name((venue, symbol): &Market) -> String {
     format!("{venue}:{symbol}")
-}
-
-fn shanghai_second(timestamp: i64) -> u32 {
-    (timestamp / 1_000_000 + 8 * 3600).rem_euclid(86_400) as u32
-}
-
-fn active(sessions: &[(u32, u32)], second: u32) -> bool {
-    sessions.iter().any(|&(start, end)| {
-        if start < end {
-            (start..end).contains(&second)
-        } else {
-            second >= start || second < end
-        }
-    })
 }
 
 #[cfg(test)]

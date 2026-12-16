@@ -255,3 +255,33 @@ fn paper_sources_have_settings_and_no_execution_store() {
         assert!(config.validate().is_err(), "{invalid}");
     }
 }
+
+#[test]
+fn windows_use_published_minutes_across_weekends() -> Result<()> {
+    // Friday 16:30 decision; the next published minute is Monday's first.
+    let friday = T0;
+    let monday = T0 + 3 * 86_400 * 1_000_000 + 16 * 3600 * 1_000_000;
+    let minutes = [
+        (monday + MINUTE_US, 20261214, 100.0, 100.0, 1.0),
+        (monday + 2 * MINUTE_US, 20261214, 102.0, 102.0, 1.0),
+    ];
+    let quotes = BTreeMap::from([(rb(), prices(&minutes))]);
+    let paper = settings(Execution {
+        model: Model::Twap,
+        minutes: 2,
+    });
+    let events = [event(friday, 20261214, &[("a", 1)])];
+    let moves = simulate(
+        "paper",
+        &paper,
+        &BTreeMap::new(),
+        &events,
+        &quotes,
+        monday + 10 * MINUTE_US,
+    )?;
+    assert_eq!(
+        (moves[0].at, moves[0].price),
+        (monday + 2 * MINUTE_US, 101.0)
+    );
+    Ok(())
+}
