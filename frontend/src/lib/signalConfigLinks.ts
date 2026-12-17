@@ -5,10 +5,12 @@ const PREP_GROUP_BY_SOURCE: Readonly<Record<string, string>> = {
 }
 
 // Domestic paper accounts follow the instance that publishes to them on the
-// public panel: linear-01 is instance 02, cn-02 is 03. Linear members are
+// public panel, split by kind (2026-12-17): linear-01 is cross-sectional/01,
+// cn-02 is time-series/02. Linear members are
 // `<group>-<product>`; native CTA members are `<group>-summary` for the
 // primary product and `<group>-<product>-summary` for the others.
 interface PaperPanel {
+  /** `<kind>/<NN>` under /cta-cn-futures/. */
   instance: string
   group: string
   /** The product served by the panel's root page. */
@@ -16,8 +18,8 @@ interface PaperPanel {
   members: 'product' | 'summary'
 }
 const PAPER_PANEL_BY_SOURCE: Readonly<Record<string, PaperPanel>> = {
-  'cn-futures-paper01': { instance: '02', group: 'cn-futures-linear-01', root: 'rb', members: 'product' },
-  'cn-futures-paper02': { instance: '03', group: 'cn-futures-02', root: 'if', members: 'summary' },
+  'cn-futures-paper01': { instance: 'cross-sectional/01', group: 'cn-futures-linear-01', root: 'rb', members: 'product' },
+  'cn-futures-paper02': { instance: 'time-series/02', group: 'cn-futures-02', root: 'if', members: 'summary' },
 }
 
 function paperProduct(panel: PaperPanel, strategyName: string) {
@@ -39,7 +41,7 @@ function paperSignalConfigPath(panel: PaperPanel, strategyName?: string) {
 
 export function accountSignalConfigPath(sourceId: string, strategyName?: string) {
   if (sourceId === 'sh_dev_chuangyuan01_ctp' && strategyName === undefined) {
-    return '/cta-cn-futures/'
+    return '/cta-cn-futures/time-series/01/'
   }
   const paper = PAPER_PANEL_BY_SOURCE[sourceId]
   if (paper) return paperSignalConfigPath(paper, strategyName)
