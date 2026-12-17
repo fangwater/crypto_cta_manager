@@ -697,3 +697,47 @@ fn archived_fills_reconcile_the_cut_and_keep_estimated_fees_in_their_window() {
         .is_err()
     );
 }
+
+#[test]
+fn paper_marks_carry_the_last_close_over_minutes_without_a_bar() {
+    let mut a = anchor();
+    a.positions = vec![position(Side::Buy, 1, 0, 100.0)];
+    let mut p = sessions();
+    closes(
+        &mut p,
+        "2026-12-14T11:00:00+08:00",
+        "2026-12-14T11:26:00+08:00",
+        101.0,
+    );
+    // 11:27–11:29 have no bar; the session ends at 11:30.
+    closes(
+        &mut p,
+        "2026-12-14T11:29:00+08:00",
+        "2026-12-14T11:30:00+08:00",
+        103.0,
+    );
+    closes(
+        &mut p,
+        "2026-12-14T13:30:00+08:00",
+        "2026-12-14T13:31:00+08:00",
+        104.0,
+    );
+    let gap = local("2026-12-14T11:28:00+08:00");
+    assert!(p.mark(gap).is_err());
+    let mut carried = p.clone();
+    carried.carry_missing_minutes(local("2026-12-14T13:31:00+08:00"));
+    assert_eq!(carried.mark(gap).unwrap(), 101.0);
+    // Only session minutes are added: the lunch break stays without bars.
+    assert!(!carried.closes.contains_key(&local("2026-12-14T12:00:00+08:00")));
+    assert_eq!(
+        carried.closes.len(),
+        p.closes.len() + 3,
+        "only 11:27–11:29 are filled"
+    );
+    // No bar after 13:31 for the rest of the day: carried through the cutoff.
+    let late = local("2026-12-14T14:59:00+08:00");
+    assert!(carried.mark(late).is_err());
+    carried.carry_missing_minutes(local("2026-12-14T15:00:00+08:00"));
+    assert_eq!(carried.mark(late).unwrap(), 104.0);
+    assert!(!carried.closes.contains_key(&local("2026-12-14T15:01:00+08:00")));
+}

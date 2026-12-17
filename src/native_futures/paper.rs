@@ -19,6 +19,7 @@ const MINUTE_US: i64 = 60_000_000;
 const PRICE_CHUNK_US: i64 = 30 * 86_400 * 1_000_000;
 /// A paper account replays its whole target history on every query.
 const MAX_HISTORY_US: i64 = 400 * 86_400 * 1_000_000;
+pub(crate) const MAX_MARKETS: usize = 512;
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -260,8 +261,10 @@ pub(crate) async fn prices(
     if markets.is_empty() {
         return Ok(BTreeMap::new());
     }
+    // Every contract since the ledger's anchor is priced: a broad paper
+    // portfolio (45 products) rolls past 64 contracts within weeks.
     ensure!(
-        markets.len() <= 64,
+        markets.len() <= MAX_MARKETS,
         "paper account market count exceeds budget"
     );
     ensure!(

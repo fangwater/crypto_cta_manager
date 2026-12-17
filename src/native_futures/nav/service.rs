@@ -167,8 +167,10 @@ pub(crate) async fn prices(
     start_us: i64,
     end_us: i64,
 ) -> Result<BTreeMap<Market, MarketPrices>> {
+    // Same budget as paper simulation: a 45-product paper portfolio holds
+    // more than 64 contracts once it has rolled.
     ensure!(
-        markets.len() <= 64,
+        markets.len() <= super::super::paper::MAX_MARKETS,
         "native NAV market count exceeds budget"
     );
     if markets.is_empty() {

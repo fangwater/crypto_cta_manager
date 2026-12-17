@@ -5,8 +5,10 @@ import { accountSignalConfigPath } from '../src/lib/signalConfigLinks.ts'
 test('domestic paper accounts open the panel of the instance publishing to them', () => {
   assert.equal(accountSignalConfigPath('cn-futures-paper01'), '/cta-cn-futures/cross-sectional/01/')
   assert.equal(accountSignalConfigPath('cn-futures-paper02'), '/cta-cn-futures/time-series/02/')
-  assert.equal(accountSignalConfigPath('cn-futures-paper01', 'cn-futures-cross-sectional-01-rb'), '/cta-cn-futures/cross-sectional/01/')
-  assert.equal(accountSignalConfigPath('cn-futures-paper01', 'cn-futures-cross-sectional-01-hc'), '/cta-cn-futures/cross-sectional/01/products/hc/')
+  assert.equal(accountSignalConfigPath('cn-futures-paper01', 'cn-futures-cross-sectional-01-chemical-ta'), '/cta-cn-futures/cross-sectional/01/')
+  assert.equal(accountSignalConfigPath('cn-futures-paper01', 'cn-futures-cross-sectional-01-black-hc'), '/cta-cn-futures/cross-sectional/01/products/hc/')
+  assert.equal(accountSignalConfigPath('cn-futures-paper01', 'cn-futures-cross-sectional-01-commodities-au'), '/cta-cn-futures/cross-sectional/01/products/au/')
+  assert.equal(accountSignalConfigPath('cn-futures-paper01', 'cn-futures-cross-sectional-01-black-hc-extra'), undefined)
   // cn-02: the primary product's member is the group summary.
   assert.equal(accountSignalConfigPath('cn-futures-paper02', 'cn-futures-time-series-02-summary'), '/cta-cn-futures/time-series/02/')
   assert.equal(accountSignalConfigPath('cn-futures-paper02', 'cn-futures-time-series-02-lc-summary'), '/cta-cn-futures/time-series/02/products/lc/')

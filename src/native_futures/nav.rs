@@ -465,6 +465,28 @@ impl MarketPrices {
         close.is_some_and(|close| shanghai_second(minute_end) == i64::from(close))
     }
 
+    /// Paper accounts only: a session minute the provider has no bar for
+    /// (an illiquid contract that did not trade or quote) is marked at the
+    /// previous close instead of failing the whole curve.
+    /// Through `through_us`, after the last bar as well.
+    pub(crate) fn carry_missing_minutes(&mut self, through_us: i64) {
+        let mut known: Vec<(i64, f64)> = self.closes.iter().map(|(t, p)| (*t, *p)).collect();
+        if let Some(&(_, last)) = known.last() {
+            let end = through_us.div_euclid(MINUTE_US) * MINUTE_US + MINUTE_US;
+            known.push((end, last));
+        }
+        for pair in known.windows(2) {
+            let ((from, price), (to, _)) = (pair[0], pair[1]);
+            let mut at = from + MINUTE_US;
+            while at < to {
+                if self.trading_minutes_between(at - MINUTE_US, at) {
+                    self.closes.insert(at, price);
+                }
+                at += MINUTE_US;
+            }
+        }
+    }
+
     /// Whether a weekday session overlaps the open interval `(from, to)`.
     fn trading_minutes_between(&self, from: i64, to: i64) -> bool {
         const DAY_US: i64 = 86_400 * 1_000_000;

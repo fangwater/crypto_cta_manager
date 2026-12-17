@@ -297,13 +297,17 @@ async fn paper_view(
     replay
         .use_paper_moves(moves, start, covered, &symbols)
         .map_err(|error| unavailable(error.to_string()))?;
-    let (prices, effective_end) = replay
+    let (mut prices, effective_end) = replay
         .price_window(s.market_data.as_deref(), start, covered)
         .await
         .map_err(|error| {
             tracing::warn!(source_id = id, ?error, "paper NAV minute query unavailable");
             unavailable("无法读取模拟持仓的分钟行情，请检查行情服务")
         })?;
+    // Paper holds illiquid contracts too: a minute without a bar keeps the last close.
+    for market in prices.values_mut() {
+        market.carry_missing_minutes(effective_end);
+    }
     if effective_end < start {
         return Ok((StatusCode::SERVICE_UNAVAILABLE, Json(json!({
             "code": "nav_pricing_unavailable", "error": "分钟行情尚未覆盖所选起点，正在等待已完成分钟",
