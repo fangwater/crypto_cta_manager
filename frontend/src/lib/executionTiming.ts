@@ -1,5 +1,18 @@
 import type { OrderParameters } from '../types'
 
+export const pacedTwapSuggestions = [3, 5, 12, 30, 60] as const
+export const maxTwapMinutes = 2_147_483_647
+
+export function validTwapMinutes(minutes: number): boolean {
+  return Number.isInteger(minutes) && minutes > 0 && minutes <= maxTwapMinutes
+}
+
+export function formatPacedTwapMinutes(minutes: number): string {
+  return minutes >= 60 && minutes % 60 === 0
+    ? `${minutes / 60} 小时（${minutes} 分钟）`
+    : `${minutes} 分钟`
+}
+
 export function maxEstimatedExecutionMs(parameters: OrderParameters): number {
   if (parameters.algorithm === 'paced_twap') return parameters.twap_minutes * 60_000
   if (parameters.algorithm === 'ctaker') return 0

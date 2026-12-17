@@ -128,7 +128,7 @@ CREATE TABLE cta_order_strategies (
     signal_execution_enabled boolean DEFAULT true NOT NULL,
     grid jsonb DEFAULT '{"spot":{"orders_per_batch":3,"maker_timeout_ms":1000,"vol_multiplier":1.0,"max_maker_requotes":2},"futures":{"orders_per_batch":3,"maker_timeout_ms":1000,"vol_multiplier":1.0,"max_maker_requotes":null}}'::jsonb NOT NULL,
     twap_minutes integer DEFAULT 5 NOT NULL,
-    CONSTRAINT cta_order_strategies_twap_minutes_check CHECK (twap_minutes IN (3, 5, 12, 30)),
+    CONSTRAINT cta_order_strategies_twap_minutes_check CHECK (twap_minutes > 0),
     CONSTRAINT cta_order_strategies_grid_check CHECK (jsonb_typeof(grid) = 'object'),
     CONSTRAINT cta_order_strategies_algorithm_check CHECK ((algorithm = ANY (ARRAY['batch'::text, 'pov'::text, 'chase'::text, 'ctaker'::text, 'grid'::text, 'paced_twap'::text]))),
     CONSTRAINT cta_order_strategies_batch_interval_ms_check CHECK ((batch_interval_ms >= 0)),

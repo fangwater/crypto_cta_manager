@@ -6,7 +6,11 @@ import {
   orderParameterMeta,
 } from '../lib/orderParametersMeta'
 import type { ChaseParameters, OrderParameters, PovParameters } from '../types'
-import { formatDuration, maxEstimatedExecutionMs } from '../lib/executionTiming'
+import { DEFAULT_ORDER } from '../lib/strategyDefaults'
+import {
+  formatDuration, formatPacedTwapMinutes, maxEstimatedExecutionMs,
+  maxTwapMinutes, pacedTwapSuggestions, validTwapMinutes,
+} from '../lib/executionTiming'
 
 const algorithmOptions = [
   { value: 'batch', label: 'Batch' },
@@ -62,6 +66,7 @@ export function OrderParametersForm({
             onChange({
               ...value,
               algorithm: event.target.value as OrderParameters['algorithm'],
+              twap_minutes: validTwapMinutes(value.twap_minutes) ? value.twap_minutes : DEFAULT_ORDER.twap_minutes,
             })
           }
         >
@@ -95,11 +100,23 @@ export function OrderParametersForm({
 
       {value.algorithm === 'paced_twap' ? (
         <Label>
-          TWAP 时长
-          <Select value={value.twap_minutes} onChange={(event) => onChange({ ...value, twap_minutes: Number(event.target.value) })}>
-            {[3, 5, 12, 30].map((minutes) => <option key={minutes} value={minutes}>{minutes} 分钟</option>)}
-          </Select>
-          <FieldHint>按成交进度分批挂单，截止时用 Taker 收尾。合约 Exec 收到当前市场的 CDF 后启用。</FieldHint>
+          TWAP 时长（分钟）
+          <Input
+            type="number"
+            required
+            min={1}
+            max={maxTwapMinutes}
+            step={1}
+            list="paced-twap-suggestions"
+            value={value.twap_minutes || ''}
+            onChange={(event) => onChange({ ...value, twap_minutes: Number(event.target.value) })}
+          />
+          <datalist id="paced-twap-suggestions">
+            {pacedTwapSuggestions.map((minutes) => (
+              <option key={minutes} value={minutes} label={formatPacedTwapMinutes(minutes)} />
+            ))}
+          </datalist>
+          <FieldHint>可输入任意正整数分钟，1 小时填 60。按成交进度分批挂单，截止时用 Taker 收尾。合约 Exec 收到当前市场的 CDF 后启用。</FieldHint>
         </Label>
       ) : value.algorithm === 'ctaker' ? (
         <p className="text-sm text-muted">每次直接以 Taker 执行完整仓位差额。平仓按该策略的实际 qty，数量按交易所步长对齐。</p>

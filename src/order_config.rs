@@ -330,8 +330,8 @@ impl Default for OrderParameters {
 
 impl OrderParameters {
     pub fn validate(&self) -> std::result::Result<(), String> {
-        if !matches!(self.twap_minutes, 3 | 5 | 12 | 30) {
-            return Err("twap_minutes must be 3, 5, 12 or 30".into());
+        if self.twap_minutes <= 0 {
+            return Err("twap_minutes must be a positive integer".into());
         }
         if self.algorithm == ExecutionAlgorithm::Chase {
             return self.chase.validate();
@@ -1292,7 +1292,7 @@ mod tests {
                 .get("twap_minutes")
                 .is_none()
         );
-        for minutes in [3, 5, 12, 30] {
+        for minutes in [1, 3, 4, 5, 12, 30, 60, 97, 1440, i32::MAX] {
             let paced = OrderParameters {
                 algorithm: ExecutionAlgorithm::PacedTwap,
                 twap_minutes: minutes,
@@ -1318,12 +1318,19 @@ mod tests {
             assert!(overrides.algorithm.is_none());
             assert_eq!(overrides.apply_to(&paced), other);
         }
-        let invalid = OrderParameters {
-            algorithm: ExecutionAlgorithm::PacedTwap,
-            twap_minutes: 4,
-            ..base
-        };
-        assert!(invalid.validate().is_err());
+        for minutes in [-1, 0] {
+            let invalid = OrderParameters {
+                algorithm: ExecutionAlgorithm::PacedTwap,
+                twap_minutes: minutes,
+                ..base.clone()
+            };
+            assert!(invalid.validate().is_err());
+        }
+        for invalid in [serde_json::json!(1.5), serde_json::json!(2_147_483_648_i64)] {
+            let mut wire = serde_json::to_value(&base).unwrap();
+            wire["twap_minutes"] = invalid;
+            assert!(serde_json::from_value::<OrderParameters>(wire).is_err());
+        }
     }
 
     #[test]

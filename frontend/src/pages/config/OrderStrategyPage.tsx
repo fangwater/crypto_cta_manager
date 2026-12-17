@@ -11,6 +11,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../..
 import { FieldHint, Input, Label } from '../../components/ui/Field'
 import { useConfigWrite } from '../../hooks/useConfigWrite'
 import { useStrategyCatalog } from '../../hooks/useStrategyCatalog'
+import { formatPacedTwapMinutes } from '../../lib/executionTiming'
 import { DEFAULT_ORDER_STRATEGY_NAME, orderParameterMeta } from '../../lib/orderParametersMeta'
 import { emptyOrder } from '../../lib/strategyDefaults'
 import type { CatalogOrderStrategy } from '../../types'
@@ -68,6 +69,9 @@ export function OrderStrategyPage() {
               const item = orders.find((entry) => entry.strategy_name === name)
               if (!item) return ''
               const algorithm = item.order_parameters.algorithm.toUpperCase()
+              if (item.order_parameters.algorithm === 'paced_twap') {
+                return `Paced TWAP · ${formatPacedTwapMinutes(item.order_parameters.twap_minutes)}`
+              }
               if (item.order_parameters.algorithm === 'chase') {
                 return `${algorithm} · 最小批次 ${item.order_parameters.chase.batch_floor_usdt} 报价币`
               }

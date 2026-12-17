@@ -1287,11 +1287,15 @@ async fn paced_twap_migration_and_order_catalog_roundtrip() -> Result<()> {
         order_parameters: OrderParameters::default(),
     };
     strategy_catalog::upsert_order_strategy(&db.pool, &template, 1, None).await?;
+    sqlx::query(
+        "UPDATE cta_order_strategies SET twap_minutes = 97 WHERE strategy_name = 'paced-test'",
+    )
+    .execute(&db.pool)
+    .await?;
     sqlx::raw_sql("ALTER TABLE cta_order_strategies DROP COLUMN twap_minutes, DROP CONSTRAINT cta_order_strategies_algorithm_check, ADD CONSTRAINT cta_order_strategies_algorithm_check CHECK (algorithm IN ('batch','pov','chase','ctaker','grid'))")
         .execute(&db.pool).await?;
-    sqlx::raw_sql(include_str!("../scripts/apply_paced_twap_order_schema.sql"))
-        .execute(&db.pool)
-        .await?;
+    const UPGRADE: &str = include_str!("../scripts/apply_paced_twap_order_schema.sql");
+    sqlx::raw_sql(UPGRADE).execute(&db.pool).await?;
     async fn check(db: &TestDatabase, template: &SaveOrderStrategyRequest) -> Result<()> {
         let stored = strategy_catalog::list_order_strategies(&db.pool).await?;
         assert_eq!(
@@ -1311,14 +1315,36 @@ async fn paced_twap_migration_and_order_catalog_roundtrip() -> Result<()> {
         strategy_catalog::upsert_order_strategy(&db.pool, &template, 2, None).await?;
         check(&db, &template).await?;
     }
-    assert!(
-        sqlx::query(
-            "UPDATE cta_order_strategies SET twap_minutes = 4 WHERE strategy_name = 'paced-test'"
+    // Upgrade an installed Paced catalog without changing its 30-minute template.
+    sqlx::raw_sql(
+        "ALTER TABLE cta_order_strategies
+         DROP CONSTRAINT cta_order_strategies_twap_minutes_check,
+         ADD CONSTRAINT cta_order_strategies_twap_minutes_check CHECK (twap_minutes IN (3, 5, 12, 30))",
+    )
+    .execute(&db.pool)
+    .await?;
+    sqlx::raw_sql(UPGRADE).execute(&db.pool).await?;
+    check(&db, &template).await?;
+    for minutes in [1, 4, 60, 97] {
+        template.order_parameters.twap_minutes = minutes;
+        strategy_catalog::upsert_order_strategy(&db.pool, &template, 3, None).await?;
+        check(&db, &template).await?;
+    }
+    sqlx::raw_sql(UPGRADE).execute(&db.pool).await?;
+    check(&db, &template).await?;
+    for invalid in [0, -1] {
+        let error = sqlx::query(
+            "UPDATE cta_order_strategies SET twap_minutes = $1 WHERE strategy_name = 'paced-test'",
         )
+        .bind(invalid)
         .execute(&db.pool)
         .await
-        .is_err()
-    );
+        .unwrap_err();
+        assert_eq!(
+            error.as_database_error().and_then(|e| e.constraint()),
+            Some("cta_order_strategies_twap_minutes_check")
+        );
+    }
     db.remove().await
 }
 
