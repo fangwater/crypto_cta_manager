@@ -1,7 +1,7 @@
 //! Project already-priced factual strategy curves at the theoretical cutoff.
 //! Never cache a factual generation in the independent theoretical cache.
 use super::*;
-use crate::theoretical_nav::{StrategyNav, TheoreticalNavPoint};
+use crate::theoretical_nav::{StrategyNav, StrategyWindows, TheoreticalNavPoint};
 
 fn actual_point(ts_us: i64, totals: nav::NavTotals) -> TheoreticalNavPoint {
     TheoreticalNavPoint {
@@ -42,7 +42,7 @@ pub(super) fn attach(
             let terminal = if report.end_ts_us == end {
                 Some(series.summary)
             } else {
-                aligned.and_then(|m| m.get(&row.binding_name).copied())
+                aligned.and_then(|m| m.get(&row.binding_name).map(|s| s.totals))
             };
             if let Some(totals) = terminal {
                 // Keep factual samples at their own exact timestamps. The
@@ -66,8 +66,67 @@ pub(super) fn attach(
     }
 }
 
+// Only the factual projection may add actual-only rows. A flat theoretical
+// inventory provides no sampled strategy curve to compare or subtract.
+pub(super) fn attach_configured(
+    rows: &mut Vec<StrategyNav>,
+    report: &nav::NavTimelineReport,
+    start: i64,
+    end: i64,
+    configured: impl Fn(&str, &str) -> bool,
+) {
+    let [source] = report.selected_source_ids.as_slice() else {
+        return;
+    };
+    if report.start_ts_us == start
+        && report.end_ts_us >= end
+        && report.valuation == nav::minute_marks::VALUATION
+        && !report.has_unallocated_opening_inventory()
+    {
+        let existing: BTreeSet<_> = rows
+            .iter()
+            .filter(|r| &r.source_id == source)
+            .map(|r| r.binding_name.clone())
+            .collect();
+        for series in &report.strategy_points {
+            let name = &series.strategy;
+            if existing.contains(name) || !nav::is_cta_strategy(name) || !configured(source, name) {
+                continue;
+            }
+            let active = if report.end_ts_us == end {
+                series.symbol_count > 0
+                    || series.gross_position_value_quote != 0.0
+                    || series.summary != nav::NavTotals::default()
+            } else {
+                let Some(summary) = report
+                    .aligned_strategy_summaries
+                    .get(&end)
+                    .and_then(|m| m.get(name))
+                else {
+                    continue;
+                };
+                summary.has_position || summary.totals != nav::NavTotals::default()
+            };
+            if active
+                || series
+                    .points
+                    .iter()
+                    .any(|p| p.ts_us <= end && p.totals != nav::NavTotals::default())
+            {
+                rows.push(StrategyNav {
+                    source_id: source.clone(),
+                    binding_name: name.clone(),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    attach(rows, report, start, end);
+}
+
 pub(super) async fn project(
     references: &mut [crate::theoretical_nav::TheoreticalNavTimeline],
+    windows: &StrategyWindows,
     allocation: bool,
     report: &nav::NavTimelineReport,
     comparisons: &BTreeMap<i64, Arc<nav::NavTimelineReport>>,
@@ -76,7 +135,11 @@ pub(super) async fn project(
     store: &Arc<crate::kline::KlineStore>,
 ) {
     let start = report.start_ts_us;
-    for reference in references.iter_mut().filter(|r| !r.strategies.is_empty()) {
+    if windows.sources().next().is_none() {
+        return;
+    }
+    let configured = |source: &str, binding: &str| windows.includes(source, binding);
+    for reference in references.iter_mut() {
         let Some(end) = reference.latest_point_ts_us else {
             continue;
         };
@@ -91,7 +154,7 @@ pub(super) async fn project(
             // Both the normal response and the browser overlay already have
             // an aligned factual replay for account execution slippage.
             let aligned = comparisons.get(&end).map_or(report, Arc::as_ref);
-            attach(rows, aligned, start, end);
+            attach_configured(rows, aligned, start, end, configured);
         }
     }
     if !allocation || report.selected_source_ids.len() <= 1 {
@@ -102,9 +165,9 @@ pub(super) async fn project(
     let mut scopes = BTreeSet::new();
     for r in references.iter() {
         if let Some(end) = r.latest_point_ts_us {
-            for row in &r.strategies {
-                if report.selected_source_ids.contains(&row.source_id) {
-                    scopes.insert((row.source_id.clone(), end));
+            for source in windows.sources() {
+                if report.selected_source_ids.contains(source) {
+                    scopes.insert((source.clone(), end));
                 }
             }
         }
@@ -127,7 +190,7 @@ pub(super) async fn project(
             .filter(|r| r.latest_point_ts_us == Some(end))
         {
             match &aligned {
-                Ok(report) => attach(&mut r.strategies, report, start, end),
+                Ok(report) => attach_configured(&mut r.strategies, report, start, end, configured),
                 Err(_) => {
                     for row in r
                         .strategies

@@ -528,6 +528,7 @@ export interface TheoreticalStrategyNav {
   source_id: string
   binding_name: string
   twap_minutes: number[]
+  opening_twap_minutes?: number[]
   points: TheoreticalNavPoint[]
   actual_points?: TheoreticalNavPoint[]
   actual_unavailable_reason?: string | null

@@ -267,7 +267,7 @@ export function NavTimelineChart({
       ? contributions.flatMap(row => {
           const color = strategyColor(row.colorIndex)
           const name = `${row.binding_name} · ${row.source_id}`
-          const minutes = row.twap_minutes.join('/') || ''
+          const minutes = (row.twap_minutes.length ? row.twap_minutes : row.opening_twap_minutes)?.join('/')
           const line = (samples: TheoreticalStrategyNav['points'], actual: boolean) => ({
             name: `${name} · ${actual ? '实际' : minutes ? minutes + ' 分钟 TWAP' : '理论'}`,
             type: 'line' as const,
@@ -278,9 +278,9 @@ export function NavTimelineChart({
             itemStyle: { color },
             emphasis: { focus: 'series' as const },
           })
-          return row.actual_points?.length
-            ? [line(row.actual_points, true), line(row.points, false)]
-            : [line(row.points, false)]
+          const lines = row.actual_points?.length ? [line(row.actual_points, true)] : []
+          if (row.points.length) lines.push(line(row.points, false))
+          return lines
         })
       : mode === 'portfolio'
         ? visibleSeries.map((key) => {

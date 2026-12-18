@@ -204,10 +204,28 @@ impl VirtualDelta {
 
 #[derive(Default)]
 struct MarketDeltaIndex {
+    base_target: Option<ArchivedTarget>,
+    // Sparse positions of explicit zero targets, indexed before retirement.
+    // Preserve the unmodified cumulative series for standard account models.
+    clears: VecDeque<usize>,
+    retired_clear: Option<f64>,
     base_quantity: f64,
     positions: VecDeque<usize>,
     cumulative_quantity: VecDeque<f64>,
     retired_count: usize,
+}
+
+impl MarketDeltaIndex {
+    // A clear in the tail also cancels the stable prefix. Subtract the
+    // cumulative value at that clear so its roundoff cannot follow a reopen.
+    fn clear_baseline(&self, prefix: usize) -> Option<f64> {
+        let n = self
+            .clears
+            .partition_point(|p| *p < self.retired_count + prefix);
+        n.checked_sub(1)
+            .map(|i| self.cumulative_quantity[self.clears[i] - self.retired_count])
+            .or(self.retired_clear)
+    }
 }
 
 // The optional binding isolates strategy inventory only on opted-in accounts.
@@ -221,13 +239,21 @@ struct TargetQueryRevision {
     tail_revision: Option<u64>,
 }
 
+// Shared across deltas. Retention keeps only the last completed target identity
+// per isolated market, independent of the interned pricing terms.
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+struct ArchivedTarget {
+    strategy_name: String,
+    template_symbol: Option<String>,
+    cleared: bool,
+}
+
 // Frozen identity and pricing terms are shared only when all archived fields match.
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
 struct DeltaTerms {
     market: MarketKey,
-    template_symbol: Option<String>,
+    target: ArchivedTarget,
     binding_name: String,
-    strategy_name: String,
     fee_bits: Option<u64>,
     taker_fee_bits: Option<u64>,
 }
@@ -271,7 +297,7 @@ impl IndexedDelta {
             symbol: symbol.clone(),
             venue: venue.clone(),
             binding_name: terms.binding_name.clone(),
-            strategy_name: terms.strategy_name.clone(),
+            strategy_name: terms.target.strategy_name.clone(),
             archived_taker_fee_rate,
             received_at_us: self.received_at_us,
             seq: self.seq,
@@ -283,7 +309,10 @@ impl IndexedDelta {
     }
 }
 
+type OpeningWindows = BTreeMap<(String, String), BTreeSet<usize>>;
+
 struct TargetQueryInputs {
+    opening_windows: OpeningWindows,
     deltas: Vec<VirtualDelta>,
     carry: CarriedInventory,
     revision: TargetQueryRevision,
@@ -346,6 +375,18 @@ impl TargetCacheState {
                 .cumulative_quantity
                 .pop_front()
                 .context("missing retained prefix quantity")?;
+            if delta.terms.target.cleared {
+                ensure!(
+                    index.clears.pop_front() == Some(index.retired_count),
+                    "retained clear offset mismatch"
+                );
+                index.retired_clear = Some(index.base_quantity);
+            }
+            if delta.terms.market.3.is_some()
+                && index.base_target.as_ref() != Some(&delta.terms.target)
+            {
+                index.base_target = Some(delta.terms.target.clone());
+            }
             index.retired_count = index
                 .retired_count
                 .checked_add(1)
@@ -554,7 +595,7 @@ impl TheoreticalTargetCache {
                         for (symbol, qty) in &latest.targets {
                             let venue =
                                 crate::exec_routing::archived_symbol_market(&source.venue, symbol)?;
-                            state
+                            let index = state
                                 .markets
                                 .entry((
                                     source_id.clone(),
@@ -562,8 +603,13 @@ impl TheoreticalTargetCache {
                                     venue.into(),
                                     Some(binding.clone()),
                                 ))
-                                .or_default()
-                                .base_quantity = *qty;
+                                .or_default();
+                            index.base_quantity = *qty;
+                            index.base_target = Some(ArchivedTarget {
+                                strategy_name: latest.position_strategy_name.clone(),
+                                template_symbol: None,
+                                cleared: false,
+                            });
                         }
                     }
                     state.latest.insert((source_id, binding), latest);
@@ -766,6 +812,8 @@ impl TheoreticalTargetCache {
                 "requested theoretical signals are in the offline archive"
             );
             let mut carry = CarriedInventory::new();
+            let mut opening = BTreeMap::new();
+            let mut overlapping = BTreeSet::new();
             let mut selected = Vec::new();
             let mut bindings = BTreeSet::new();
             for (tail, markets, values, base) in [
@@ -815,15 +863,31 @@ impl TheoreticalTargetCache {
                         }
                     }
                     if nav_start.is_some() {
-                        let mut key = market.clone();
-                        if !matches!(plan.models[&market.0], ExecutionModel::StrategyTwap(_)) {
-                            key.3 = None;
-                        }
-                        *carry.entry(key).or_default() += if first_index > 0 {
+                        let prefix = if first_index > 0 {
                             index.cumulative_quantity[first_index - 1]
                         } else {
                             index.base_quantity
                         };
+                        if !matches!(plan.models[&market.0], ExecutionModel::StrategyTwap(_)) {
+                            let mut key = market.clone();
+                            key.3 = None;
+                            *carry.entry(key).or_default() += prefix;
+                        } else {
+                            // An empty tail prefix must not replace stable history.
+                            let target = if first_index > 0 {
+                                Some(&values[index.positions[first_index - 1] - base].terms.target)
+                            } else {
+                                index.base_target.as_ref()
+                            };
+                            if let Some(target) = target {
+                                opening.insert(market, target);
+                            }
+                            if let Some(zero) = index.clear_baseline(first_index) {
+                                carry.insert(market.clone(), prefix - zero);
+                            } else {
+                                *carry.entry(market.clone()).or_default() += prefix;
+                            }
+                        }
                     }
                     selected.extend(
                         index
@@ -845,7 +909,7 @@ impl TheoreticalTargetCache {
                 };
                 if strategy
                     .as_deref()
-                    .is_some_and(|name| name != delta.terms.strategy_name)
+                    .is_some_and(|name| name != delta.terms.target.strategy_name)
                 {
                     continue;
                 }
@@ -853,14 +917,40 @@ impl TheoreticalTargetCache {
                 if nav_start
                     .is_some_and(|start| model.execution_ts_us(delta.received_at_us) < start)
                 {
-                    *carry.entry(delta.terms.market.clone()).or_default() += delta.delta_qty;
+                    let market = &delta.terms.market;
+                    if matches!(model, ExecutionModel::StrategyTwap(_)) {
+                        opening.insert(market, &delta.terms.target);
+                        // A later short clear can finish before a prior long TWAP.
+                        // Preserve their signed deltas until that TWAP completes.
+                        if delta.terms.target.cleared && !overlapping.contains(market) {
+                            carry.remove(market);
+                            continue;
+                        }
+                    }
+                    *carry.entry(market.clone()).or_default() += delta.delta_qty;
                 } else {
+                    if matches!(model, ExecutionModel::StrategyTwap(_))
+                        && nav_start.is_some_and(|start| delta.received_at_us < start)
+                    {
+                        overlapping.insert(&delta.terms.market);
+                    }
                     deltas.push(delta.for_query(model, &fee_rates)?);
+                }
+            }
+            let mut opening_windows = OpeningWindows::new();
+            for (market, target) in opening {
+                if let Some(binding) = &market.3
+                    && carry.get(market).is_some_and(|q| clean_zero(*q) != 0.0)
+                    && let Some(minutes) = plan.minutes(market, binding, target)
+                {
+                    opening_windows.entry((market.0.clone(), binding.clone()))
+                        .or_default().insert(minutes as usize);
                 }
             }
             carry.retain(|_, quantity| clean_zero(*quantity) != 0.0);
             let revision = state.query_revision(&source_ids, end);
             Ok(Some(TargetQueryInputs {
+                opening_windows,
                 deltas,
                 carry,
                 revision,
@@ -952,7 +1042,11 @@ fn ingest_target(
                     None
                 };
                 let terms = DeltaTerms {
-                    template_symbol,
+                    target: ArchivedTarget {
+                        strategy_name: next.position_strategy_name.clone(),
+                        template_symbol,
+                        cleared: separate && !next.targets.contains_key(&symbol),
+                    },
                     market: (
                         source.id.clone(),
                         symbol,
@@ -960,7 +1054,6 @@ fn ingest_target(
                         separate.then(|| account.binding_name.clone()),
                     ),
                     binding_name: account.binding_name.clone(),
-                    strategy_name: next.position_strategy_name.clone(),
                     fee_bits: archived_fee.map(f64::to_bits),
                     taker_fee_bits,
                 };
@@ -980,6 +1073,11 @@ fn ingest_target(
                     Some(index) => index,
                     None => state.markets.entry(terms.market.clone()).or_default(),
                 };
+                if terms.target.cleared {
+                    index
+                        .clears
+                        .push_back(index.retired_count + index.positions.len());
+                }
                 state.deltas.push_back(IndexedDelta {
                     terms,
                     received_at_us: next.received_at_us,
@@ -1305,6 +1403,7 @@ pub(crate) async fn load_timeline_with_models(
         return Ok(curve);
     }
     let Some(TargetQueryInputs {
+        mut opening_windows,
         replay,
         deltas,
         mut carry,
@@ -1432,6 +1531,13 @@ pub(crate) async fn load_timeline_with_models(
                     Some(&compute_targets.contributions),
                     &mut output,
                 )?;
+                for row in &mut output.strategies {
+                    if row.twap_minutes.is_empty() {
+                        row.opening_twap_minutes = opening_windows
+                            .remove(&(row.source_id.clone(), row.binding_name.clone()))
+                            .unwrap_or_default();
+                    }
+                }
                 anyhow::Ok(output)
             };
             if recent {

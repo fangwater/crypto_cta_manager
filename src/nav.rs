@@ -444,6 +444,12 @@ pub struct StrategyNavTimeline {
     pub points: Vec<NavTimelinePoint>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AlignedStrategySummary {
+    pub totals: NavTotals,
+    pub has_position: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct NavTimelineReport {
     pub valuation: &'static str,
@@ -468,7 +474,7 @@ pub struct NavTimelineReport {
     pub aligned_cta_summaries: BTreeMap<i64, NavTotals>,
     /// Exact strategy values at comparison endpoints, independent of downsampling.
     #[serde(skip)]
-    pub aligned_strategy_summaries: BTreeMap<i64, BTreeMap<String, NavTotals>>,
+    pub aligned_strategy_summaries: BTreeMap<i64, BTreeMap<String, AlignedStrategySummary>>,
 }
 
 impl NavTimelineReport {
@@ -3291,12 +3297,31 @@ fn rebuild_nav_timeline_with_cache(
                 if compare_strategies {
                     let strategies =
                         strategy_window_totals(&current, &strategy_baselines, &selected_symbol_set);
+                    // The report can extend beyond this comparison. Only the
+                    // FIFO at the exact cutoff can establish carried exposure.
+                    let held = endpoint
+                        .iter()
+                        .flat_map(|runtime| &runtime.strategy_states)
+                        .filter(|((_, symbol, _), state)| {
+                            selected_symbol_set.contains(symbol)
+                                && (!state.fifo.longs.is_empty() || !state.fifo.shorts.is_empty())
+                        })
+                        .map(|((name, _, _), _)| name.as_str())
+                        .collect::<BTreeSet<_>>();
                     aligned_strategy_summaries.insert(
                         ts,
                         strategies
                             .into_iter()
                             .filter(|(name, _)| is_cta_strategy(name))
-                            .map(|(name, totals)| (name.to_owned(), totals.cleaned()))
+                            .map(|(name, totals)| {
+                                (
+                                    name.to_owned(),
+                                    AlignedStrategySummary {
+                                        totals: totals.cleaned(),
+                                        has_position: held.contains(name),
+                                    },
+                                )
+                            })
                             .collect(),
                     );
                 }

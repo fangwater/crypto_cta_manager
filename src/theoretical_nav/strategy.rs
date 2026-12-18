@@ -116,6 +116,16 @@ impl StrategyWindows {
         Ok(schedules)
     }
 
+    pub(crate) fn includes(&self, source: &str, binding: &str) -> bool {
+        self.0
+            .get(source)
+            .is_some_and(|rows| rows.contains_key(binding))
+    }
+
+    pub(crate) fn sources(&self) -> impl Iterator<Item = &String> {
+        self.0.keys()
+    }
+
     pub(crate) fn apply(&self, mut models: ExecutionModels) -> NavPlan {
         for (source, windows) in &self.0 {
             if let Some(model @ (ExecutionModel::Twap5m | ExecutionModel::Vwap3m)) =
@@ -153,27 +163,42 @@ impl From<ExecutionModels> for NavPlan {
 }
 
 impl NavPlan {
+    pub(super) fn minutes(
+        &self,
+        market: &MarketKey,
+        binding: &str,
+        target: &ArchivedTarget,
+    ) -> Option<u32> {
+        // A deleted/rebound strategy must never inherit the new owner's parameters.
+        let window = self
+            .windows
+            .0
+            .get(&market.0)?
+            .get(binding)
+            .filter(|w| w.position == target.strategy_name)?;
+        Some(
+            window
+                .overrides
+                .get(target.template_symbol.as_ref().unwrap_or(&market.1))
+                .copied()
+                .unwrap_or(window.minutes),
+        )
+    }
+
     pub(super) fn model(&self, terms: &DeltaTerms) -> Result<ExecutionModel> {
-        let (source, symbol, _, _) = &terms.market;
+        let source = &terms.market.0;
         let model = self.models[source];
         if !matches!(model, ExecutionModel::StrategyTwap(_)) {
             return Ok(model);
         }
-        // A deleted/rebound strategy must never inherit the new owner's parameters.
-        let binding = self.windows.0[source]
-            .get(&terms.binding_name)
-            .filter(|w| w.position == terms.strategy_name)
+        let minutes = self
+            .minutes(&terms.market, &terms.binding_name, &terms.target)
             .ok_or_else(|| {
                 WindowError(format!(
                     "账户 {source} 的历史绑定 {} 无匹配的当前下单模板，无法回算 TWAP",
                     terms.binding_name
                 ))
             })?;
-        let minutes = binding
-            .overrides
-            .get(terms.template_symbol.as_ref().unwrap_or(symbol))
-            .copied()
-            .unwrap_or(binding.minutes);
         Ok(ExecutionModel::StrategyTwap(minutes))
     }
 }
@@ -183,6 +208,8 @@ pub struct StrategyNav {
     pub source_id: String,
     pub binding_name: String,
     pub twap_minutes: BTreeSet<usize>,
+    /// Current windows for carried holdings only. No execution in this interval.
+    pub opening_twap_minutes: BTreeSet<usize>,
     pub points: Vec<TheoreticalNavPoint>,
     /// Filled by the web projection only, outside the theoretical curve cache.
     pub actual_points: Vec<TheoreticalNavPoint>,
@@ -286,8 +313,11 @@ mod tests {
                 Some("alpha".into()),
             ),
             binding_name: "alpha".into(),
-            strategy_name: "current".into(),
-            template_symbol: Some("BTCUSDT".into()),
+            target: ArchivedTarget {
+                strategy_name: "current".into(),
+                template_symbol: Some("BTCUSDT".into()),
+                cleared: false,
+            },
             fee_bits: None,
             taker_fee_bits: None,
         };
@@ -295,9 +325,9 @@ mod tests {
             plan.model(&terms).unwrap(),
             ExecutionModel::StrategyTwap(60)
         );
-        terms.template_symbol = None;
+        terms.target.template_symbol = None;
         assert_eq!(plan.model(&terms).unwrap(), ExecutionModel::StrategyTwap(5));
-        terms.strategy_name = "former".into();
+        terms.target.strategy_name = "former".into();
         assert!(plan.model(&terms).unwrap_err().is::<WindowError>());
     }
 
@@ -535,6 +565,15 @@ mod tests {
         assert_eq!(query(60, 0, 60, 64).await.unwrap(), full);
         let carry = query(60, 62, 70, 160).await.unwrap();
         assert_eq!(carry.strategies.len(), 2);
+        assert!(carry.strategies.iter().all(|r| r.twap_minutes.is_empty()));
+        assert_eq!(
+            carry.strategies[0].opening_twap_minutes,
+            BTreeSet::from([60])
+        );
+        assert_eq!(
+            carry.strategies[1].opening_twap_minutes,
+            BTreeSet::from([5])
+        );
         assert_eq!(
             carry.strategies[0]
                 .points
@@ -553,6 +592,191 @@ mod tests {
         );
         assert_eq!(carry.points.last().unwrap().nav_change_after_fee_quote, 0.);
         assert_eq!(store.status().requests, 0);
+    }
+
+    #[tokio::test]
+    async fn archived_clear_removes_only_completed_strategy_carry_across_tail_and_retention() {
+        let mut config: AppConfig =
+            toml::from_str(include_str!("../../config/cta-manager.example.toml")).unwrap();
+        let id = config.sources[0].id.clone();
+        config.dashboard.strategy_twap_sources.insert(id.clone());
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = crate::manager_db::ManagerDb::open(dir.path()).unwrap();
+        let archive = Arc::new(PositionArchive::open(db).unwrap());
+        let cache = TheoreticalTargetCache::new(Arc::new(config), archive);
+        let at = |i: i64| (1000 + i) * MINUTE_US;
+        let ingest = |state: &mut TargetCacheState, i, qty| {
+            let strategy = PositionStrategy {
+                strategy_name: "p".into(),
+                targets: BTreeMap::from([(
+                    "BTCUSDT".into(),
+                    TargetPosition {
+                        qty,
+                        signal: 0,
+                        clear: false,
+                    },
+                )]),
+                symbol_order_strategy_overrides: Default::default(),
+                updated_at_us: at(i),
+            };
+            let mut account = published_account(&id, "a", if qty == 0. { 0. } else { 1. });
+            account.theoretical_fee_rate = Some(0.);
+            if i == 0 {
+                account.target_projection = Some(serde_json::from_value(serde_json::json!({
+                    "rules_fetched_at_us": 1, "targets": strategy.targets,
+                    "matched": {"BTCUSDC": {"symbol": "BTCUSDT", "source_contract_multiplier": 1,
+                        "target_contract_multiplier": 1, "quantity_multiplier": 1}},
+                    "filtered": {}
+                })).unwrap());
+            }
+            let msg = PositionUpdateMsg::from_strategy(at(i), 0, strategy, vec![], vec![account]);
+            ingest_target(&cache.config, state, &msg).unwrap();
+        };
+        let legacy = BTreeMap::from([(id.clone(), ExecutionModel::Twap5m)]);
+        let plan = StrategyWindows(BTreeMap::from([(
+            id.clone(),
+            BTreeMap::from([(
+                "a".into(),
+                BindingWindow {
+                    position: "p".into(),
+                    minutes: 5,
+                    overrides: Default::default(),
+                },
+            )]),
+        )]))
+        .apply(legacy.clone());
+        let ids = [id.clone()];
+        let read = |from, to, model| {
+            cache.ready_inputs(
+                Default::default(),
+                at(to),
+                &ids,
+                None,
+                Some(at(from)),
+                None,
+                model,
+                TimelineWait::Initial,
+            )
+        };
+        {
+            let mut state = cache.state.lock().unwrap();
+            ingest(&mut state, 0, 1e9);
+            ingest(&mut state, 10, 0.1);
+            let mut tail = TargetCacheState {
+                latest: state.latest.clone(),
+                ..Default::default()
+            };
+            ingest(&mut tail, 20, 0.);
+            state.tail_deltas = tail.deltas;
+            state.tail_markets = tail.markets;
+        }
+        cache.ready.store(true, Ordering::Release);
+        // A future zero must not erase the historical holding or a partial close.
+        assert_eq!(
+            read(16, 19, plan.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .carry
+                .len(),
+            1
+        );
+        {
+            let partial = read(23, 26, plan.clone()).await.unwrap().unwrap();
+            assert_eq!(partial.carry.len(), 1);
+            assert_eq!(partial.deltas.len(), 1);
+        }
+        // The historical sum has a real rounding error above the usual epsilon.
+        let residue = 1e9_f64 + (0.1 - 1e9) - 0.1;
+        assert!(residue.abs() > ZERO_EPSILON);
+        assert_eq!(
+            read(27, 28, legacy.into())
+                .await
+                .unwrap()
+                .unwrap()
+                .carry
+                .values()
+                .next(),
+            Some(&residue)
+        );
+        assert!(
+            read(27, 28, plan.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .carry
+                .is_empty()
+        );
+        {
+            let mut state = cache.state.lock().unwrap();
+            state.tail_markets.clear();
+            state.tail_deltas.clear();
+            ingest(&mut state, 20, 0.);
+            state.retire_before((at(21), 0)).unwrap();
+            assert!(state.delta_terms.is_empty());
+        }
+        assert!(
+            read(27, 28, plan.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .carry
+                .is_empty()
+        );
+        // Another binding's long duration can leave this completed clear
+        // inside the conservative scan range.
+        let mut slow = plan.clone();
+        *slow.models.values_mut().next().unwrap() = ExecutionModel::StrategyTwap(60);
+        {
+            let mut state = cache.state.lock().unwrap();
+            *state = TargetCacheState::default();
+            ingest(&mut state, 0, 1e9);
+            ingest(&mut state, 10, 0.1);
+            ingest(&mut state, 20, 0.);
+            ingest(&mut state, 30, 1e-10);
+        }
+        assert!(
+            read(27, 28, slow.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .carry
+                .is_empty()
+        );
+        // An earlier mapped 60-minute order still overlaps the start, so
+        // the completed five-minute clear must remain in the signed sum.
+        {
+            let mut crossed = slow.clone();
+            crossed
+                .windows
+                .0
+                .get_mut(&id)
+                .unwrap()
+                .get_mut("a")
+                .unwrap()
+                .overrides
+                .insert("BTCUSDC".into(), 60);
+            let partial = read(27, 28, crossed).await.unwrap().unwrap();
+            assert_eq!(partial.deltas.len(), 1);
+            assert_eq!(
+                partial.deltas[0].execution_model,
+                ExecutionModel::StrategyTwap(60)
+            );
+            assert_eq!(partial.carry.values().next(), Some(&-1e9));
+        }
+        for model in [slow, plan.clone()] {
+            let reopened = read(36, 37, model).await.unwrap().unwrap();
+            assert_eq!(reopened.carry.len(), 1);
+            assert!((reopened.carry.values().next().unwrap() - 1e-10).abs() < 1e-20);
+        }
+        cache
+            .state
+            .lock()
+            .unwrap()
+            .retire_before((at(21), 0))
+            .unwrap();
+        let reopened = read(36, 37, plan).await.unwrap().unwrap();
+        assert!((reopened.carry.values().next().unwrap() - 1e-10).abs() < 1e-20);
     }
 
     #[test]

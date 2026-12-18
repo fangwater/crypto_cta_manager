@@ -789,7 +789,17 @@ mod tests {
                 .unwrap();
             assert_eq!(paired.aligned_cta_summaries[&cut], standalone.cta_summary);
             assert_eq!(
-                paired.aligned_strategy_summaries[&cut]["alpha"],
+                paired.aligned_strategy_summaries[&cut]["alpha"].has_position,
+                standalone
+                    .strategy_points
+                    .iter()
+                    .find(|s| s.strategy == "alpha")
+                    .unwrap()
+                    .symbol_count
+                    > 0
+            );
+            assert_eq!(
+                paired.aligned_strategy_summaries[&cut]["alpha"].totals,
                 standalone
                     .strategy_points
                     .iter()

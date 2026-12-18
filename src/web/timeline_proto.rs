@@ -89,6 +89,7 @@ fn metadata(snapshot: &TimelineSnapshot, view: View) -> Value {
                 "source_id": row.source_id,
                 "binding_name": row.binding_name,
                 "twap_minutes": row.twap_minutes,
+                "opening_twap_minutes": row.opening_twap_minutes,
                 "actual_points": [],
                 "actual_unavailable_reason": row.actual_unavailable_reason,
                 "points": [],
@@ -542,9 +543,16 @@ mod tests {
             nav_change_after_fee_quote: 7.25,
             ..Default::default()
         };
-        report
-            .aligned_strategy_summaries
-            .insert(end, BTreeMap::from([("alpha".into(), value)]));
+        report.aligned_strategy_summaries.insert(
+            end,
+            BTreeMap::from([(
+                "alpha".into(),
+                crate::nav::AlignedStrategySummary {
+                    totals: value,
+                    has_position: true,
+                },
+            )]),
+        );
         let make = |source: &str, binding: &str| StrategyNav {
             source_id: source.into(),
             binding_name: binding.into(),
@@ -571,6 +579,60 @@ mod tests {
         report.aligned_strategy_summaries.clear();
         attach(&mut rows, &report, start, end);
         assert!(rows[0].actual_points.is_empty() && rows[0].actual_unavailable_reason.is_some());
+    }
+
+    #[test]
+    fn actual_only_rows_use_exact_position_or_activity_and_have_no_theory_curve() {
+        use super::super::strategy_comparison::attach_configured;
+        let mut snapshot = snapshot();
+        let report = &mut snapshot.report;
+        let start = report.start_ts_us;
+        let cut = start + 1;
+        // The fixture normally includes a tiny rebate at the first point.
+        // This case has no activity at all until after the cutoff.
+        report.strategy_points[0].points[0].totals = NavTotals::default();
+        let end = report.end_ts_us;
+        let rows = &mut snapshot.theoretical[0].strategies;
+        let configured = |source: &str, name: &str| source == "account" && name == "alpha";
+        report
+            .aligned_strategy_summaries
+            .insert(cut, BTreeMap::from([("alpha".into(), Default::default())]));
+        attach_configured(rows, report, start, cut, configured);
+        assert!(
+            rows.is_empty(),
+            "later position must not leak into the cutoff"
+        );
+        report
+            .aligned_strategy_summaries
+            .get_mut(&cut)
+            .unwrap()
+            .get_mut("alpha")
+            .unwrap()
+            .has_position = true;
+        attach_configured(rows, report, start, cut, configured);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].actual_points.last().unwrap().ts_us, cut);
+        assert!(rows[0].points.is_empty());
+        rows.clear();
+        attach_configured(rows, report, start, end, |_, _| false);
+        assert!(rows.is_empty());
+        report.strategy_points[0].symbol_count = 0;
+        report.strategy_points[0].gross_position_value_quote = 0.;
+        attach_configured(rows, report, start, end, configured);
+        attach_configured(rows, report, start, end, configured);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0]
+                .actual_points
+                .last()
+                .unwrap()
+                .nav_change_before_fee_quote,
+            3.125
+        );
+        let msg =
+            Timeline::decode(encode(&snapshot, View::Theoretical).unwrap().as_slice()).unwrap();
+        assert_eq!(msg.curves.len(), 1);
+        assert_eq!(msg.curves[0].kind, CurveKind::StrategyActual as i32);
     }
 
     #[test]

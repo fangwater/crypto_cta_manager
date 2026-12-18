@@ -154,3 +154,22 @@ test('TWAP picker uses source and binding together and defaults to a comparable 
   assert.deepEqual([...selectedBindings([first], null)], [first.key])
   assert.equal(selectedBindings([], null).size, 0)
 })
+
+test('opening windows describe unchanged holdings without implying trades or manufacturing theoretical PnL', async () => {
+  const { comparisonEntries, selectedBindings, strategyWindowLabel } = await import('../src/lib/strategyComparison.ts')
+  const { strategyTwapWindows } = await import('../src/lib/navComparison.ts')
+  const point = { ts_us: 99, nav_change_after_fee_quote: -0.01, estimated_trading_fee_quote: 0 }
+  const held = { source_id: 's', binding_name: 'held', twap_minutes: [], opening_twap_minutes: [5, 60], points: [point], actual_points: [point] }
+  const residual = { ...held, binding_name: 'residual', points: [], opening_twap_minutes: [] }
+  assert.equal(strategyWindowLabel(held), '5 / 60 分钟 · 区间内未调仓')
+  assert.equal(strategyWindowLabel({ ...held, opening_twap_minutes: undefined }), '时长未知 · 区间内未调仓')
+  assert.equal(strategyWindowLabel(residual), '仅实际净值')
+  assert.equal(strategyTwapWindows([held, residual]), '')
+  const entries = comparisonEntries([residual, held], 'after')
+  assert.equal(entries[0].actual, -0.01)
+  assert.equal(entries[0].actualFee, 0)
+  assert.equal(entries[0].theory, null)
+  assert.equal(entries[0].theoryFee, null)
+  assert.equal(entries[0].gap, null)
+  assert.deepEqual([...selectedBindings(entries, null)], [entries[1].key])
+})

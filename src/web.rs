@@ -2372,11 +2372,13 @@ async fn rebuild_timeline_snapshot_projected(
     let include_theory =
         request.selected_symbols.is_empty() && query.include_theoretical.unwrap_or(true);
     let as_of = unix_now_us();
+    let mut windows = crate::theoretical_nav::StrategyWindows::default();
     let models = include_theory.then(|| {
         let models = crate::theoretical_execution::resolve_models(&state.config, &sources)?;
         // Apply per-source switches before enumerating references. Opted-in
         // RapidX sources contribute a single strategy TWAP just like native ones.
-        let plan = state.strategy_windows(&sources)?.apply(models);
+        windows = state.strategy_windows(&sources)?;
+        let plan = windows.apply(models);
         Ok::<_, anyhow::Error>(
             crate::theoretical_execution::references_for_models(&state.config, &plan.models)
                 .into_iter()
@@ -2537,7 +2539,7 @@ async fn rebuild_timeline_snapshot_projected(
                             let totals = cta_totals(&aligned, aligned.cta_summary);
                             if use_strategy_allocation
                                 && sources.len() == 1
-                                && !reference.strategies.is_empty()
+                                && windows.sources().next().is_some()
                             {
                                 comparisons.insert(point.ts_us, aligned);
                             }
@@ -2561,6 +2563,7 @@ async fn rebuild_timeline_snapshot_projected(
     }
     strategy_comparison::project(
         &mut theoretical,
+        &windows,
         use_strategy_allocation,
         &report,
         &comparisons,

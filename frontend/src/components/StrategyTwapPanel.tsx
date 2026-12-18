@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
 import type { FeeMode, TheoreticalStrategyNav } from '../types'
 import { money, signedClass, timestampUs } from '../format'
-import { comparisonEntries, selectedBindings } from '../lib/strategyComparison'
+import { comparisonEntries, selectedBindings, strategyWindowLabel } from '../lib/strategyComparison'
 import { NavTimelineChart, strategyColor } from './NavTimelineChart'
 
 function Amount({ value, cost = false }: { value: number | null, cost?: boolean }) {
@@ -23,7 +23,7 @@ export function StrategyTwapPanel({ rows, feeMode, embedded = false }: {
     else next.add(key)
     setSelected(next)
   }
-  const last = rows[0]?.points.at(-1)
+  const last = rows[0]?.points.at(-1) ?? rows[0]?.actual_points?.at(-1)
   if (!last) return <div className="chart-notice" role="status">暂无可对比的策略净值点</div>
   const fee = feeMode === 'after' ? '费后' : '费前'
   return (
@@ -59,7 +59,7 @@ export function StrategyTwapPanel({ rows, feeMode, embedded = false }: {
                 <input type="checkbox" checked={checked.has(key)} onChange={() => toggle(key)} />
                 <span className="series-swatch" style={{ backgroundColor: strategyColor(colorIndex) }} />
                 <span className="twap-binding">{row.binding_name}
-                  <small>{row.twap_minutes.length ? row.twap_minutes.join(' / ') + ' 分钟' : '仅期初持仓'}
+                  <small>{strategyWindowLabel(row)}
                     {multiSource && ' · ' + row.source_id}
                   </small>
                 </span>
@@ -72,7 +72,7 @@ export function StrategyTwapPanel({ rows, feeMode, embedded = false }: {
         <table>
           <thead>
             <tr>
-              <th>策略绑定</th><th>账户</th><th className="numeric">TWAP（分钟）</th>
+              <th>策略绑定</th><th>账户</th><th className="numeric">TWAP / 状态</th>
               <th className="numeric">理论净值</th><th className="numeric">实际净值</th>
               <th className="numeric">理论 − 实际</th>
               <th className="numeric">理论手续费</th><th className="numeric">实际手续费</th>
@@ -83,7 +83,7 @@ export function StrategyTwapPanel({ rows, feeMode, embedded = false }: {
               <tr key={key}>
                 <td><label><input type="checkbox" checked={checked.has(key)} onChange={() => toggle(key)} /> {row.binding_name}</label></td>
                 <td>{row.source_id}</td>
-                <td className="numeric mono">{row.twap_minutes.join(' / ') || '仅期初持仓'}</td>
+                <td className="numeric mono">{strategyWindowLabel(row)}</td>
                 <Amount value={theory} />
                 {reason ? <td className="text-muted">{reason}</td> : <Amount value={actual} />}
                 <Amount value={gap} cost />
