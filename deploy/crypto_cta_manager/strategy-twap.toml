@@ -1,0 +1,33 @@
+# el01 only. Merge these two keys into the live [dashboard] section.
+# Keep explicit source IDs so future accounts retain their own settings.
+[dashboard]
+strategy_twap_minutes = { rbf = 5, rbf_default = 5 }
+strategy_twap_sources = [
+    "binance_exec_701_pan_20",
+    "binance_exec_cta2024_902_15",
+    "binance_exec_dzy202412_22",
+    "binance_exec_dzy_cta_alpha_16",
+    "binance_exec_fxhb_bk_27",
+    "binance_exec_fxhb_min_26",
+    "binance_exec_lgq_rx04_23",
+    "binance_exec_pan_zy_group27_21",
+    "binance_exec_trade01",
+    "binance_exec_trade02",
+    "binance_exec_trade03",
+    "binance_exec_trade04",
+    "binance_exec_trade06",
+    "binance_exec_trade07",
+    "binance_exec_trade08",
+    "binance_exec_trade09",
+    "binance_exec_trade10",
+    "binance_exec_trade11",
+    "binance_exec_trade12",
+    "binance_exec_trade13",
+    "binance_exec_trade14",
+    "binance_exec_xy_lxy21_05",
+    "okex_exec_bnhyugbv_24",
+    "okex_exec_ddu01_19",
+    "okex_exec_dzy06_17",
+    "okex_exec_lixiaowen_25",
+    "okex_exec_lxy03_18",
+]
