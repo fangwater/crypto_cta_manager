@@ -17,6 +17,10 @@ struct Args {
     #[arg(long, default_value = "config/cta-manager.toml")]
     config: PathBuf,
 
+    /// Run only the independent filesystem watchdog without starting Exec checks.
+    #[arg(long)]
+    disk_only: bool,
+
     /// Run one check and exit.
     #[arg(long)]
     once: bool,
@@ -63,6 +67,9 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     let config = AppConfig::load(&args.config)?;
+    if args.disk_only {
+        return monitor::disk::run(&config, args.once, args.dry_run).await;
+    }
     let settings = MonitorSettings::load(&args.config, &config)?;
     monitor::run(
         config,

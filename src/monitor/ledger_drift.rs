@@ -362,6 +362,8 @@ mod tests {
             target_qty: Some(qty),
             pending_qty: Some(0.0),
             live_order_qty: Some(if settled { 0.0 } else { 0.01 }),
+            paced_twap: false,
+            delta_usdt: None,
             remaining_batches: 0,
             estimated_completion_ts_ms: 0,
             execution_complete: settled,

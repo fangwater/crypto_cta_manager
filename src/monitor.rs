@@ -26,7 +26,9 @@ use crate::redis_runtime::{ExecTargetSnapshot, RedisRuntime};
 use crate::rocks_source::{RawRocksRecord, latest_column_families, with_read_only_source};
 use crate::viz_snapshot::{ExecStateSnapshot, VizSnapshotClient};
 
+pub mod disk;
 mod ledger_drift;
+mod marks;
 
 const RECENT_COLUMN_FAMILIES: [&str; 5] = [
     "uniform_orders",
@@ -180,6 +182,7 @@ struct MarketFeedState {
     /// Latest local receive time per (venue, symbol).
     latest: BTreeMap<(String, String), i64>,
     last_any_by_venue: BTreeMap<String, i64>,
+    okx_mark_us: Option<i64>,
 }
 
 #[derive(Clone, Default)]
@@ -200,13 +203,20 @@ impl MarketFeed {
             if venue.is_empty() || !seen.insert(venue.clone()) {
                 continue;
             }
+            if venue == "okex-futures" {
+                let state = Arc::clone(&feed.state);
+                thread::Builder::new()
+                    .name("cta-monitor-okx-marks".into())
+                    .spawn(move || market_subscription_loop("okex-futures".into(), state, true))
+                    .expect("failed to spawn OKX mark subscriber");
+            }
             let state = Arc::clone(&feed.state);
             thread::Builder::new()
                 .name(format!(
                     "cta-monitor-market-{}",
                     sanitize_thread_name(&venue)
                 ))
-                .spawn(move || market_subscription_loop(venue, state))
+                .spawn(move || market_subscription_loop(venue, state, false))
                 .expect("failed to spawn CTA monitor market subscriber");
         }
         feed
@@ -235,29 +245,41 @@ impl MarketFeed {
     }
 }
 
-fn market_subscription_loop(venue: String, state: Arc<RwLock<MarketFeedState>>) {
+fn market_subscription_loop(venue: String, state: Arc<RwLock<MarketFeedState>>, marks: bool) {
     loop {
-        if let Err(error) = run_market_subscription(&venue, &state) {
+        if let Err(error) = run_market_subscription(&venue, &state, marks) {
             warn!(venue = %venue, error = %error, "CTA monitor market subscriber stopped; retrying");
             thread::sleep(Duration::from_secs(1));
         }
     }
 }
 
-fn run_market_subscription(venue: &str, state: &Arc<RwLock<MarketFeedState>>) -> Result<()> {
-    let node_name = format!("cta_monitor_market_{}", sanitize_thread_name(venue));
+fn run_market_subscription(
+    venue: &str,
+    state: &Arc<RwLock<MarketFeedState>>,
+    marks: bool,
+) -> Result<()> {
+    let node_name = if marks {
+        "cta_monitor_okx_marks".into()
+    } else {
+        format!("cta_monitor_market_{}", sanitize_thread_name(venue))
+    };
     let node = NodeBuilder::new()
         .name(&NodeName::new(&node_name)?)
         .create::<ipc::Service>()
         .with_context(|| format!("failed to create market monitor node {node_name}"))?;
-    let service_name = format!("spread_pbs/{venue}/ask_bid_spread");
+    let service_name = if marks {
+        format!("dat_pbs/{venue}/derivatives")
+    } else {
+        format!("spread_pbs/{venue}/ask_bid_spread")
+    };
     let service = loop {
         match node
             .service_builder(&ServiceName::new(&service_name)?)
             .publish_subscribe::<[u8; MARKET_PAYLOAD_BYTES]>()
             .max_publishers(1)
             .max_subscribers(MARKET_MAX_SUBSCRIBERS)
-            .history_size(MARKET_HISTORY_SIZE)
+            .history_size(if marks { 50 } else { MARKET_HISTORY_SIZE })
             .subscriber_max_buffer_size(MARKET_SUBSCRIBER_BUFFER)
             .open()
         {
@@ -267,7 +289,7 @@ fn run_market_subscription(venue: &str, state: &Arc<RwLock<MarketFeedState>>) ->
                     venue,
                     service_name,
                     error = ?error,
-                    "waiting for market BBO IPC service"
+                    "waiting for market IPC service"
                 );
                 thread::sleep(Duration::from_secs(1));
             }
@@ -278,11 +300,19 @@ fn run_market_subscription(venue: &str, state: &Arc<RwLock<MarketFeedState>>) ->
         .buffer_size(MARKET_SUBSCRIBER_BUFFER)
         .create()
         .with_context(|| format!("failed to subscribe to {service_name}"))?;
-    info!(venue, service_name, "CTA monitor market BBO subscribed");
+    info!(venue, service_name, "CTA monitor market feed subscribed");
 
     loop {
         match subscriber.receive() {
             Ok(Some(sample)) => {
+                if marks {
+                    if let Some(ts) = marks::timestamp_us(sample.payload(), unix_time_us())
+                        && let Ok(mut guard) = state.write()
+                    {
+                        guard.okx_mark_us = Some(ts.max(guard.okx_mark_us.unwrap_or_default()));
+                    }
+                    continue;
+                }
                 let Some(quote) = parse_ask_bid_spread(sample.payload()) else {
                     continue;
                 };
@@ -550,6 +580,24 @@ fn check_market(config: &AppConfig, market: &MarketFeed, now_us: i64) -> Vec<Mon
     let stale_us = seconds_to_us(config.monitor.market_stale_secs);
     let mut issues = Vec::new();
     for venue in venues {
+        if venue == "okex-futures"
+            && market
+                .state
+                .read()
+                .ok()
+                .and_then(|s| s.okx_mark_us)
+                .is_none_or(|ts| now_us.saturating_sub(ts) > stale_us)
+        {
+            issues.push(MonitorIssue::new(
+                "market",
+                "okex-futures:mark",
+                "global",
+                format!(
+                    "OKX 合约标记价已超过 {} 秒没有有效更新，检查 dps_ok_fu，持仓估值可能异常",
+                    config.monitor.market_stale_secs
+                ),
+            ));
+        }
         if symbols.is_empty() {
             let age = market
                 .last_any(&venue)
@@ -615,6 +663,7 @@ async fn check_source(
     let mut issues = Vec::new();
     let mut position_snapshot = None;
     let source_id = source.id.clone();
+    let mut stale_limits = HashMap::new();
     let order_source = source.clone();
     let order_monitor = monitor.clone();
     match tokio::task::spawn_blocking(move || {
@@ -625,14 +674,17 @@ async fn check_source(
                 order_monitor.recent_order_records,
             )?;
             if !records.contains_key("uniform_orders") {
-                return Ok(vec![issue(
-                    "orders",
-                    "uniform-orders-cf",
-                    &order_source,
-                    "订单 RocksDB 缺少 uniform_orders column family",
-                )]);
+                return Ok((
+                    vec![issue(
+                        "orders",
+                        "uniform-orders-cf",
+                        &order_source,
+                        "订单 RocksDB 缺少 uniform_orders column family",
+                    )],
+                    HashMap::new(),
+                ));
             }
-            Ok(check_orders(
+            Ok(scan_orders(
                 &order_source,
                 &order_monitor,
                 &records,
@@ -643,7 +695,10 @@ async fn check_source(
     })
     .await
     {
-        Ok(Ok(order_issues)) => issues.extend(order_issues),
+        Ok(Ok((order_issues, candidates))) => {
+            issues.extend(order_issues);
+            stale_limits = candidates;
+        }
         Ok(Err(error)) => {
             issues.push(issue(
                 "orders",
@@ -674,19 +729,23 @@ async fn check_source(
     }
 
     match (check_execution_position, source.exec_viz_origin()) {
-        (false, _) => {}
+        // The position switch disables position alerts, not order checks.
+        // A quiet NEW limit alone may need read-only plan evidence.
+        (false, None) => {}
+        (false, Some(_)) if stale_limits.is_empty() => {}
         (true, None) => issues.push(issue(
             "position",
             "endpoint",
             &source,
             "未配置 Exec Viz snapshot 地址，无法确认仓位执行状态",
         )),
-        (true, Some(origin)) => {
+        (_, Some(origin)) => {
             // Configured positions come from the Redis Exec ledgers; a
             // failed read must skip the account comparison, not compare
             // against an empty map.
             let configured = match redis.load_exec_target_snapshot(&source).await {
                 Ok(snapshot) => Some(snapshot),
+                Err(_) if !check_execution_position => None,
                 Err(error) => {
                     issues.push(issue(
                         "position",
@@ -699,15 +758,37 @@ async fn check_source(
             };
             match viz.load_exec_state(&source_id, origin).await {
                 Ok(snapshot) => {
-                    issues.extend(check_position(
-                        &source,
-                        &monitor,
-                        &snapshot,
-                        configured.as_ref(),
-                        unix_time_us(),
-                    ));
-                    position_snapshot = Some(snapshot);
+                    let now = unix_time_us();
+                    if !stale_limits.is_empty()
+                        && snapshot.position_ready
+                        && snapshot.source_id == source.id
+                        && position_snapshot_fresh(&snapshot, &monitor, now)
+                        && let Some(targets) = &configured
+                    {
+                        let live = snapshot
+                            .rows
+                            .iter()
+                            .filter(|row| row_matches_paced_plan(row, &snapshot, targets, &monitor))
+                            .map(|row| ((row.strategy_name.as_str(), row.symbol.as_str()), row))
+                            .collect::<HashMap<_, _>>();
+                        issues.retain(|issue| {
+                            !stale_limits.get(&issue.key).is_some_and(|order| {
+                                working_paced_limit(order, &live, &monitor, now)
+                            })
+                        });
+                    }
+                    if check_execution_position {
+                        issues.extend(check_position(
+                            &source,
+                            &monitor,
+                            &snapshot,
+                            configured.as_ref(),
+                            now,
+                        ));
+                        position_snapshot = Some(snapshot);
+                    }
                 }
+                Err(_) if !check_execution_position => {}
                 Err(error) => issues.push(issue(
                     "position",
                     "snapshot",
@@ -865,6 +946,7 @@ fn has_terminal_native_repair(
     Ok(false)
 }
 
+#[cfg(test)]
 fn check_orders(
     source: &SourceConfig,
     monitor: &MonitorConfig,
@@ -872,6 +954,17 @@ fn check_orders(
     now_us: i64,
     repair_db: Option<&rocksdb::DB>,
 ) -> Vec<MonitorIssue> {
+    scan_orders(source, monitor, records, now_us, repair_db).0
+}
+
+fn scan_orders(
+    source: &SourceConfig,
+    monitor: &MonitorConfig,
+    records: &BTreeMap<String, Vec<RawRocksRecord>>,
+    now_us: i64,
+    repair_db: Option<&rocksdb::DB>,
+) -> (Vec<MonitorIssue>, HashMap<String, UniformOrderEvent>) {
+    let mut stale_limits = HashMap::new();
     let mut issues = Vec::new();
     let mut latest_orders = HashMap::<i64, (UniformOrderEvent, &RawRocksRecord)>::new();
     let mut order_activity = HashMap::<i64, i64>::new();
@@ -993,7 +1086,7 @@ fn check_orders(
                     ),
                 }
             }
-            issues.push(issue(
+            let stale = issue(
                 "orders",
                 &format!("stale:{}", event.client_order_id),
                 source,
@@ -1004,11 +1097,15 @@ fn check_orders(
                     event.status,
                     age_us / 1_000_000
                 ),
-            ));
+            );
+            if event.status == "NEW" && event.order_type == "LIMIT" {
+                stale_limits.insert(stale.key.clone(), event.clone());
+            }
+            issues.push(stale);
         }
     }
 
-    issues
+    (issues, stale_limits)
 }
 
 fn record_key_ts_us(key: &[u8]) -> Option<i64> {
@@ -1129,6 +1226,89 @@ fn position_snapshot_fresh(
     snapshot.snapshot_ts_ms > 0 && age_ms <= monitor.position_stale_secs as i64 * 1_000
 }
 
+fn row_matches_paced_plan(
+    row: &crate::viz_snapshot::ExecStateRowSnapshot,
+    snapshot: &ExecStateSnapshot,
+    configured: &ExecTargetSnapshot,
+    monitor: &MonitorConfig,
+) -> bool {
+    row.paced_twap
+        && !row.execution_complete
+        && row.position_allocated != Some(false)
+        && row.estimated_completion_ts_ms > 0
+        && row.source_updated_at_ms > 0
+        && row.source_updated_at_ms <= snapshot.snapshot_ts_ms
+        && configured
+            .strategies
+            .get(&row.strategy_name)
+            .is_some_and(|strategy| {
+                strategy.family == "batch_exec"
+                    && strategy.updated_at_us / 1000 == row.source_updated_at_ms
+                    && strategy.targets.get(&row.symbol).is_some_and(|expected| {
+                        row.target_qty.is_some_and(|target| {
+                            (target - expected).abs()
+                                <= monitor.position_tolerance
+                                    * expected.abs().max(target.abs()).max(1.)
+                        })
+                    })
+            })
+}
+
+// A resting NEW maker can be quiet for the whole Paced window. Never extend
+// partial fills, unknown statuses, old generations or an unconfirmed owner.
+fn working_paced_limit(
+    order: &UniformOrderEvent,
+    live: &HashMap<(&str, &str), &crate::viz_snapshot::ExecStateRowSnapshot>,
+    monitor: &MonitorConfig,
+    now_us: i64,
+) -> bool {
+    if order.status != "NEW"
+        || order.order_type != "LIMIT"
+        || order.amount_update != 0.
+        || !order.amount_initial.is_finite()
+        || order.amount_initial <= 0.
+    {
+        return false;
+    }
+    let symbol = crate::exec_routing::target_symbol(&order.symbol, order.venue_code);
+    let created = if order.signal_ts_us > 0 {
+        order.signal_ts_us
+    } else {
+        order.create_ts_us
+    };
+    let quantity = |key: &str, generation: Option<i64>| -> Option<f64> {
+        let name = key.strip_prefix("batch_exec:")?;
+        let row = live.get(&(name, symbol.as_str()))?;
+        let qty = row.live_order_qty?;
+        let end = row.estimated_completion_ts_ms.saturating_mul(1000);
+        if !matches!(
+            (order.side.as_str(), qty.is_sign_positive()),
+            ("BUY", true) | ("SELL", false)
+        ) || created / 1000 < row.source_updated_at_ms
+            || created > end
+            || generation.is_some_and(|g| g / 1000 < row.source_updated_at_ms || g > created)
+            || now_us > end.saturating_add(seconds_to_us(monitor.execution_grace_secs))
+            || qty.abs() <= monitor.position_tolerance
+        {
+            return None;
+        }
+        Some(qty.abs())
+    };
+    let available = if let Some(json) = order.from_key_text.strip_prefix("paced_exec:") {
+        // The uniform decoder already validated the frozen owner partition.
+        let Ok(legs) = serde_json::from_str::<Vec<(String, i64, i64, i64)>>(json) else {
+            return false;
+        };
+        legs.into_iter()
+            .try_fold(0., |sum, (owner, generation, _, _)| {
+                quantity(&owner, Some(generation)).map(|q| sum + q)
+            })
+    } else {
+        quantity(&order.from_key_text, None)
+    };
+    available.is_some_and(|q| q + monitor.position_tolerance >= order.amount_initial)
+}
+
 fn check_position(
     source: &SourceConfig,
     monitor: &MonitorConfig,
@@ -1158,6 +1338,9 @@ fn check_position(
             format!("Exec Viz snapshot source_id 不匹配: {}", snapshot.source_id),
         ));
     }
+    let grace_ms = seconds_to_us(monitor.execution_grace_secs) / 1000;
+    let mut paced_gaps = HashMap::<&str, f64>::new();
+    let mut overdue = BTreeMap::<&str, Vec<String>>::new();
     let mut account_qty_by_symbol = HashMap::<&str, f64>::new();
     let mut live_order_abs_by_symbol = HashMap::<&str, f64>::new();
     let mut accepted_residual_by_symbol = HashMap::<&str, f64>::new();
@@ -1180,9 +1363,47 @@ fn check_position(
                 account_qty_by_symbol.insert(row.symbol.as_str(), account_qty);
             }
         }
-        *live_order_abs_by_symbol
-            .entry(row.symbol.as_str())
-            .or_insert(0.0) += row.live_order_qty.unwrap_or(0.0).abs();
+        // Paced uses a fixed Exec deadline per active target (including symbol
+        // overrides and taker-only closes). The last release may already have
+        // consumed its slot even though the parent is still within its window.
+        // Never let one parent's deadline or live orders defer another parent.
+        let paced = snapshot.position_ready
+            && snapshot.source_id == source.id
+            && configured.is_some_and(|c| row_matches_paced_plan(row, snapshot, c, monitor));
+        if paced && let (Some(target), Some(current)) = (row.target_qty, row.current_qty) {
+            let gap = target - current;
+            let tolerance = monitor.position_tolerance * target.abs().max(current.abs()).max(1.);
+            let deadline = row.estimated_completion_ts_ms;
+            let value = row
+                .delta_usdt
+                .map(f64::abs)
+                .filter(|v| *v > 0.)
+                .or_else(|| {
+                    row.current_usdt
+                        .filter(|v| *v != 0. && current != 0.)
+                        .map(|v| (gap * v / current).abs())
+                });
+            let expired = now_ms > deadline.saturating_add(grace_ms);
+            let actionable =
+                gap.abs() > tolerance && value.is_none_or(|v| v > monitor.position_residual_usdt);
+            if expired && actionable {
+                overdue.entry(&row.strategy_name).or_default().push(format!(
+                    "{} 目标 {target:.8} 当前 {current:.8} 超期 {} 秒，剩余 {} 批",
+                    row.symbol,
+                    (now_ms - deadline) / 1000,
+                    row.remaining_batches
+                ));
+            }
+            // Subtract only this signed gap, whether still scheduled or already
+            // reported. Unrelated account discrepancies remain actionable.
+            if !expired || actionable {
+                *paced_gaps.entry(&row.symbol).or_default() += gap;
+            }
+        } else {
+            *live_order_abs_by_symbol
+                .entry(row.symbol.as_str())
+                .or_default() += row.live_order_qty.unwrap_or(0.0).abs();
+        }
         if row.execution_complete
             && matches!(
                 row.completion_reason.as_str(),
@@ -1197,7 +1418,8 @@ fn check_position(
                     .or_insert(0.0) += target - current;
             }
         }
-        if !row.execution_complete
+        if !row.paced_twap
+            && !row.execution_complete
             && row.remaining_batches > 0
             && row.estimated_completion_ts_ms > 0
         {
@@ -1225,7 +1447,12 @@ fn check_position(
     // position (Exec Viz): alert only when the gap has no live order quantity
     // working on it and the symbol has been quiet past the execution grace
     // window. None means the Redis read failed and the check is skipped.
-    let grace_ms = monitor.execution_grace_secs as i64 * 1_000;
+    for (strategy, details) in overdue {
+        let count = details.len();
+        let sample = details.into_iter().take(5).collect::<Vec<_>>().join("；");
+        issues.push(issue("position", &format!("paced-overdue:{strategy}"), source,
+            format!("Paced TWAP 策略 {strategy} 有 {count} 个币种超过各自截止时间及 {} 秒宽限期，{sample}", monitor.execution_grace_secs)));
+    }
     if let Some(configured) = configured {
         if snapshot.position_ready {
             issues.extend(check_strategy_config_applied(
@@ -1267,7 +1494,8 @@ fn check_position(
                 .get(symbol)
                 .copied()
                 .unwrap_or(0.0);
-            let unexplained_gap = gap - accepted_residual;
+            let unexplained_gap =
+                gap - accepted_residual - paced_gaps.get(symbol).copied().unwrap_or_default();
             if unexplained_gap.abs() <= tolerance {
                 continue;
             }
@@ -1542,9 +1770,10 @@ impl AlertTracker {
             let due = if issue.informational {
                 state.last_sent.is_none() || state.notification_value != issue.notification_value
             } else {
-                state
-                    .last_sent
-                    .is_none_or(|last_sent| now.duration_since(last_sent) >= repeat)
+                state.notification_value != issue.notification_value
+                    || state
+                        .last_sent
+                        .is_none_or(|last_sent| now.duration_since(last_sent) >= repeat)
             };
             if due {
                 pending.push(PendingNotice {
@@ -2738,6 +2967,64 @@ mod tests {
     }
 
     #[test]
+    fn okx_mark_liveness_is_independent_of_bbo() {
+        let mut config = market_test_config(&["BTCUSDT"]);
+        let mut okx = test_source("okex-futures");
+        okx.id = "okex_exec".into();
+        config.sources.push(okx);
+        let feed = MarketFeed::default();
+        let now = unix_time_us();
+        for venue in ["binance-futures", "okex-futures", "okex-margin"] {
+            insert_quote(&feed, venue, "BTCUSDT", now);
+        }
+        let issues = check_market(&config, &feed, now);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].key, "market:okex-futures:mark:global");
+        feed.state.write().unwrap().okx_mark_us = Some(now);
+        assert!(check_market(&config, &feed, now).is_empty());
+        feed.state.write().unwrap().okx_mark_us = Some(now - 6_000_000);
+        assert_eq!(check_market(&config, &feed, now), issues);
+    }
+
+    #[test]
+    fn quiet_limit_requires_matching_live_owner_within_deadline() {
+        let start = 1_800_000_000_000;
+        let now = (start + 600_000) * 1000;
+        let monitor = MonitorConfig::default();
+        let raw = uniform_record(start * 1000 + 1_000_000, 1, 0., 1);
+        let mut event = decode_uniform_order(&raw.key, &raw.value).unwrap();
+        event.from_key_text = "batch_exec:slow".into();
+        let mut row = position_row("slow", "BTCUSDT", 0., 5., 4., 1., Some(0.), start);
+        row.estimated_completion_ts_ms = start + 3_600_000;
+        let live = HashMap::from([(("slow", "BTCUSDT"), &row)]);
+        assert!(working_paced_limit(&event, &live, &monitor, now));
+        assert!(!working_paced_limit(
+            &event,
+            &live,
+            &monitor,
+            now + 3_600_000_000
+        ));
+        event.side = "SELL".into();
+        assert!(!working_paced_limit(&event, &live, &monitor, now));
+        event.side = "BUY".into();
+        event.signal_ts_us = start * 1000 - 1000;
+        assert!(!working_paced_limit(&event, &live, &monitor, now));
+        event.signal_ts_us = start * 1000 + 1000;
+        event.status = "PARTIALLY_FILLED".into();
+        assert!(!working_paced_limit(&event, &live, &monitor, now));
+        event.status = "NEW".into();
+        event.amount_initial = 2.;
+        assert!(!working_paced_limit(&event, &live, &monitor, now));
+        event.from_key_text = r#"paced_exec:[["batch_exec:slow",1800000000000000,1,0],["batch_exec:other",1800000000000000,1,0]]"#.into();
+        assert!(!working_paced_limit(&event, &live, &monitor, now));
+        let mut other = row.clone();
+        other.strategy_name = "other".into();
+        let mut live = live;
+        live.insert(("other", "BTCUSDT"), &other);
+        assert!(working_paced_limit(&event, &live, &monitor, now));
+    }
+
+    #[test]
     fn unmonitored_source_venue_is_not_checked_for_market_feed() {
         let mut config = market_test_config(&["BTCUSDT"]);
         let mut okx = test_source("okex-futures");
@@ -2900,6 +3187,8 @@ mod tests {
             target_qty: Some(target),
             pending_qty: Some(pending),
             live_order_qty: Some(live),
+            paced_twap: false,
+            delta_usdt: None,
             remaining_batches: 0,
             estimated_completion_ts_ms: 0,
             execution_complete: false,
@@ -3099,6 +3388,112 @@ mod tests {
                 .iter()
                 .all(|issue| !issue.key.contains("account-missing:BTCUSDT"))
         );
+    }
+
+    #[test]
+    fn paced_deadlines_are_independent_even_when_net_flat_or_other_orders_are_live() {
+        let source = test_source("binance-futures");
+        let monitor = MonitorConfig {
+            execution_grace_secs: 120,
+            ..Default::default()
+        };
+        let start = 1_800_000_000_000;
+        let mut configured = target_snapshot(BTreeMap::from([("BTCUSDT".to_string(), 0.)]));
+        let mut snapshot = ExecStateSnapshot {
+            source_id: source.id.clone(),
+            snapshot_ts_ms: start + 420_000,
+            position_ready: true,
+            rows: vec![],
+        };
+        for (name, qty, minutes) in [("short_window", 1., 5), ("hour", -1., 60)] {
+            configured.strategies.insert(
+                name.to_string(),
+                crate::redis_runtime::ExecStrategyTargetState {
+                    family: "batch_exec".into(),
+                    updated_at_us: start * 1000 + 999,
+                    targets: BTreeMap::from([("BTCUSDT".to_string(), qty)]),
+                },
+            );
+            let mut row = position_row(name, "BTCUSDT", 0., qty, qty, 0., Some(0.), start);
+            row.paced_twap = true;
+            row.delta_usdt = Some(qty * 1000.);
+            row.estimated_completion_ts_ms = start + minutes * 60_000;
+            row.remaining_batches = 3;
+            snapshot.rows.push(row);
+        }
+        let check = |s: &ExecStateSnapshot| {
+            check_position(
+                &source,
+                &monitor,
+                s,
+                Some(&configured),
+                s.snapshot_ts_ms * 1000,
+            )
+        };
+        assert!(check(&snapshot).is_empty());
+        snapshot.snapshot_ts_ms += 1;
+        snapshot.rows[1].live_order_qty = Some(-0.3);
+        let issues = check(&snapshot);
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].key.contains("paced-overdue:short_window"));
+        assert_eq!(issues[0].initial_delay_secs, 0);
+        snapshot.rows[1].live_order_qty = Some(0.);
+        snapshot.rows[1].remaining_batches = 0;
+        snapshot.rows[0].execution_complete = true;
+        snapshot.rows[0].current_qty = Some(1.);
+        for row in &mut snapshot.rows {
+            row.account_position_qty = Some(1.);
+        }
+        assert!(check(&snapshot).is_empty());
+        // An unrelated discrepancy survives subtraction of the working order.
+        for row in &mut snapshot.rows {
+            row.account_position_qty = Some(1.5);
+        }
+        assert!(
+            check(&snapshot)
+                .iter()
+                .any(|i| i.key.contains("account:BTCUSDT"))
+        );
+        for row in &mut snapshot.rows {
+            row.account_position_qty = Some(1.);
+        }
+        snapshot.snapshot_ts_ms = start + 3_720_001;
+        let issues = check(&snapshot);
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].key.contains("paced-overdue:hour"));
+        snapshot.rows[1].estimated_completion_ts_ms = 0;
+        assert!(
+            check(&snapshot)
+                .iter()
+                .any(|i| i.key.contains("account:BTCUSDT"))
+        );
+        snapshot.rows[1].estimated_completion_ts_ms = start + 3_600_000;
+        snapshot.rows[1].source_updated_at_ms -= 1;
+        assert!(
+            check(&snapshot)
+                .iter()
+                .any(|i| i.key.contains("config-not-applied:hour"))
+        );
+        assert!(
+            !check(&snapshot)
+                .iter()
+                .any(|i| i.key.contains("paced-overdue"))
+        );
+        snapshot.rows[1].source_updated_at_ms = start;
+        snapshot.position_ready = false;
+        assert!(
+            !check(&snapshot)
+                .iter()
+                .any(|i| i.key.contains("paced-overdue"))
+        );
+        snapshot.position_ready = true;
+        snapshot.rows[1].delta_usdt = Some(-10.);
+        snapshot.rows[1].current_qty = Some(-0.99);
+        snapshot.rows[1].current_usdt = Some(-990.);
+        for row in &mut snapshot.rows {
+            row.account_position_qty = Some(0.01);
+        }
+        assert!(check(&snapshot).is_empty());
     }
 
     #[test]

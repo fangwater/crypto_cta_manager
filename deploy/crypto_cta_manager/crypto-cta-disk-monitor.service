@@ -1,0 +1,14 @@
+[Unit]
+Description=Crypto CTA independent disk alerts
+
+[Service]
+Type=simple
+WorkingDirectory=%h/crypto_cta_manager
+EnvironmentFile=%h/.config/crypto-cta-manager/database.env
+ExecStart=%h/crypto_cta_manager/bin/cta_disk_monitor --disk-only --config config/cta-manager.toml
+Restart=on-failure
+RestartSec=10s
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

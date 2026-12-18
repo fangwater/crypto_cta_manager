@@ -281,8 +281,10 @@ the full webhook URLs in this repository.
 For accounts that collect live equity without running Exec pre-trade, list
 their exact source IDs in `position_check_disabled_sources = ["source_id"]`
 in `cta-monitor.toml` next to the host TOML. This skips only Exec position
-execution checks for those accounts. Restart `cta_monitor` after editing the
-file.
+execution checks for those accounts. If a quiet NEW limit requires a
+Paced check and the source has a Viz endpoint, the order check can still
+read its plan. A failed read keeps the ordinary order timeout in effect.
+Restart `cta_monitor` after editing the file.
 
 ```bash
 cta_monitor --config /home/el01/crypto_cta_manager/config/cta-manager.toml \
@@ -295,6 +297,55 @@ channel retries failed
 webhook requests with exponential backoff. Notifications are sent on state
 transitions, repeated at `repeat_alert_secs`, and followed by a recovery notice;
 the monitor does not send every poll.
+
+For monitored OKX futures sources, the market channel also checks
+`dat_pbs/okex-futures/derivatives` independently of BBO. A valid positive
+mark with a recent exchange timestamp keeps the channel live. Funding,
+index prices and old IPC history cannot clear `market:okex-futures:mark`.
+The check uses `market_stale_secs` and covers stream liveness across contracts.
+The alert is delivered on the next completed check.
+
+Paced TWAP progress uses the per-strategy, per-symbol Exec deadline after
+matching the ready Viz snapshot to the Redis target and version. That
+deadline includes the effective minutes and any per-symbol override. A live
+60-minute parent cannot mask a late 5-minute parent on the same contract.
+After the deadline plus `execution_grace_secs`, actionable gaps are grouped
+by strategy under `position:paced-overdue`. The account comparison removes
+only the signed gaps being worked or already reported.
+
+A quiet NEW limit may rest until the same deadline plus grace when the
+order key identifies the owner, the order belongs within the plan window,
+and Viz still reports enough live quantity on that side. Shared orders
+require all frozen owners. Viz exposes aggregate live quantities per
+strategy, so this check does not establish an individual order's terminal
+status. Absent evidence, partial fills and non-Paced orders retain the
+normal inactivity rule. The checks for missing fills, unapplied targets,
+stale snapshots and ledger drift retain their own timers.
+
+### Independent disk alerts
+
+Run the same build under the separate name `bin/cta_disk_monitor` with
+`--disk-only` and the user unit
+`deploy/crypto_cta_manager/crypto-cta-disk-monitor.service`. The different
+executable path keeps the trading monitor's stop script from matching this
+process. Install and update the disk service independently of Manager Web
+and pmdaemon. Test both modes with `--once --dry-run` before enabling them.
+
+The disk service uses the configured order robot, poll and repeat intervals.
+It calls statvfs on the root filesystem, Manager hot and configured cold
+paths, and enabled non-paper Exec paths. It checks each device once and
+needs no persistent scratch file, Redis, database connection or market feed.
+A path lookup failure is reported separately. Thresholds use space available
+to the service user. Any one threshold triggers the corresponding level.
+
+| Level | Free space | Free fraction | Free inodes |
+| --- | --- | --- | --- |
+| Warning | ≤ 10 GiB | ≤ 15% | ≤ 10% |
+| Critical | ≤ 3 GiB | ≤ 5% | ≤ 3% |
+
+Read-only filesystems are critical. Level changes notify immediately.
+An unknown inode count is excluded. Alerts repeat while unresolved and
+recover once. The disk service never deletes data or truncates files.
 
 Two checks guard Manager's fill-derived ledgers against Exec:
 
