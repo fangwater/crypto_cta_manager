@@ -48,11 +48,7 @@ impl Entry {
         self.funding_enabled.iter().all(|(id, &enabled)| {
             visible.contains(id) && state.funding.settings(id).enabled == enabled
         }) && state
-            .targets
-            .strategy_windows(
-                &state.config,
-                &self.funding_enabled.keys().cloned().collect::<Vec<_>>(),
-            )
+            .strategy_windows(&self.funding_enabled.keys().cloned().collect::<Vec<_>>())
             .map_err(|error| error.to_string())
             == self.windows
     }
@@ -234,8 +230,7 @@ async fn warm_account(state: &WebState, id: &str, visible: &BTreeSet<String>, fi
     for allocation in [first, !first] {
         let key = (id.to_owned(), allocation);
         let windows = state
-            .targets
-            .strategy_windows(&state.config, &sources)
+            .strategy_windows(&sources)
             .map_err(|error| error.to_string());
         let funding_enabled = sources
             .iter()
@@ -291,8 +286,7 @@ async fn warm_account(state: &WebState, id: &str, visible: &BTreeSet<String>, fi
                         // A template can be edited while the worker is replaying.
                         // Never attach that result to an earlier configuration.
                         if state
-                            .targets
-                            .strategy_windows(&state.config, &sources)
+                            .strategy_windows(&sources)
                             .map_err(|error| error.to_string())
                             != windows
                         {

@@ -1,5 +1,6 @@
 mod managed_accounts;
 mod strategy_comparison;
+mod strategy_twap;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -143,6 +144,8 @@ pub struct DashboardAccount {
     /// Current session's grant on this account: "view" or "configure".
     /// Annotated per request after the shared snapshot is filtered.
     pub access_level: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strategy_twap_enabled: Option<bool>,
     pub can_edit_alias: bool,
     pub display_alias: Option<String>,
     /// Account-level PnL starts from the immutable account snapshot when present.
@@ -279,6 +282,7 @@ struct DashboardBuild {
 struct WebState {
     cache: Arc<RwLock<CacheState>>,
     recent_day: Arc<recent_day::Cache>,
+    strategy_twap: Arc<strategy_twap::Settings>,
     dashboard_refresh: Arc<tokio::sync::Mutex<()>>,
     dashboard_reload: Arc<tokio::sync::Notify>,
     configuration_lock: Arc<RwLock<()>>,
@@ -632,10 +636,12 @@ pub async fn serve(config: AppConfig, bind: SocketAddr, refresh_interval_secs: u
     let nav_monitor = Arc::new(crate::account_overview::nav::Store::open(
         manager_db.clone(),
     )?);
+    let strategy_twap = Arc::new(strategy_twap::Settings::open(manager_db.clone(), &config)?);
     let funding_daily = Arc::new(crate::funding_daily::FundingDailyStore::open(manager_db)?);
     funding_rates.spawn_refresh();
     let state = WebState {
         cache,
+        strategy_twap,
         recent_day: Arc::default(),
         dashboard_refresh,
         dashboard_reload: Arc::default(),
@@ -704,6 +710,10 @@ pub async fn serve(config: AppConfig, bind: SocketAddr, refresh_interval_secs: u
         .route(
             "/api/catalog/accounts/{source_id}/nominal-leverage",
             put(nominal_leverage::save_account),
+        )
+        .route(
+            "/api/catalog/accounts/{source_id}/strategy-twap",
+            put(strategy_twap::save),
         )
         .route(
             "/api/catalog/accounts/{source_id}/share-roll",
@@ -1688,6 +1698,7 @@ async fn dashboard(
         .accounts
         .retain(|account| visible.0.contains(&account.source_id));
     for account in &mut dashboard.accounts {
+        account.strategy_twap_enabled = state.strategy_twap.mode(&account.source_id);
         account.can_edit_alias = true;
         account.display_alias = aliases.get(&account.source_id).cloned();
         if let Some(alias) = &account.display_alias {
@@ -2363,21 +2374,19 @@ async fn rebuild_timeline_snapshot_projected(
     let as_of = unix_now_us();
     let models = include_theory.then(|| {
         let models = crate::theoretical_execution::resolve_models(&state.config, &sources)?;
-        // The opt-in replaces only the five-minute native model. A RapidX
-        // template must not prevent its own independent references loading.
-        let native = models
-            .iter()
-            .filter(|(_, model)| **model == crate::theoretical_execution::ExecutionModel::Twap5m)
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>();
-        let windows = state.targets.strategy_windows(&state.config, &native)?;
+        // Apply per-source switches before enumerating references. Opted-in
+        // RapidX sources contribute a single strategy TWAP just like native ones.
+        let plan = state.strategy_windows(&sources)?.apply(models);
         Ok::<_, anyhow::Error>(
-            crate::theoretical_execution::references_for_models(&state.config, &models)
+            crate::theoretical_execution::references_for_models(&state.config, &plan.models)
                 .into_iter()
                 .map(|reference| {
-                    let mut comparison = models.clone();
-                    crate::theoretical_execution::select_reference(&mut comparison, reference);
-                    windows.apply(comparison)
+                    let mut comparison = plan.clone();
+                    crate::theoretical_execution::select_reference(
+                        &mut comparison.models,
+                        reference,
+                    );
+                    comparison
                 })
                 .collect::<Vec<_>>(),
         )
@@ -6270,6 +6279,7 @@ async fn build_dashboard(
                 target_proxy_enabled: source.target_proxy.is_some(),
                 open_position_symbol_count: None,
                 access_level: None,
+                strategy_twap_enabled: None,
                 can_edit_alias: false,
                 display_alias: None,
                 account_pnl_start_ts_us,
@@ -6895,6 +6905,7 @@ mod tests {
         // generation when all optional REST data is unavailable.
         let state = WebState {
             cache,
+            strategy_twap: Arc::new(strategy_twap::Settings::open(db.clone(), &config).unwrap()),
             recent_day: Arc::default(),
             dashboard_refresh: gate.clone(),
             dashboard_reload: Arc::default(),

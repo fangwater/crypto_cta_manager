@@ -1,3 +1,5 @@
+import { TheoryMode } from '../../components/TheoryMode'
+import { withTheoryMode } from '../../lib/navComparison'
 import { estimatedFundingOnly } from '../../lib/executionGroups'
 import { accountVenueLabel } from '../../lib/workspace'
 import { CheckCircle2, Gauge, Layers3, LoaderCircle, Plus, Power, RotateCcw, Save, SlidersHorizontal, Trash2 } from 'lucide-react'
@@ -304,6 +306,10 @@ export function AccountBindingsPage() {
                 />
                 <FieldHint>首次启用、切换或重新启用 POV/Chase 时使用。</FieldHint>
               </Label>}
+              {selectedAccount?.strategy_twap_enabled != null && <div className="md:col-span-2">
+                <TheoryMode key={selectedAccount.source_id} account={selectedAccount} onChange={(id, enabled) =>
+                  setDashboard(current => withTheoryMode(current, id, enabled))} />
+              </div>}
             </CardContent>
           </Card>
           {!native && !selectedPublicAccount?.execution_sources?.length && !estimatedFundingOnly(sourceId) && <FundingSettingsPanel key={sourceId} sourceId={sourceId} />}

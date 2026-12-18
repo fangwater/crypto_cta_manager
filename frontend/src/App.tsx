@@ -1,4 +1,5 @@
-import { overlayRetryMs, overlayWindow, strategyTheoryKey, strategyTwapWindows } from './lib/navComparison'
+import { TheoryMode } from './components/TheoryMode'
+import { overlayRetryMs, overlayWindow, strategyTheoryKey, strategyTwapWindows, withTheoryMode } from './lib/navComparison'
 import { ExecVizPage } from './pages/ExecVizPage'
 import { theoreticalExecutionLabel } from './lib/theoreticalExecution'
 import { accountFeeSummary } from './format'
@@ -302,8 +303,11 @@ function NavPage() {
     () => dashboard?.report.sources.find((source) => source.source_id === scope),
     [dashboard, scope],
   )
+  const scopeAccount = dashboard?.accounts?.find(account => account.source_id === scope)
+  const theoryMode = scopeAccount?.strategy_twap_enabled
   const cachedDay = activeRange === '1D' && selectedSymbols === null
-    && dashboard?.accounts?.find(account => account.source_id === scope)?.recent_day != null
+    && scopeAccount?.recent_day != null
+    && (theoryMode == null || (dashboard != null && recentDayEndMs(dashboard, scope, pnlMode) != null))
   const native = dashboard?.report.valuation.startsWith('native_') === true || isNativeFuturesVenue(selectedSource?.configured_venue)
   const currency = quoteUnit(native)
   const feeMode = native ? 'after' : feePreference
@@ -421,6 +425,7 @@ function NavPage() {
     setNavPricingLoading(false)
     setTimelineError(null)
     setTimeline((previous) => previous?.report.start_ts_us === startMs * 1_000
+      && (theoryMode == null || (previous.theoretical[0]?.execution_model === 'strategy_twap') === theoryMode)
       && previous.report.end_ts_us === endMs * 1_000
       && previous.report.selected_source_ids.slice().sort().join(',') === ((dashboard?.accounts?.find(a => a.source_id === scope)?.execution_sources ?? []).map(a => a.source_id).sort().join(',') || scope)
       && (selectedSymbols === null
@@ -535,7 +540,7 @@ function NavPage() {
       window.clearTimeout(retryTimer)
       window.clearTimeout(fundingRetry)
     }
-  }, [activeRange, cachedDay, endMs, native, pnlMode, scope, scopeReady, selectedSymbols, startMs, timelineRevision, timelineView])
+  }, [activeRange, cachedDay, endMs, native, pnlMode, scope, scopeReady, selectedSymbols, startMs, theoryMode, timelineRevision, timelineView])
   const availableSymbols = timeline?.report.available_symbols ?? []
   const availableStrategies = useMemo(() => activeNavStrategies(timeline), [timeline])
   const selectedSet = useMemo(
@@ -598,7 +603,7 @@ function NavPage() {
   const fundingIncome = displayed.income
   const hasFunding = displayed.kind !== 'unavailable'
   const settlement = native && selectedSymbols === null ? timeline?.report.settlement : null
-  const account = dashboard?.accounts?.find(item => item.source_id === scope)
+  const account = scopeAccount
   const strategyChart = chartMode === 'strategies' || chartMode === 'strategyFunding'
   // Paper accounts never trade: their NAV is theoretical TWAP/VWAP execution.
   const paper = account?.kind === 'paper'
@@ -897,6 +902,14 @@ function NavPage() {
             </button>
           </div>
         </section>
+
+        {scopeAccount && theoryMode != null && (
+          <div className="my-3">
+            <TheoryMode key={scope} account={scopeAccount} onChange={(id, enabled) => {
+              setDashboard(current => withTheoryMode(current, id, enabled))
+            }} />
+          </div>
+        )}
 
         {!native && retainedRangeAdjusted && startMs != null && (
           <div className="chart-notice" role="status">

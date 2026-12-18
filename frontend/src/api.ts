@@ -125,6 +125,12 @@ export function setStrategyNominalAmount(name: string, amount: number | null) {
   })
 }
 
+export function setStrategyTwap(sourceId: string, enabled: boolean) {
+  return requestJson<void>(`/catalog/accounts/${encodeURIComponent(sourceId)}/strategy-twap`, {
+    method: 'PUT', body: { enabled },
+  })
+}
+
 export function setAccountNominalLeverage(sourceId: string, enabled: boolean) {
   return requestJson<void>(`/catalog/accounts/${encodeURIComponent(sourceId)}/nominal-leverage`, {
     method: 'PUT', body: { enabled },

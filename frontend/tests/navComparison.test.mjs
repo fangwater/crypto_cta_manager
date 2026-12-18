@@ -66,3 +66,20 @@ test('running TWAP corrects each minute and stops after the last window closes',
   assert.equal(overlayRetryMs([{ loading: false, provisional_window_count: 0 }]), null)
   assert.equal(overlayRetryMs([{ loading: false }]), null)
 })
+
+test('theory switch invalidates only the selected account or parent and preserves other modes', async () => {
+  const { withTheoryMode } = await import('../src/lib/navComparison.ts')
+  const row = { source_id: 'a', strategy_twap_enabled: false, recent_day: { account_end_ms: 1 } }
+  const other = { ...row, source_id: 'b' }
+  const dashboard = { accounts: [row, other] }
+  const changed = withTheoryMode(dashboard, 'a', true)
+  assert.equal(changed.accounts[0].recent_day, undefined)
+  assert.equal(changed.accounts[0].strategy_twap_enabled, true)
+  assert.equal(changed.accounts[1], other)
+  assert.equal(row.strategy_twap_enabled, false)
+  const group = { accounts: [{ source_id: 'g', execution_sources: [row, other], recent_day: row.recent_day }] }
+  const updated = withTheoryMode(group, 'b', true)
+  assert.equal(updated.accounts[0].recent_day, undefined)
+  assert.equal(updated.accounts[0].execution_sources[1].strategy_twap_enabled, true)
+  assert.equal(updated.accounts[0].execution_sources[0], row)
+})

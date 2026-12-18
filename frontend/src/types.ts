@@ -98,6 +98,7 @@ export interface SourceSyncState {
 }
 
 export interface DashboardAccount extends SourceSyncState {
+  strategy_twap_enabled?: boolean
   settlement_archive?: NativeArchivedIncome | null
   execution_sources?: DashboardAccount[]
   source_id: string

@@ -118,7 +118,9 @@ impl StrategyWindows {
 
     pub(crate) fn apply(&self, mut models: ExecutionModels) -> NavPlan {
         for (source, windows) in &self.0 {
-            if let Some(model @ ExecutionModel::Twap5m) = models.get_mut(source) {
+            if let Some(model @ (ExecutionModel::Twap5m | ExecutionModel::Vwap3m)) =
+                models.get_mut(source)
+            {
                 let longest = windows
                     .values()
                     .flat_map(|w| std::iter::once(&w.minutes).chain(w.overrides.values()))
@@ -192,6 +194,33 @@ mod tests {
     use super::*;
     use crate::order_config::TargetPosition;
     use crate::position_archive::published_account;
+
+    #[test]
+    fn rapidx_override_replaces_three_references_only_for_selected_sources() {
+        let config: AppConfig =
+            toml::from_str(include_str!("../../config/cta-manager.example.toml")).unwrap();
+        let ids = ["rx".to_string()];
+        let legacy = BTreeMap::from([(ids[0].clone(), ExecutionModel::Vwap3m)]);
+        let refs = |models: &ExecutionModels| {
+            crate::theoretical_execution::references_for_models(&config, models)
+        };
+        assert_eq!(refs(&legacy).len(), 3);
+        let windows = StrategyWindows::resolve(&ids, &BTreeMap::new(), &[], &[], |_| None).unwrap();
+        let mut plan = windows.apply(legacy.clone());
+        assert_eq!(refs(&plan.models).len(), 1);
+        plan.models.insert("other".into(), ExecutionModel::Vwap3m);
+        assert_eq!(refs(&plan.models).len(), 3);
+        crate::theoretical_execution::select_reference(
+            &mut plan.models,
+            ExecutionModel::InstantTaker,
+        );
+        assert!(matches!(plan.models["rx"], ExecutionModel::StrategyTwap(_)));
+        assert_eq!(plan.models["other"], ExecutionModel::InstantTaker);
+        assert_eq!(
+            StrategyWindows::default().apply(legacy.clone()).models,
+            legacy
+        );
+    }
 
     #[test]
     fn duration_precedence_and_unambiguous_names() {

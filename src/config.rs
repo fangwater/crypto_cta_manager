@@ -213,7 +213,7 @@ pub struct DashboardConfig {
     /// Host-enforced account visibility cap, including administrators. Normal
     /// database grants still determine view/configure within this boundary.
     pub source_viewers: BTreeMap<String, Vec<String>>,
-    /// Reprice native theoretical NAV per binding using current Paced TWAP templates.
+    /// Live sources eligible for the Web switch, defaulting to per-binding TWAP.
     pub strategy_twap_sources: BTreeSet<String>,
     /// Exact non-Paced order template names, e.g. rbf = 5.
     pub strategy_twap_minutes: BTreeMap<String, u32>,

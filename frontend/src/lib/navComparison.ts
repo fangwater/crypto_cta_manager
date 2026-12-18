@@ -1,4 +1,4 @@
-import type { FeeMode, NavSeriesKey, TheoreticalStrategyNav } from '../types'
+import type { DashboardAccount, DashboardSnapshot, FeeMode, NavSeriesKey, TheoreticalStrategyNav } from '../types'
 
 interface Timed {
   ts_us: number
@@ -56,4 +56,17 @@ export function overlayWindow(recentDay: boolean, report?: { start_ts_us: number
 export function overlayRetryMs(references: readonly { loading: boolean, provisional_window_count?: number }[]) {
   if (references.some(row => row.loading)) return 10_000
   return references.some(row => (row.provisional_window_count ?? 0) > 0) ? 60_000 : null
+}
+
+// Invalidate only the affected 1D projections. Never re-use a response
+// calculated with the previous model while the cache worker catches up.
+export function withTheoryMode(snapshot: DashboardSnapshot | null, id: string, enabled: boolean) {
+  if (!snapshot?.accounts) return snapshot
+  const update = (account: DashboardAccount) =>
+    account.source_id === id ? { ...account, strategy_twap_enabled: enabled, recent_day: undefined } : account
+  return { ...snapshot, accounts: snapshot.accounts.map(account =>
+    account.execution_sources?.some(leg => leg.source_id === id)
+      ? { ...account, recent_day: undefined, execution_sources: account.execution_sources.map(update) }
+      : update(account),
+  ) }
 }
