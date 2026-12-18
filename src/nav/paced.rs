@@ -53,10 +53,13 @@ pub(crate) fn decode(
         filled += delta;
         ensure!(lots <= 1_i64 << 52, "paced lot overflow");
     }
-    ensure!(
-        (filled == 0) == (quantity == 0.),
-        "paced fill lacks matching lot evidence"
-    );
+    // RapidX persists a zero-quantity lifecycle row with the original key
+    // before projecting executions into separate uniform rows. Its leg deltas
+    // describe the original update and must never generate a second fill.
+    if quantity == 0. {
+        return Ok(Some(Vec::new()));
+    }
+    ensure!(filled > 0, "paced fill lacks matching lot evidence");
     if let Some(total) = initial
         && filled > 0
     {
@@ -103,6 +106,22 @@ pub fn paced_allocations(key: &str, quantity: f64) -> Result<Option<Vec<PacedAll
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paced_lifecycle_keeps_the_key_but_allocates_only_projected_fills() {
+        let key = r#"paced_exec:[["batch_exec:a",123,20,8],["batch_exec:b",125,10,4]]"#;
+        assert!(decode(key, 0., Some(0.3)).unwrap().unwrap().is_empty());
+        assert!(paced_allocations(key, 0.).unwrap().unwrap().is_empty());
+        assert!(decode(&key.replace("20,8", "20,21"), 0., Some(0.3)).is_err());
+        assert!(decode(key, -0.12, Some(0.3)).is_err());
+        assert!(decode(key, f64::NAN, Some(0.3)).is_err());
+        let total: f64 = [0., 0.12]
+            .into_iter()
+            .flat_map(|qty| decode(key, qty, Some(0.3)).unwrap().unwrap())
+            .map(|leg| leg.quantity)
+            .sum();
+        assert_eq!(total, 0.12);
+    }
+
     #[test]
     fn paced_evidence_is_explicit_and_conserved() {
         let key = r#"paced_exec:[["batch_exec:a",123,20,8],["batch_exec:b",125,10,4]]"#;

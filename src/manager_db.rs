@@ -8,6 +8,10 @@ pub type ManagerRocksDb = DBWithThreadMode<MultiThreaded>;
 
 pub const DEFAULT_CF: &str = "default";
 pub const POSITION_UPDATES_CF: &str = "position_updates";
+// The automatic WAL threshold scales with every symbol CF. On hosts with
+// hundreds of quiet CFs that can exceed the entire disk. This soft threshold
+// lets RocksDB flush the oldest pinned memtables and retire its own logs.
+const MANAGER_WAL_FLUSH_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct ManagerDb {
@@ -104,6 +108,7 @@ pub fn db_options() -> Options {
     let mut opts = Options::default();
     opts.create_if_missing(true);
     opts.create_missing_column_families(true);
+    opts.set_max_total_wal_size(MANAGER_WAL_FLUSH_BYTES);
     // The host-global Manager store can accumulate tens of thousands of SST
     // files. Keep RocksDB from opening every file at once during startup.
     opts.set_max_open_files(4096);
@@ -122,6 +127,30 @@ pub fn cf_options() -> Options {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn manager_sets_a_wal_threshold_independent_of_symbol_count() {
+        let dir = TempDir::new().unwrap();
+        let db = ManagerDb::open(dir.path()).unwrap();
+        db.ensure_column_family("BTCUSDT:binance-futures").unwrap();
+        let options = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("OPTIONS-")
+            })
+            .max()
+            .unwrap();
+        let contents = std::fs::read_to_string(options).unwrap();
+        assert!(
+            contents
+                .lines()
+                .any(|line| line.trim() == format!("max_total_wal_size={MANAGER_WAL_FLUSH_BYTES}"))
+        );
+    }
 
     #[test]
     fn sequence_keys_stay_ordered_within_the_same_microsecond() {
