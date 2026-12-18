@@ -133,3 +133,24 @@ test('automatic aggregate 1D windows share a cutoff within a minute', async () =
   assert.equal(dayQueryEndMs(minute + 60000, true), minute + 60000)
   assert.equal(dayQueryEndMs(minute + 59999, false), minute + 59999)
 })
+
+test('TWAP picker uses source and binding together and defaults to a comparable pair even at zero NAV', async () => {
+  const { comparisonEntries, selectedBindings } = await import('../src/lib/strategyComparison.ts')
+  const point = { ts_us: 100, nav_change_after_fee_quote: 0, nav_change_before_fee_quote: 3 }
+  const row = { binding_name: 'alpha', points: [point], twap_minutes: [60] }
+  const rows = [{ ...row, source_id: 'a' }, { ...row, source_id: 'b', actual_points: [point] }]
+  const entries = comparisonEntries(rows, 'after')
+  const [first, second] = entries
+  assert.notEqual(first.key, second.key)
+  assert.deepEqual([...selectedBindings(entries, null)], [second.key])
+  assert.equal(first.actual, null)
+  assert.equal(first.gap, null)
+  assert.equal(second.gap, 0)
+  const selected = new Set([first.key])
+  assert.deepEqual(selectedBindings(comparisonEntries(rows, 'before'), selected), selected)
+  assert.equal(entries.filter(item => selected.has(item.key))[0].colorIndex, first.colorIndex)
+  assert.deepEqual(selectedBindings(entries, new Set()), new Set())
+  assert.deepEqual([...selectedBindings([second], selected)], [second.key])
+  assert.deepEqual([...selectedBindings([first], null)], [first.key])
+  assert.equal(selectedBindings([], null).size, 0)
+})

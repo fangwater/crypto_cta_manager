@@ -267,8 +267,16 @@ function NavPage() {
   const [scope, setScope] = useState(initialScope)
   const [pnlMode, setPnlMode] = useState<PnlMode>('strategy')
   const [feePreference, setFeeMode] = useState<FeeMode>('after')
-  const [chartMode, setChartMode] =
-    useState<TimelineChartMode>('portfolio')
+  const [baseChart, setBaseChart] = useState<TimelineChartMode>('portfolio')
+  const [twapRequested, setTwapRequested] = useState(
+    () => new URLSearchParams(window.location.search).get('view') === 'strategy-twap',
+  )
+  const focusComparison = useRef(twapRequested)
+  function setChartMode(mode: TimelineChartMode) {
+    focusComparison.current = false
+    setTwapRequested(false)
+    setBaseChart(mode)
+  }
   const [visibleSeries, setVisibleSeries] = useState<NavSeriesKey[]>([
     ...domesticSeriesOptions,
     'nav_change_before_fee_quote',
@@ -300,7 +308,9 @@ function NavPage() {
   const [navPricingLoading, setNavPricingLoading] = useState(false)
   const [navHistoryLoading, setNavHistoryLoading] = useState(false)
   const [timelineRevision, setTimelineRevision] = useState(0)
-  const timelineView = chartMode === 'symbols' || chartMode === 'sectors' ? chartMode : chartMode === 'strategies' || chartMode === 'strategyFunding' ? 'strategies' : 'portfolio'
+  // Every projection already carries the strategy comparison. Opening it
+  // should not discard the current window or restart a pending overlay.
+  const timelineView = baseChart === 'strategyFunding' ? 'strategies' : baseChart
   const initialized = useRef(false)
   const scopeReady = Boolean(dashboard?.report.sources.some((source) => source.source_id === scope))
   const selectedSource = useMemo(
@@ -314,6 +324,8 @@ function NavPage() {
     && scopeAccount?.recent_day != null
     && (theoryMode == null || usableDayEnd(cacheEnd, theoryMode, serverClock.now(), endMs) != null)
   const native = dashboard?.report.valuation.startsWith('native_') === true || isNativeFuturesVenue(selectedSource?.configured_venue)
+  const canCompareTwap = !native && theoryMode === true && scopeAccount?.kind !== 'paper'
+  const chartMode = twapRequested && canCompareTwap ? 'strategyTwap' : baseChart
   const currency = quoteUnit(native)
   const feeMode = native ? 'after' : feePreference
 
@@ -364,7 +376,7 @@ function NavPage() {
   useEffect(() => {
     if (!dashboard || initialized.current || !scopeReady) return
     initialized.current = true
-    const nextMode = defaultPnlMode(dashboard, scope)
+    const nextMode = chartMode === 'strategyTwap' ? 'strategy' : defaultPnlMode(dashboard, scope)
     setPnlMode(nextMode)
     const nextEnd = recentDayEndMs(dashboard, scope, nextMode)
       ?? dayQueryEndMs(serverClock.now(), dashboard.accounts?.find(row => row.source_id === scope)?.strategy_twap_enabled === true)
@@ -376,7 +388,7 @@ function NavPage() {
     setEndInput(toDatetimeLocal(nextEnd))
     setStartMs(nextStart)
     setEndMs(nextEnd)
-  }, [dashboard, scope, scopeReady])
+  }, [dashboard, scope, scopeReady, chartMode])
 
   useEffect(() => {
     if (!dashboard || !scopeReady || !cachedDay) return
@@ -404,10 +416,12 @@ function NavPage() {
       setTimeline(null)
     }
     const url = new URL(window.location.href)
+    if (chartMode === 'strategyTwap' && nextScope === scope) url.searchParams.set('view', 'strategy-twap')
+    else if (url.searchParams.get('view') === 'strategy-twap') url.searchParams.delete('view')
     if (nextScope) url.searchParams.set('source', nextScope)
     else url.searchParams.delete('source')
     window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`)
-  }, [dashboard, scope])
+  }, [dashboard, scope, chartMode])
 
   useEffect(() => {
     if (!dashboard || !scopeReady || startMs === null || endMs === null) return
@@ -665,7 +679,11 @@ function NavPage() {
   )
   useEffect(() => {
     if (chartMode === 'sectors' && !native) setChartMode('portfolio')
-  }, [chartMode, native])
+    if (scopeReady && !canCompareTwap) {
+      focusComparison.current = false
+      setTwapRequested(false)
+    }
+  }, [chartMode, native, scopeReady, canCompareTwap])
   // The sector view's symbol curves are the server's sector sums.
   const curveSymbolPoints = timeline?.report.symbol_points ?? []
   const noSymbolsSelected = selectedSymbols?.length === 0
@@ -683,6 +701,11 @@ function NavPage() {
   const strategyReference = timeline?.theoretical[0]?.execution_model === 'strategy_twap' ? timeline.theoretical[0] : null
   const twapRows = strategyReference?.strategies ?? []
   const twapWindows = strategyTwapWindows(twapRows)
+  useEffect(() => {
+    if (!focusComparison.current || chartMode !== 'strategyTwap' || !timeline) return
+    focusComparison.current = false
+    document.getElementById('chart-title')?.scrollIntoView({ block: 'start' })
+  }, [chartMode, timeline])
   const fundingLabel = (key: NavSeriesKey) => {
     const label = navSeriesLabel(key, referenceForSeries(key, timeline?.theoretical)?.execution_model, native, paper)
     return usesEstimatedFunding ? label.replace('Funding', '估算 Funding').replace('funding', '估算 funding') : label
@@ -813,6 +836,15 @@ function NavPage() {
       setStartInput(toDatetimeLocal(earliest))
       setStartMs(earliest)
     }
+  }
+
+  function openStrategyTwap() {
+    if (pnlMode !== 'strategy') {
+      setPnlMode('strategy')
+      setTimeline(null)
+      setSelectedStrategies(null)
+    }
+    setTwapRequested(true)
   }
 
   function selectPnlMode(nextMode: PnlMode) {
@@ -1098,9 +1130,9 @@ function NavPage() {
           <div className="panel-heading pnl-chart-header">
             <div>
               <p className="eyebrow">NAV TIMELINE</p>
-              <h2 id="chart-title">{chartMode === 'strategyFunding' ? '策略 Funding（累计估算资金费）' : '收益曲线'}</h2>
+              <h2 id="chart-title">{chartMode === 'strategyTwap' ? '分策略理论与实际净值' : chartMode === 'strategyFunding' ? '策略 Funding（累计估算资金费）' : '收益曲线'}</h2>
             </div>
-            <div className="chart-controls">
+            <div className={canCompareTwap ? 'chart-controls has-twap' : 'chart-controls'}>
               <div className="segmented segmented--compact" aria-label="曲线视图">
                 <button
                   type="button"
@@ -1137,6 +1169,16 @@ function NavPage() {
                 >
                   分策略 PnL
                 </button>
+                {canCompareTwap && (
+                  <button
+                    type="button"
+                    className={chartMode === 'strategyTwap' ? 'is-active' : ''}
+                    aria-pressed={chartMode === 'strategyTwap'}
+                    onClick={openStrategyTwap}
+                  >
+                    分策略 TWAP
+                  </button>
+                )}
                 {!native && <button
                   type="button"
                   className={pnlMode === 'strategy' && chartMode === 'strategyFunding' ? 'is-active' : ''}
@@ -1183,14 +1225,9 @@ function NavPage() {
               <strong>分策略 TWAP 汇总</strong>
               {twapWindows && <span>{twapWindows}</span>}
               <span>按各策略当前模板回算，合计为一条{feeMode === 'after' ? '费后' : '费前'}理论净值曲线</span>
-              {twapRows.length > 0 && <button type="button" onClick={() => {
-                if (pnlMode !== 'strategy') {
-                  setPnlMode('strategy')
-                  setTimeline(null)
-                  setSelectedStrategies(null)
-                }
-                setChartMode('strategies')
-              }}>查看 {twapRows.length} 个策略对比 →</button>}
+              {canCompareTwap && twapRows.length > 0 && <button type="button" onClick={openStrategyTwap}>
+                查看 {twapRows.length} 个策略对比 →
+              </button>}
             </div>
           )}
           {timeline?.theoretical.map((reference, index) => (reference.unavailable_reason || reference.loading) && (
@@ -1216,7 +1253,20 @@ function NavPage() {
           {timeline?.theoretical[0]?.execution_model === 'twap5m' && Boolean(timeline?.theoretical[0]?.zero_volume_fallback_sample_count) && (
             <div className="chart-notice" role="status">{integer((timeline?.theoretical[0]?.zero_volume_fallback_sample_count ?? 0) / 5)} 个目标的五分钟全部无成交，使用收盘价定价。</div>
           )}
-          <div className="chart-body has-picker">
+          {chartMode === 'strategyTwap' && selectedSymbols !== null && (
+            <div className="strategy-twap-summary">
+              <span>分策略 TWAP 需要全部合约的目标与成交记录。</span>
+              <button type="button" onClick={() => setSelectedSymbols(null)}>恢复全部合约并查看</button>
+            </div>
+          )}
+          {chartMode === 'strategyTwap' && selectedSymbols === null && !twapRows.length && (
+            <div className="chart-notice" role="status">
+              {queueNotice ?? (timelineLoading || navHistoryLoading || navPricingLoading || strategyReference?.loading
+                ? '正在加载分策略 TWAP，完成后自动显示'
+                : '当前区间没有可展示的分策略 TWAP 数据')}
+            </div>
+          )}
+          {chartMode !== 'strategyTwap' && <div className="chart-body has-picker">
             <div className="chart-stage">
               {timeline &&
                 !noSymbolsSelected &&
@@ -1366,8 +1416,8 @@ function NavPage() {
                 </div>
               </aside>
             )}
-          </div>
-          {timeline && (
+          </div>}
+          {timeline && chartMode !== 'strategyTwap' && (
             <div className="chart-foot">
               <span>
                 <Database size={13} />
@@ -1400,11 +1450,10 @@ function NavPage() {
               {timeline.report.sampled && <span>sampled</span>}
             </div>
           )}
+          {(chartMode === 'strategyTwap' || chartMode === 'strategies') && selectedSymbols === null && twapRows.length > 0 && (
+            <StrategyTwapPanel rows={twapRows} feeMode={feeMode} key={scope} embedded={chartMode === 'strategyTwap'} />
+          )}
         </section>
-
-        {chartMode === 'strategies' && timeline?.theoretical[0]?.strategies?.length && !noSymbolsSelected ? (
-          <StrategyTwapPanel rows={timeline.theoretical[0].strategies} compare={pnlMode === 'strategy'} feeMode={feeMode} key={scope} />
-        ) : null}
 
         <section className="chart-section" aria-labelledby="position-chart-title">
           <div className="panel-heading pnl-chart-header">

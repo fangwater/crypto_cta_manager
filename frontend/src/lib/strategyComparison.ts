@@ -17,3 +17,19 @@ export function strategyComparison(row: TheoreticalStrategyNav, feeMode: FeeMode
     actualFee: reason ? null : actualEnd?.estimated_trading_fee_quote ?? null,
   }
 }
+
+export function comparisonEntries(rows: TheoreticalStrategyNav[], fee: FeeMode) {
+  return rows.map((row, colorIndex) => ({
+    row,
+    colorIndex,
+    key: JSON.stringify([row.source_id, row.binding_name]),
+    ...strategyComparison(row, fee),
+  }))
+}
+
+// Prefer a comparable pair. Preserve explicit deselection across minute updates.
+export function selectedBindings(entries: ReturnType<typeof comparisonEntries>, selected: Set<string> | null) {
+  if (selected && (!selected.size || entries.some(entry => selected.has(entry.key)))) return selected
+  const first = entries.find(item => item.actual != null) ?? entries[0]
+  return new Set(first ? [first.key] : [])
+}

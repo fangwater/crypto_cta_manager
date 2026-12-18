@@ -2487,3 +2487,48 @@ tbody tr.is-selected td {
   cursor: pointer;
 }
 .strategy-twap-summary button:hover { text-decoration: underline; }
+
+#chart-title { scroll-margin-top: 150px; }
+
+.twap-comparison .panel-heading { border-top: 1px solid var(--line); }
+
+.twap-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.twap-line::before {
+  content: '';
+  width: 22px;
+  border-top: 2px solid var(--green);
+}
+
+.twap-line--dashed::before { border-top-style: dashed; }
+
+.twap-comparison .symbol-curve-picker__list label {
+  min-height: 44px;
+  font-size: 12px;
+}
+
+.twap-binding small {
+  display: block;
+  color: var(--subtle);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+@media (max-width: 760px) {
+  .twap-comparison .symbol-curve-picker { height: auto; max-height: 240px; }
+  .twap-comparison .symbol-curve-picker__list {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr));
+  }
+  .chart-controls.has-twap,
+  .chart-controls.has-twap .segmented { width: 100%; max-width: 100%; }
+  .chart-controls.has-twap .segmented {
+    display: flex;
+    flex-wrap: wrap;
+  }
+  .chart-controls.has-twap .segmented button { flex: 1 0 auto; padding-inline: 8px; }
+}

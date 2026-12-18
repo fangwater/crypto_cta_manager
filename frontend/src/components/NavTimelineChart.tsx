@@ -42,7 +42,7 @@ echarts.use([
 interface Props {
   points: NavTimelinePoint[]
   theoretical: TheoreticalNavTimeline[]
-  contributions?: TheoreticalStrategyNav[]
+  contributions?: (TheoreticalStrategyNav & { colorIndex: number })[]
   fundingPoints?: FundingNavPoint[]
   settlement?: NativeSettlementIncome
   fundingIsEstimate?: boolean
@@ -73,6 +73,10 @@ const symbolPalette = [
   '#4467a8',
   '#a33f55',
 ]
+
+export function strategyColor(index: number) {
+  return symbolPalette[index % symbolPalette.length]
+}
 
 export const navSeriesMeta: Record<
   NavSeriesKey,
@@ -260,8 +264,8 @@ export function NavTimelineChart({
     const comparisonEnd = mode === 'portfolio' ? portfolioComparisonEndUs(points, visibleSeries, theoretical) : null
     const actualPoints = clipToComparison(points, comparisonEnd)
     const series = contributions
-      ? contributions.flatMap((row, index) => {
-          const color = symbolPalette[index % symbolPalette.length]
+      ? contributions.flatMap(row => {
+          const color = strategyColor(row.colorIndex)
           const name = `${row.binding_name} · ${row.source_id}`
           const minutes = row.twap_minutes.join('/') || ''
           const line = (samples: TheoreticalStrategyNav['points'], actual: boolean) => ({
