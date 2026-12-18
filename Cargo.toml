@@ -33,6 +33,8 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 rmp-serde = "1.3"
 sha2 = "0.10"
+# Daily funding resumes the exact cumulative SHA-256 state across restarts.
+sha2-resume = { package = "sha2", version = "0.11", default-features = false }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "json"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tonic = "0.14"

@@ -3,7 +3,7 @@ use super::*;
 use crate::funding_rates::{
     FundingEstimateRecord, FundingEstimateRecords, FundingRate, supported_symbol,
 };
-use sha2::{Digest, Sha256};
+use sha2_resume::{Digest, Sha256, digest::common::hazmat::SerializableState};
 
 const BOUNDARY_US: i64 = 15_000_000;
 
@@ -50,7 +50,51 @@ fn fingerprint_fill(hash: &mut Sha256, fill: &PreparedFill) {
     hash.update(e.amount_update.to_bits().to_be_bytes());
 }
 
+#[derive(Serialize, Deserialize)]
+pub(super) struct SavedPrefixes {
+    seed: [u8; 32],
+    states: BTreeMap<i64, Vec<u8>>,
+}
+
 impl DailyPrefixes {
+    pub(super) fn save_before(&self, boundary: i64) -> SavedPrefixes {
+        SavedPrefixes {
+            seed: self.seed,
+            states: self
+                .prefixes
+                .range(..boundary)
+                .map(|(&ts, hash)| (ts, SerializableState::serialize(hash).to_vec()))
+                .collect(),
+        }
+    }
+
+    pub(super) fn restore(
+        prepared: &PreparedSourceEvents,
+        saved: &SavedPrefixes,
+        first: i64,
+        boundary: i64,
+    ) -> Result<Self> {
+        let seed: [u8; 32] = fingerprint_seed(prepared)?.finalize().into();
+        anyhow::ensure!(seed == saved.seed, "funding opening changed");
+        let mut prefixes = BTreeMap::new();
+        for day in (crate::funding_daily::day_start(first)..boundary)
+            .step_by(crate::funding_daily::DAY_US as usize)
+        {
+            let end = day + crate::funding_daily::DAY_US - 1;
+            let bytes = saved
+                .states
+                .get(&end)
+                .context("missing daily funding state")?;
+            let hash = <Sha256 as SerializableState>::deserialize(bytes.as_slice().try_into()?)?;
+            prefixes.insert(end, hash);
+        }
+        Ok(Self {
+            seed,
+            prefixes,
+            fingerprints: Default::default(),
+        })
+    }
+
     pub(super) fn refresh(
         prepared: &PreparedSourceEvents,
         cutoffs: &[i64],

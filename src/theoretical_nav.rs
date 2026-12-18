@@ -46,6 +46,7 @@ impl TimelineWait {
 }
 
 mod close_marks;
+mod contributions;
 mod inventory;
 mod minute_sweep;
 mod strategy;
@@ -417,6 +418,7 @@ pub struct TheoreticalTargetCache {
     processed_messages: AtomicU64,
     error: Mutex<Option<String>>,
     changed: tokio::sync::Notify,
+    contributions: contributions::Cache,
     curves: crate::analysis::QueryCache<CurveQueryKey, TheoreticalNavTimeline>,
 }
 impl TheoreticalTargetCache {
@@ -430,6 +432,7 @@ impl TheoreticalTargetCache {
             processed_messages: AtomicU64::new(0),
             error: Mutex::new(None),
             changed: tokio::sync::Notify::new(),
+            contributions: Default::default(),
             curves: crate::analysis::QueryCache::new(16),
         })
     }
@@ -922,7 +925,7 @@ fn ingest_target(
             update_seq: message.seq,
         };
         if target_positions_changed(state.latest.get(&key), &next) {
-            for (symbol, quantity) in target_deltas(state.latest.get(&key), &next) {
+            for (symbol, quantity) in changed_targets(state.latest.get(&key), &next) {
                 let archived_fee = account.fee_for_symbol(&symbol);
                 let fee_rate = archived_fee.unwrap_or(0.0);
                 ensure!(fee_rate.is_finite(), "invalid archived theoretical fee");
@@ -1426,6 +1429,7 @@ pub(crate) async fn load_timeline_with_models(
                     max_points,
                     closed_through.unwrap_or(i64::MAX),
                     allow_prefix,
+                    Some(&compute_targets.contributions),
                     &mut output,
                 )?;
                 anyhow::Ok(output)
@@ -1495,6 +1499,7 @@ fn rebuild_timeline(
         max_points,
         i64::MAX,
         false,
+        None,
         output,
     )
 }
@@ -1509,6 +1514,7 @@ fn replay_timeline(
     max_points: usize,
     closed: i64,
     allow_prefix: bool,
+    contributions: Option<&contributions::Cache>,
     output: &mut TheoreticalNavTimeline,
 ) -> Result<()> {
     let started = std::time::Instant::now();
@@ -1743,8 +1749,34 @@ fn replay_timeline(
     let point_count = ticks.clone().count();
     let mut cursor = 0;
     let mut virtual_slice_count = 0usize;
+    let mut blocks = contributions
+        .filter(|_| {
+            stream
+                && end - start <= crate::kline::DAY_US
+                && states.len() <= 512
+                && deltas.len() <= 65_536
+                && output.missing_price_count == 0
+                && states.iter().all(|s| s.4.is_some())
+                && deltas
+                    .iter()
+                    .all(|d| matches!(d.execution_model, ExecutionModel::StrategyTwap(1..=60)))
+        })
+        .map(|cache| {
+            contributions::Replay::new(
+                cache,
+                deltas,
+                &schedules,
+                &state_by_delta,
+                states.len(),
+                start,
+                end,
+            )
+        });
     let points = ticks
         .map(|ts| -> Result<Option<TheoreticalNavPoint>> {
+            if let Some(replay) = &mut blocks {
+                replay.advance(ts, &mut states, &mut virtual_slice_count)?;
+            }
             let mut apply = |index: usize, quantity: f64, price: f64| -> Result<()> {
                 virtual_slice_count += 1;
                 let delta = &deltas[index];
@@ -1752,9 +1784,9 @@ fn replay_timeline(
                 *state = apply_fill(*state, lots, inventory, quantity, price, delta.fee_rate)?;
                 Ok(())
             };
-            if stream {
+            if stream && blocks.is_none() {
                 sweep.visit(ts, apply)?;
-            } else {
+            } else if !stream {
                 while cursor < fills.len() && fills[cursor].0 <= ts {
                     let (_, index, slice) = fills[cursor];
                     cursor += 1;
@@ -1786,23 +1818,34 @@ fn replay_timeline(
             for row in &mut strategies {
                 row.points.push(point);
             }
-            for (state, lots, market, inventory, strategy) in &states {
-                let floating = if lots.is_empty() {
-                    0.0
-                } else if marks[*market] > 0.0 {
-                    inventory.floating(marks[*market])?
+            for (i, (state, lots, market, inventory, strategy)) in states.iter().enumerate() {
+                let (gross, fee) = if let Some(replay) = &blocks {
+                    let Some(pair) = replay.value(i, ts, marks[*market])? else {
+                        output.missing_price_count += 1;
+                        return Ok(None);
+                    };
+                    pair
                 } else {
-                    output.missing_price_count += 1;
-                    return Ok(None);
+                    let floating = if lots.is_empty() {
+                        0.0
+                    } else if marks[*market] > 0.0 {
+                        inventory.floating(marks[*market])?
+                    } else {
+                        output.missing_price_count += 1;
+                        return Ok(None);
+                    };
+                    (
+                        state.realized_pnl_before_fee_quote + floating,
+                        state.estimated_trading_fee_quote,
+                    )
                 };
                 let target = if let Some(index) = strategy {
                     strategies[*index].points.last_mut().unwrap()
                 } else {
                     &mut point
                 };
-                target.nav_change_before_fee_quote +=
-                    state.realized_pnl_before_fee_quote + floating;
-                target.estimated_trading_fee_quote += state.estimated_trading_fee_quote;
+                target.nav_change_before_fee_quote += gross;
+                target.estimated_trading_fee_quote += fee;
             }
             for row in &mut strategies {
                 let contribution = row.points.last_mut().unwrap();
@@ -1874,6 +1917,8 @@ fn replay_timeline(
     tracing::info!(
         delta_count = deltas.len(),
         virtual_slice_count,
+        reused_blocks = blocks.as_ref().map_or(0, |b| b.hits),
+        computed_blocks = blocks.as_ref().map_or(0, |b| b.misses),
         symbol_count,
         pricing_duration_ms,
         mark_scan_duration_ms = closes.scan_time.as_millis(),
@@ -1954,10 +1999,33 @@ pub(crate) fn target_positions_changed(
 
 fn target_maps_equal(left: &BTreeMap<String, f64>, right: &BTreeMap<String, f64>) -> bool {
     left.len() == right.len()
-        && left.iter().all(|(symbol, left_quantity)| {
-            right.get(symbol).is_some_and(|right_quantity| {
-                quantities_equal(*left_quantity, *right_quantity, left_quantity.abs())
+        && left
+            .iter()
+            .zip(right)
+            .all(|((left_key, &a), (right_key, &b))| {
+                left_key == right_key && quantities_equal(a, b, a.abs())
             })
+}
+
+// Both target maps are already ordered. Merge once, allocating keys only for
+// changed symbols, including symbols removed by an empty replacement vector.
+fn changed_targets<'a>(
+    previous: Option<&'a LatestTargets>,
+    next: &'a LatestTargets,
+) -> impl Iterator<Item = (String, f64)> + 'a {
+    use itertools::{EitherOrBoth, Itertools};
+    previous
+        .into_iter()
+        .flat_map(|p| &p.targets)
+        .merge_join_by(&next.targets, |a, b| a.0.cmp(b.0))
+        .filter_map(|pair| {
+            let (symbol, before, after) = match pair {
+                EitherOrBoth::Left((s, &v)) => (s, v, 0.),
+                EitherOrBoth::Right((s, &v)) => (s, 0., v),
+                EitherOrBoth::Both((s, &a), (_, &b)) => (s, a, b),
+            };
+            (!quantities_equal(before, after, before.abs()))
+                .then(|| (symbol.clone(), clean_zero(after - before)))
         })
 }
 
@@ -1965,21 +2033,7 @@ pub(crate) fn target_deltas(
     previous: Option<&LatestTargets>,
     next: &LatestTargets,
 ) -> BTreeMap<String, f64> {
-    let empty = BTreeMap::new();
-    let previous = previous.map(|value| &value.targets).unwrap_or(&empty);
-    previous
-        .keys()
-        .chain(next.targets.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .filter_map(|symbol| {
-            let before = previous.get(&symbol).copied().unwrap_or(0.0);
-            let after = next.targets.get(&symbol).copied().unwrap_or(0.0);
-            (!quantities_equal(before, after, before.abs()))
-                .then_some((symbol, clean_zero(after - before)))
-        })
-        .collect()
+    changed_targets(previous, next).collect()
 }
 
 #[cfg(test)]
@@ -1989,7 +2043,14 @@ fn apply_fifo_fill(
     fill_price: f64,
     next_lot_seq: i64,
 ) -> Result<(VecDeque<FifoLot>, f64, i64)> {
-    apply_fifo_fill_with_inventory(lots, fill_quantity, fill_price, next_lot_seq, None)
+    apply_fifo_fill_with_inventory(
+        lots,
+        fill_quantity,
+        fill_price,
+        next_lot_seq,
+        None,
+        clean_zero,
+    )
 }
 
 fn apply_fifo_fill_with_inventory(
@@ -1998,11 +2059,12 @@ fn apply_fifo_fill_with_inventory(
     fill_price: f64,
     mut next_lot_seq: i64,
     mut inventory: Option<&mut Inventory>,
+    mut clean: impl FnMut(f64) -> f64,
 ) -> Result<(VecDeque<FifoLot>, f64, i64)> {
     if !fill_quantity.is_finite() || !fill_price.is_finite() || fill_price <= 0.0 {
         bail!("invalid theoretical FIFO fill");
     }
-    let mut remaining = fill_quantity;
+    let mut remaining = clean(fill_quantity);
     let mut realized = 0.0;
     while remaining.abs() > ZERO_EPSILON {
         let Some(front) = lots.front_mut() else {
@@ -2019,11 +2081,11 @@ fn apply_fifo_fill_with_inventory(
         };
         let direction = remaining.signum();
         let previous = front.quantity;
-        front.quantity = clean_zero(previous + direction * matched);
+        front.quantity = clean(previous + direction * matched);
         if let Some(inventory) = inventory.as_deref_mut() {
             inventory.replace(previous, front.quantity, front.entry_price);
         }
-        remaining = clean_zero(remaining - direction * matched);
+        remaining = clean(remaining - direction * matched);
         if front.quantity == 0.0 {
             lots.pop_front();
         }
@@ -2049,7 +2111,7 @@ fn apply_fifo_fill_with_inventory(
     if !realized.is_finite() {
         bail!("theoretical FIFO realized PnL overflowed");
     }
-    Ok((lots, clean_zero(realized), next_lot_seq))
+    Ok((lots, clean(realized), next_lot_seq))
 }
 
 fn apply_fill(
@@ -2060,6 +2122,26 @@ fn apply_fill(
     fill_price: f64,
     fee_rate: f64,
 ) -> Result<SymbolState> {
+    apply_checked(
+        state,
+        lots,
+        inventory,
+        fill_quantity,
+        fill_price,
+        fee_rate,
+        clean_zero,
+    )
+}
+
+fn apply_checked(
+    state: SymbolState,
+    lots: &mut VecDeque<FifoLot>,
+    inventory: &mut Inventory,
+    fill_quantity: f64,
+    fill_price: f64,
+    fee_rate: f64,
+    mut clean: impl FnMut(f64) -> f64,
+) -> Result<SymbolState> {
     ensure!(fee_rate.is_finite(), "invalid theoretical fee rate");
     let (next_lots, realized_increment, next_lot_seq) = apply_fifo_fill_with_inventory(
         std::mem::take(lots),
@@ -2067,10 +2149,11 @@ fn apply_fill(
         fill_price,
         state.next_lot_seq,
         Some(inventory),
+        &mut clean,
     )?;
     *lots = next_lots;
-    let net_quantity = inventory.quantity();
-    let expected_net = clean_zero(state.net_quantity + fill_quantity);
+    let net_quantity = clean(inventory.raw_quantity());
+    let expected_net = clean(state.net_quantity + fill_quantity);
     let scale = state
         .net_quantity
         .abs()
@@ -2080,13 +2163,13 @@ fn apply_fill(
         quantities_equal(net_quantity, expected_net, scale),
         "theoretical FIFO quantity diverged: fifo={net_quantity} expected={expected_net}"
     );
-    let realized = clean_zero(state.realized_pnl_before_fee_quote + realized_increment);
+    let realized = clean(state.realized_pnl_before_fee_quote + realized_increment);
     let fee_quote = fill_quantity.abs() * fill_price * fee_rate;
-    let cumulative_fee = clean_zero(state.estimated_trading_fee_quote + fee_quote);
+    let cumulative_fee = clean(state.estimated_trading_fee_quote + fee_quote);
     // Preserve finite-value validation of the old fill-price valuation, without
     // scanning all remaining lots for an intermediate value the chart discards.
-    let nav_before = clean_zero(realized + inventory.floating(fill_price)?);
-    let nav_after = clean_zero(nav_before - cumulative_fee);
+    let nav_before = clean(realized + inventory.floating(fill_price)?);
+    let nav_after = clean(nav_before - cumulative_fee);
     ensure!(
         [
             net_quantity,
@@ -4024,6 +4107,7 @@ mod tests {
                 100,
                 i64::MAX,
                 allow,
+                None,
                 &mut curve,
             )
             .unwrap();

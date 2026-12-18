@@ -121,7 +121,7 @@ pub struct NavSourceHistory {
 
 static HISTORY_REVISION: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct HistoryMetadata {
     funding_starts: BTreeMap<String, i64>,
     representatives: BTreeMap<(String, i16), [Option<Arc<NavEvent>>; 3]>,
@@ -9576,6 +9576,122 @@ mod tests {
             "retained_events":cache.histories["trade01"].events.len(),"max_buffered_fills":stats.as_ref().map(|s|s.max_buffered_events),"max_buffered_bytes":stats.as_ref().map(|s|s.max_buffered_bytes),
             "maker_count":totals.maker_fill_count,"taker_count":totals.taker_fill_count,"realized":totals.realized_pnl_before_fee_quote,"fees":totals.estimated_trading_fee_quote})
         );
+    }
+
+    #[test]
+    fn restart_verifies_old_bytes_and_replays_only_hot_and_new_fills() {
+        let temp = tempfile::tempdir().unwrap();
+        let exec = temp.path().join("exec");
+        let manager = crate::manager_db::ManagerDb::open(&temp.path().join("manager")).unwrap();
+        let daily = Arc::new(daily::DailyFifoStore::open(manager.clone()).unwrap());
+        let day = crate::funding_daily::DAY_US;
+        let start = crate::funding_daily::day_start(1_790_000_000_000_000);
+        let now = start + 40 * day;
+        let config = app_config(vec![source_at("trade01", &exec, 0.0002)]);
+        let make = |receive, ts, side| {
+            let mut e = strategy_event_at(
+                receive,
+                ts,
+                "BTCUSDT",
+                1,
+                side,
+                120.0 + (ts - start) as f64 / day as f64,
+                0.1,
+                "alpha",
+            );
+            e.fill_liquidity = Some(crate::model::FillLiquidity::Maker);
+            e
+        };
+        let events = (0..40)
+            .map(|d| {
+                make(
+                    start + d * day,
+                    start + d * day,
+                    if d % 2 == 0 { 1 } else { 2 },
+                )
+            })
+            .collect::<Vec<_>>();
+        write_events(&exec, &events);
+        let snapshots = Arc::new(BTreeMap::from([(
+            "trade01".into(),
+            position_snapshot("trade01", start - 1, 2., None),
+        )]));
+        let strategies = Arc::new(BTreeMap::from([(
+            "trade01".into(),
+            strategy_position_snapshot("trade01", start - 1, vec![("alpha", "BTCUSDT", 2., 120.)]),
+        )]));
+        let run = |cfg: &AppConfig, now: i64, expected: Option<i64>| {
+            let (actual, state, stats) = daily::rebuild::build(
+                cfg.clone(),
+                &cfg.sources[0],
+                snapshots.clone(),
+                strategies.clone(),
+                Arc::default(),
+                daily.clone(),
+                now,
+            )
+            .unwrap();
+            let full = NavTimelineCache::build(
+                cfg.clone(),
+                snapshots.clone(),
+                strategies.clone(),
+                Arc::new(load_nav_source_histories(cfg, &[]).unwrap()),
+            )
+            .unwrap();
+            assert_eq!(stats.restored_from, expected);
+            if expected.is_some() {
+                assert!(stats.fills <= 9, "{}", stats.fills);
+            }
+            assert_eq!(actual.dashboard_report(), full.dashboard_report());
+            assert_eq!(
+                state.history.funding_symbols(),
+                full.histories["trade01"].funding_symbols()
+            );
+            let cutoffs = (1..=40).map(|i| start + i * day - 1).collect::<Vec<_>>();
+            assert_eq!(
+                actual
+                    .funding_daily_fingerprints("trade01", &cutoffs)
+                    .unwrap(),
+                full.funding_daily_fingerprints("trade01", &cutoffs)
+                    .unwrap()
+            );
+            for mode in [false, true] {
+                for begin in [start, start + 21 * day, now - 7 * day, now - day] {
+                    let request = timeline_request(begin, now, vec!["trade01".into()], vec![]);
+                    assert_eq!(
+                        actual.rebuild(request.clone(), mode).unwrap(),
+                        full.rebuild(request, mode).unwrap()
+                    );
+                }
+            }
+        };
+        let opening = now - 7 * day;
+        run(&config, now, None);
+        run(&config, now, Some(opening));
+        write_events(&exec, &[make(now, now - 1, 2)]);
+        run(&config, now + day, Some(opening));
+        run(&config, now + day, Some(opening + day));
+        run(&config, now, None);
+        // An old key inserted without a content revision is still detected.
+        write_events(&exec, &[make(start + 5, start + 5, 1)]);
+        run(&config, now, None);
+        write_events(&exec, &[make(now + 1, start + day + 1, 1)]);
+        run(&config, now, None);
+        let mut fees = config.clone();
+        fees.sources[0].estimated_fee_rate = Some(-0.0001);
+        run(&fees, now, None);
+        run(&fees, now, Some(opening));
+        let cf = manager.db().cf_handle(daily::CF).unwrap();
+        manager
+            .db()
+            .put_cf(&cf, b"\0restart-v1\0trade01", b"damaged")
+            .unwrap();
+        run(&fees, now, None);
+        let db = open_uniform_orders_db(&exec);
+        db.put(b"uniform_orders_revision", 1u64.to_be_bytes())
+            .unwrap();
+        drop(db);
+        run(&fees, now, None);
     }
 
     #[test]

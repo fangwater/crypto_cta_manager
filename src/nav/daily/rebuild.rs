@@ -2,6 +2,7 @@
 //! The Exec DB is opened read-only; only Manager-owned scratch and daily states
 //! are written. Zero-fill lifecycle rows never enter the ordering or replay.
 use super::*;
+mod restart;
 use rocksdb::{BlockBasedOptions, Cache, DB, Options, WriteOptions};
 
 const BATCH_EVENTS: usize = 4096;
@@ -9,6 +10,7 @@ const BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Default)]
 pub(in crate::nav) struct Stats {
+    pub restored_from: Option<i64>,
     pub fills: usize,
     pub zero_fills: usize,
     pub max_buffered_events: usize,
@@ -379,7 +381,7 @@ fn stage(
 /// All raw reads and disk ordering finish before any replay starts. At most one
 /// bounded fill batch, current FIFO state and the final recent tail stay live.
 pub(in crate::nav) fn build(
-    mut config: AppConfig,
+    config: AppConfig,
     source: &SourceConfig,
     snapshots: Arc<SourcePositionSnapshots>,
     strategies: Arc<SourceStrategyPositionSnapshots>,
@@ -388,13 +390,67 @@ pub(in crate::nav) fn build(
     now: i64,
 ) -> Result<(NavTimelineCache, IncrementalSourceHistory, Stats)> {
     let boundary = day_start(now - MEMORY_WINDOW_US);
+    match restart::Resume::load(&daily, source, boundary) {
+        Ok(Some(resume)) => match build_from(
+            config.clone(),
+            source,
+            snapshots.clone(),
+            strategies.clone(),
+            allocations.clone(),
+            daily.clone(),
+            now,
+            Some(resume),
+        ) {
+            Ok(result) => return Ok(result),
+            Err(error) => {
+                tracing::warn!(source_id=%source.id, %error, "FIFO resume rejected; rebuilding source")
+            }
+        },
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(source_id=%source.id,%error,"invalid FIFO restart certificate; rebuilding source")
+        }
+    }
+    build_from(
+        config,
+        source,
+        snapshots,
+        strategies,
+        allocations,
+        daily,
+        now,
+        None,
+    )
+}
+
+fn build_from(
+    mut config: AppConfig,
+    source: &SourceConfig,
+    snapshots: Arc<SourcePositionSnapshots>,
+    strategies: Arc<SourceStrategyPositionSnapshots>,
+    allocations: Arc<Vec<allocation::AllocationSnapshot>>,
+    daily: Arc<DailyFifoStore>,
+    now: i64,
+    mut resume: Option<restart::Resume>,
+) -> Result<(NavTimelineCache, IncrementalSourceHistory, Stats)> {
+    let boundary = day_start(now - MEMORY_WINDOW_US);
     let checkpoint_floor = oldest_checkpoint(now);
     let mut ordered = OrderedFills::open(&daily, source)?;
     let identity = std::fs::read(source.rocksdb_path.join("IDENTITY")).ok();
-    let mut metadata = HistoryMetadata::default();
-    let mut seeds = BTreeMap::<(bool, String, i16), Arc<NavEvent>>::new();
+    let mut uniform = Sha256::new();
+    let mut reports = Sha256::new();
+    let (mut metadata, mut seeds, mut counts) = resume
+        .as_mut()
+        .map(restart::Resume::seed)
+        .unwrap_or_default();
+    let old_legacy = counts.legacy;
+    let opening_counts = counts.clone();
+    counts.receive_only = None;
     let mut cursors = BTreeMap::<i64, Vec<u8>>::new();
-    let mut stats = Stats::default();
+    let mut stats = Stats {
+        restored_from: resume.as_ref().map(restart::Resume::boundary),
+        ..Default::default()
+    };
     let mut last_cf = String::new();
     let anchors = [
         effective_position_snapshot(snapshots.get(&source.id), None)?.map(|s| s.snapshot_ts_us),
@@ -409,11 +465,25 @@ pub(in crate::nav) fn build(
     let scan = rocks_source::visit_uniform_history(
         &source.rocksdb_path,
         &requests,
-        rocks_source::UniformScanOptions::default(),
+        rocks_source::UniformScanOptions {
+            revision: resume.as_ref().map(restart::Resume::revision),
+            legacy_fills: old_legacy,
+            ..Default::default()
+        },
         |cf, key, bytes| {
             if last_cf != cf {
                 ordered.flush()?;
                 last_cf = cf.to_owned();
+            }
+            if cf == crate::model::UNIFORM_ORDERS_CF {
+                restart::feed(&mut uniform, cf, key, bytes);
+                if let Some(saved) = resume.as_mut()
+                    && saved.skip(key, &uniform)?
+                {
+                    return Ok(false);
+                }
+            } else {
+                restart::feed(&mut reports, cf, key, bytes);
             }
             note_key(&mut state, cf, key)?;
             if cf != crate::model::UNIFORM_ORDERS_CF {
@@ -423,6 +493,31 @@ pub(in crate::nav) fn build(
             let event: Arc<NavEvent> = decode_uniform_order(key, bytes)?.into();
             metadata.observe(&event);
             let legacy = event.amount_update != 0.0 && event.fill_liquidity.is_none();
+            if event.amount_update != 0.0 {
+                let ts = fifo_ts_us(&event);
+                if ts < boundary && event.event_ts_us >= boundary && counts.receive_only.is_none() {
+                    counts.receive_only = Some(key.to_vec());
+                }
+                if let Some(saved) = &resume
+                    && ts < saved.boundary()
+                {
+                    anyhow::ensure!(saved.old(key), "late fill before FIFO opening");
+                    // This already-accounted fill may still belong to the
+                    // receive overlap. Join its legacy role without applying it twice.
+                    if event.event_ts_us >= boundary {
+                        ordered.insert(&event)?;
+                    }
+                    return Ok(legacy);
+                }
+                if ts < boundary {
+                    counts.fills += 1;
+                    counts.legacy |= legacy;
+                    for (i, anchor) in anchors.iter().enumerate() {
+                        counts.ignored[i] +=
+                            u64::from(anchor.is_some_and(|snapshot| ts <= snapshot));
+                    }
+                }
+            }
             stage(
                 event,
                 key,
@@ -458,12 +553,16 @@ pub(in crate::nav) fn build(
         }
         *key = minimum.clone().unwrap();
     }
+    let epoch = match &resume {
+        Some(saved) => saved.verify(&identity, old_legacy, &reports)?,
+        None => HISTORY_REVISION.fetch_add(1, AtomicOrdering::Relaxed),
+    };
     state.db_identity = identity.clone();
     state.history.source_identity = identity;
     state.history.read_limits = scan.heads;
     state.history.source_revision = scan.revision;
     state.has_legacy_fills = scan.legacy_fills;
-    state.history.checkpoint_epoch = HISTORY_REVISION.fetch_add(1, AtomicOrdering::Relaxed);
+    state.history.checkpoint_epoch = epoch;
     state.history.revision = HISTORY_REVISION.fetch_add(1, AtomicOrdering::Relaxed);
     state.history.allocations = allocations.clone();
     state.history.events.clear();
@@ -508,7 +607,7 @@ pub(in crate::nav) fn build(
         sources.insert((source.id.clone(), mode), Arc::new(cached));
         inputs.insert((source.id.clone(), mode), input);
     }
-    drop(seeds);
+
     config.sources.retain(|s| s.id == source.id);
     let mut cache = NavTimelineCache {
         config,
@@ -524,7 +623,13 @@ pub(in crate::nav) fn build(
         funding_fingerprints: BTreeMap::new(),
         funding_prefixes: BTreeMap::new(),
     };
-    daily.invalidate(&source.id, i64::MIN)?;
+    if let Some(saved) = &resume {
+        saved.restore(&mut cache, &opening_counts)?;
+        daily.invalidate(&source.id, saved.boundary())?;
+    } else {
+        daily.invalidate(&source.id, i64::MIN)?;
+    }
+    drop(resume);
     let mut batch = Vec::new();
     let mut bytes = 0;
     let mut last_slot = None;
@@ -555,16 +660,7 @@ pub(in crate::nav) fn build(
             }
         }
         for event in batch.drain(..) {
-            if fifo_ts_us(&event) >= boundary || event.event_ts_us >= boundary {
-                if event.fill_liquidity.is_none() {
-                    state
-                        .legacy_fill_times
-                        .entry(event.liquidity_key())
-                        .and_modify(|old| *old = (*old).min(fifo_ts_us(&event)))
-                        .or_insert(fifo_ts_us(&event));
-                }
-                state.history.events.push_back(event);
-            }
+            retain_event(state, event, boundary);
         }
         // Ordered batches in the same six-hour slot cannot close another
         // day or move the retention floor. Avoid decoding the last on-disk
@@ -596,6 +692,13 @@ pub(in crate::nav) fn build(
         }
         let mut event: NavEvent = rmp_serde::from_slice(&value)?;
         ordered.join_role(&mut event)?;
+        if stats
+            .restored_from
+            .is_some_and(|ts| fifo_ts_us(&event) < ts)
+        {
+            retain_event(&mut state, Arc::new(event), boundary);
+            continue;
+        }
         bytes += value.len();
         batch.push(Arc::new(event));
     }
@@ -626,8 +729,26 @@ pub(in crate::nav) fn build(
         .sort_by(|a, b| a.record_key.cmp(&b.record_key));
     state.history.retained_from_us = Some(boundary);
     Arc::make_mut(&mut cache.histories).insert(source.id.clone(), state.history.clone());
-    info!(source_id=%source.id, fills=stats.fills, skipped_zero_fills=stats.zero_fills,
+    if let Err(error) = restart::save(
+        &cache, &daily, &source.id, boundary, seeds, counts, uniform, reports,
+    ) {
+        tracing::warn!(source_id=%source.id,%error,"skipped optional FIFO restart certificate");
+    }
+    info!(source_id=%source.id, restored_from_us=?stats.restored_from, fills=stats.fills, skipped_zero_fills=stats.zero_fills,
         max_buffered_fills=stats.max_buffered_events, max_buffered_bytes=stats.max_buffered_bytes,
         retained_fills=state.history.events.len(), "completed bounded NAV fill rebuild");
     Ok((cache, state, stats))
+}
+
+fn retain_event(state: &mut IncrementalSourceHistory, event: Arc<NavEvent>, boundary: i64) {
+    if fifo_ts_us(&event) >= boundary || event.event_ts_us >= boundary {
+        if event.fill_liquidity.is_none() {
+            state
+                .legacy_fill_times
+                .entry(event.liquidity_key())
+                .and_modify(|old| *old = (*old).min(fifo_ts_us(&event)))
+                .or_insert(fifo_ts_us(&event));
+        }
+        state.history.events.push_back(event);
+    }
 }

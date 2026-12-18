@@ -555,6 +555,77 @@ mod tests {
         assert_eq!(store.status().requests, 0);
     }
 
+    #[test]
+    fn shared_blocks_match_full_fifo_across_accounts_rolls_and_revisions() {
+        let (_dir, store, start) = fixture();
+        let cache = contributions::Cache::default();
+        let make = |i: i64, qty: f64| VirtualDelta {
+            execution_model: ExecutionModel::StrategyTwap(60),
+            source_id: "one".into(),
+            binding_name: "one-a".into(),
+            strategy_name: "alpha".into(),
+            symbol: "BTCUSDT".into(),
+            venue: "binance-futures".into(),
+            received_at_us: start + i * MINUTE_US,
+            seq: 0,
+            delta_qty: qty,
+            fee_rate: 0.001,
+            archived_taker_fee_rate: None,
+            legacy_fee: false,
+            target_signal: 0,
+        };
+        let compare = |deltas: &[VirtualDelta], from: i64, elapsed: i64| {
+            let before = cache.hits.load(Ordering::Relaxed);
+            let run = |memo| {
+                let mut curve = TheoreticalNavTimeline::default();
+                replay_timeline(
+                    deltas,
+                    Default::default(),
+                    None,
+                    &store,
+                    start + from * MINUTE_US,
+                    start + elapsed * MINUTE_US,
+                    58,
+                    start + elapsed * MINUTE_US,
+                    false,
+                    memo,
+                    &mut curve,
+                )
+                .unwrap();
+                assert!(!curve.points.is_empty());
+                curve
+            };
+            assert_eq!(run(Some(&cache)), run(None));
+            cache.hits.load(Ordering::Relaxed) - before
+        };
+        let mut rows = vec![make(5, 60.), make(20, -15.), make(115, 60.)];
+        assert_eq!(compare(&rows, 0, 174), 0);
+        for d in &mut rows {
+            d.source_id = "two".into();
+            d.binding_name = "second".into();
+            d.delta_qty *= 2.;
+        }
+        assert!(compare(&rows, 0, 174) > 0);
+        assert!(compare(&rows, 0, 175) > 0);
+        assert!(compare(&rows, 1, 175) > 0);
+        rows[1].fee_rate = -0.0002;
+        compare(&rows, 1, 175);
+        rows[1].delta_qty = -29.5;
+        rows[1].execution_model = ExecutionModel::StrategyTwap(5);
+        compare(&rows, 1, 175);
+        rows.insert(2, make(36, 1e-12));
+        compare(&rows, 1, 175);
+        let t = start + 45 * MINUTE_US;
+        let mut bar = store.get("BTCUSDT", t).unwrap().unwrap();
+        bar.quote_volume = 0.;
+        bar.base_volume = 0.;
+        bar.trades = 0;
+        store
+            .save_page("BTCUSDT", t, t + MINUTE_US, &[bar])
+            .unwrap();
+        compare(&rows, 1, 175);
+    }
+
     fn compare_sweep(count: usize) {
         let (_dir, store, start) = fixture();
         let mut bar = store
@@ -608,7 +679,8 @@ mod tests {
             .collect::<Vec<_>>();
         let from = start + 20 * MINUTE_US + 1;
         let end = start + 153 * MINUTE_US;
-        let compare = |stream| {
+        let cache = contributions::Cache::default();
+        let compare = |stream, cached: bool| {
             let before = std::time::Instant::now();
             let mut output = TheoreticalNavTimeline::default();
             let fills = if stream {
@@ -641,21 +713,24 @@ mod tests {
                 38,
                 i64::MAX,
                 false,
+                cached.then_some(&cache),
                 &mut output,
             )
             .unwrap();
             eprintln!(
-                "stream={stream} delta_count={count} elapsed={:?}",
+                "stream={stream} cached={cached} delta_count={count} elapsed={:?}",
                 before.elapsed()
             );
             output
         };
-        let streamed = compare(true);
+        let streamed = compare(true, false);
         assert_eq!(streamed.missing_price_count, 0);
         assert!(streamed.sampled);
         for _ in 0..if count > 1000 { 5 } else { 1 } {
-            assert_eq!(streamed, compare(false));
-            assert_eq!(streamed, compare(true));
+            assert_eq!(streamed, compare(false, false));
+            assert_eq!(streamed, compare(true, false));
+            assert_eq!(streamed, compare(true, true));
+            assert_eq!(streamed, compare(true, true));
         }
     }
     #[test]
