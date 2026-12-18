@@ -646,6 +646,12 @@ mod tests {
     async fn historical_marks_share_one_query_and_match_full_history() {
         historical_marks_match(10).await;
         historical_marks_match(6).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            historical_marks_match(1),
+        )
+        .await
+        .expect("one-day marks must not queue for historical replay");
     }
 
     async fn historical_marks_match(days_ago: i64) {
@@ -653,8 +659,13 @@ mod tests {
 
         let (dir, db, store) = fixture();
         let now = now_us();
-        let start = crate::funding_daily::day_start(now - days_ago * crate::funding_daily::DAY_US);
-        let end = start + 60 * MINUTE_US;
+        let day = crate::funding_daily::DAY_US;
+        let start = if days_ago == 1 {
+            now.div_euclid(MINUTE_US) * MINUTE_US - day - MINUTE_US
+        } else {
+            crate::funding_daily::day_start(now - days_ago * day)
+        };
+        let end = start + if days_ago == 1 { day } else { 60 * MINUTE_US };
         let exec = dir.path().join("exec");
         let mut source = source_at("trade01", &exec, -0.0002);
         source.venue = "binance-futures".into();
@@ -724,7 +735,17 @@ mod tests {
             max_points: 200,
             tick_interval_us: None,
         };
-        assert!(recent.needs_history(&request.selected_source_ids, Some(start)));
+        assert_eq!(
+            recent.needs_history(&request.selected_source_ids, Some(start)),
+            days_ago != 1
+        );
+        // Hold the historical budget throughout the 1D query, including
+        // pricing and the comparison cutoffs. A real history lookup blocks.
+        let _busy = if days_ago == 1 {
+            Some(daily::replay_lock_async().await)
+        } else {
+            None
+        };
         let (first, duplicate) = tokio::join!(
             recent.rebuild_priced(request.clone(), true, store.clone()),
             recent.rebuild_priced(request.clone(), true, store.clone()),

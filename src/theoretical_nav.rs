@@ -1187,32 +1187,49 @@ pub(crate) async fn load_timeline_with_models(
         }),
         ..output.clone()
     };
-    if !targets.ready_for_query(policy).await? {
-        return Ok(history_loading());
-    }
     let cache_curve = end.saturating_sub(start) <= crate::nav::daily::MEMORY_WINDOW_US;
     let closed_through =
         strategy_twap.then(|| range_end.min(as_of.div_euclid(MINUTE_US) * MINUTE_US));
-    if cache_curve && let Ok(state) = targets.state.try_lock() {
-        let (revision, _, _) = targets
-            .archive
-            .target_changes_since(state.revision, state.cursor);
-        let target_revision = state.query_revision(&sources, effective_end);
-        if revision == state.revision
-            && let Some(curve) = targets.curves.get(&CurveQueryKey {
-                execution_models: plan.clone(),
-                closed_through,
-                start,
-                end: effective_end,
-                max_points,
-                sources: sources.clone(),
-                fees: curve_fees.clone(),
-                candle_revision: store.range_revision(&price_ranges_for(&target_revision)?),
-                target_revision,
-            })
-        {
-            return Ok(curve.as_ref().clone());
+    // A completed, fixed window need not queue behind an unrelated tail
+    // refresh. Require a complete proof covering every intervening write.
+    let cached_curve = || -> Result<Option<TheoreticalNavTimeline>> {
+        if !cache_curve || !targets.ready.load(Ordering::Acquire) {
+            return Ok(None);
         }
+        let Ok(state) = targets.state.try_lock() else {
+            return Ok(None);
+        };
+        if !targets.ready.load(Ordering::Acquire)
+            || targets.error.lock().unwrap().is_some()
+            || !targets
+                .archive
+                .targets_unchanged_through(state.revision, effective_end)
+        {
+            return Ok(None);
+        }
+        let target_revision = state.query_revision(&sources, effective_end);
+        let key = CurveQueryKey {
+            execution_models: plan.clone(),
+            closed_through,
+            start,
+            end: effective_end,
+            max_points,
+            sources: sources.clone(),
+            fees: curve_fees.clone(),
+            candle_revision: store.range_revision(&price_ranges_for(&target_revision)?),
+            target_revision,
+        };
+        drop(state);
+        Ok(targets.curves.get(&key).map(|curve| curve.as_ref().clone()))
+    };
+    if let Some(curve) = cached_curve()? {
+        return Ok(curve);
+    }
+    if !targets.ready_for_query(policy).await? {
+        return Ok(history_loading());
+    }
+    if let Some(curve) = cached_curve()? {
+        return Ok(curve);
     }
     let Some(TargetQueryInputs {
         replay,
@@ -3084,18 +3101,24 @@ mod tests {
                 )],
             )
             .unwrap();
-        let cached = load_timeline(
-            rates.clone(),
-            &targets,
-            &store,
-            start,
-            start + 5 * MINUTE_US,
-            &sources,
-            100,
-            ExecutionModel::Vwap3m,
+        let guard = crate::nav::daily::replay_lock_async().await;
+        let cached = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            load_timeline(
+                rates.clone(),
+                &targets,
+                &store,
+                start,
+                start + 5 * MINUTE_US,
+                &sources,
+                100,
+                ExecutionModel::Vwap3m,
+            ),
         )
         .await
+        .expect("a later target must not send an unchanged curve through the replay queue")
         .unwrap();
+        drop(guard);
         assert_eq!(cached.points, first.points);
         assert_eq!(store.status().cache_hits, reads.cache_hits);
         assert_eq!(store.status().pricing_cache_hits, reads.pricing_cache_hits);

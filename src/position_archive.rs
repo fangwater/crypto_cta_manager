@@ -182,6 +182,9 @@ struct TargetWrites {
     retention_revision: u64,
     discarded_late_revision: u64,
     late: VecDeque<(u64, (i64, u32))>,
+    // Append order, not timestamp order. Only a bounded proof that every
+    // revision since an index snapshot was strictly after a curve cutoff.
+    recent_timestamps: VecDeque<i64>,
 }
 
 pub struct PositionArchive {
@@ -579,6 +582,10 @@ impl PositionArchive {
             .revision
             .checked_add(1)
             .context("target revision exhausted")?;
+        if writes.recent_timestamps.len() == 2048 {
+            writes.recent_timestamps.pop_front();
+        }
+        writes.recent_timestamps.push_back(key.0);
         if key < *last {
             let revision = writes.revision;
             writes.late.push_back((revision, key));
@@ -588,6 +595,23 @@ impl PositionArchive {
         }
         *last = (*last).max(key);
         Ok(())
+    }
+
+    pub(crate) fn targets_unchanged_through(&self, revision: u64, end: i64) -> bool {
+        let writes = self.target_writes.lock().unwrap();
+        // A retention revision is never an append. Reject it before counting
+        // back through the consecutive suffix of append timestamps.
+        if revision < writes.retention_revision || revision > writes.revision {
+            return false;
+        }
+        let changes = writes.revision - revision;
+        changes <= writes.recent_timestamps.len() as u64
+            && writes
+                .recent_timestamps
+                .iter()
+                .rev()
+                .take(changes as usize)
+                .all(|&ts| ts > end)
     }
 
     pub fn target_changes_since(
@@ -873,6 +897,36 @@ mod tests {
     use std::collections::BTreeMap;
 
     use tempfile::TempDir;
+
+    #[test]
+    fn target_cutoff_requires_all_new_appends_and_rejects_retirement() {
+        let dir = TempDir::new().unwrap();
+        let archive = PositionArchive::open(ManagerDb::open(dir.path()).unwrap()).unwrap();
+        let mut last = (0, 0);
+        assert!(archive.targets_unchanged_through(0, 100));
+        archive.record_append(&mut last, (105, 0)).unwrap();
+        archive.record_append(&mut last, (102, 0)).unwrap();
+        assert!(archive.targets_unchanged_through(0, 101));
+        assert!(!archive.targets_unchanged_through(0, 102));
+        archive.record_append(&mut last, (100, 0)).unwrap();
+        assert!(!archive.targets_unchanged_through(2, 100));
+        for i in 0..2048 {
+            archive.record_append(&mut last, (200 + i, 0)).unwrap();
+        }
+        assert!(!archive.targets_unchanged_through(2, 90));
+        assert!(archive.targets_unchanged_through(3, 100));
+        let before = {
+            let mut writes = archive.target_writes.lock().unwrap();
+            let before = writes.revision;
+            writes.revision += 1;
+            writes.retention_revision = writes.revision;
+            before
+        };
+        assert!(!archive.targets_unchanged_through(before, 90));
+        archive.record_append(&mut last, (9999, 0)).unwrap();
+        assert!(archive.targets_unchanged_through(before + 1, 90));
+        assert!(!archive.targets_unchanged_through(before + 3, 90));
+    }
 
     #[test]
     fn durable_current_target_survives_reopen_without_configuration_events_rewinding_it() {

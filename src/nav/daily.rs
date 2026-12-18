@@ -12,7 +12,9 @@ use crate::funding_daily::day_start;
 pub(super) mod rebuild;
 
 fn oldest_checkpoint(through: i64) -> i64 {
-    checkpoint_start(through) - (DAY_US - CHECKPOINT_US)
+    // The full 1D window ends at a closed minute, often just before a
+    // six-hour boundary. Reserve one of the four slots for its opening.
+    checkpoint_start(through) - DAY_US - CHECKPOINT_US
 }
 
 #[derive(Clone, Copy)]
@@ -349,7 +351,11 @@ impl CachedTimelineSource {
         .chain(
             self.checkpoints
                 .iter()
-                .filter(|cp| cp.ts_us > oldest && cp.ts_us <= newest)
+                // Keep the three most recent six-hour slots plus the day
+                // opening above. Gaps use the same sorted in-memory fills.
+                .filter(|cp| {
+                    cp.ts_us > oldest && (newest - 2 * CHECKPOINT_US..=newest).contains(&cp.ts_us)
+                })
                 .map(|cp| {
                     Arc::new(FifoCheckpoint {
                         ts_us: cp.ts_us,

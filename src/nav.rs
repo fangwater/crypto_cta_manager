@@ -9284,7 +9284,7 @@ mod tests {
             assert_eq!(source.checkpoints.len(), 1);
             assert_eq!(
                 source.checkpoints[0].ts_us,
-                checkpoint_start(now + day) - 3 * CHECKPOINT_US
+                checkpoint_start(now + day) - 5 * CHECKPOINT_US
             );
         }
         let full = NavTimelineCache::build(
@@ -9720,7 +9720,11 @@ mod tests {
             );
         }
         let verify = |cache: &NavTimelineCache, cfg: &AppConfig| {
-            let slots = [3, 2, 1, 0].map(|n| checkpoint_start(now) - n * CHECKPOINT_US);
+            let slots = [5, 2, 1, 0].map(|n| checkpoint_start(now) - n * CHECKPOINT_US);
+            let one_day_start = now - day - 2 * crate::kline::MINUTE_US;
+            let ids = vec!["trade01".to_owned()];
+            assert!(!cache.needs_history(&ids, Some(one_day_start)));
+            assert!(cache.needs_history(&ids, Some(slots[0] - 1)));
             for view in cache.sources.values() {
                 assert_eq!(
                     view.checkpoints
@@ -9747,6 +9751,8 @@ mod tests {
                     start + 39 * day,
                     now - 30 * day,
                     now - 7 * day,
+                    one_day_start,
+                    now - day,
                     slots[0] - 1,
                     slots[0],
                     slots[0] + 1,
