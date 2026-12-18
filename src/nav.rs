@@ -927,9 +927,8 @@ impl CachedTimelineSource {
         });
         let mut tail = prepared
             .fill_events
-            .iter()
             .skip(prefix_len)
-            .cloned()
+            .into_iter()
             .collect::<Vec<_>>();
         if change.earliest_liquidity_fill_ts_us.is_some() {
             for fill in &mut tail {
@@ -1008,7 +1007,11 @@ impl CachedTimelineSource {
             }
         }
         let replayed_fills = prepared.fill_events.len() - first_fill;
-        for (index, fill) in prepared.fill_events.iter().enumerate().skip(first_fill) {
+        // im::Vector's iterator advances linearly through a skipped prefix.
+        // Seek directly to the changed suffix and walk contiguous chunks.
+        let mut fills = prepared.fill_events.focus();
+        for index in first_fill..fills.len() {
+            let fill = fills.index(index);
             symbols
                 .entry(fill.event.symbol.as_str().to_owned())
                 // Corrections are indexed before fills. An older fill must

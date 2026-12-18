@@ -103,7 +103,9 @@ impl OrderedFills {
         key.extend(signed_key(fifo_ts_us(event)));
         key.extend(signed_key(event.event_ts_us));
         key.extend(event.record_key.as_bytes());
-        let value = serde_json::to_vec(event)?;
+        // Only this process reads the disposable scratch DB. Compact tuples
+        // avoid encoding field names on every fill and retain exact f64 bits.
+        let value = rmp_serde::to_vec(event)?;
         anyhow::ensure!(
             value.len() <= BATCH_BYTES,
             "one NAV fill exceeds the replay buffer"
@@ -525,11 +527,12 @@ pub(in crate::nav) fn build(
     daily.invalidate(&source.id, i64::MIN)?;
     let mut batch = Vec::new();
     let mut bytes = 0;
-    let flush = |batch: &mut Vec<Arc<NavEvent>>,
-                 cache: &mut NavTimelineCache,
-                 state: &mut IncrementalSourceHistory,
-                 stats: &mut Stats,
-                 bytes: usize|
+    let mut last_slot = None;
+    let mut flush = |batch: &mut Vec<Arc<NavEvent>>,
+                     cache: &mut NavTimelineCache,
+                     state: &mut IncrementalSourceHistory,
+                     stats: &mut Stats,
+                     bytes: usize|
      -> Result<()> {
         if batch.is_empty() {
             return Ok(());
@@ -563,15 +566,23 @@ pub(in crate::nav) fn build(
                 state.history.events.push_back(event);
             }
         }
-        Arc::make_mut(&mut cache.histories).insert(source.id.clone(), state.history.clone());
-        checkpoint(
-            cache,
-            source,
-            &daily,
-            &cursors,
-            through.min(now),
-            boundary.min(day_start(through)),
-        )?;
+        // Ordered batches in the same six-hour slot cannot close another
+        // day or move the retention floor. Avoid decoding the last on-disk
+        // FIFO and re-hashing all previous cutoffs on every 4096 fills.
+        // Always checkpoint the final state below, including empty sources.
+        let slot = checkpoint_start(through.min(now));
+        if last_slot != Some(slot) {
+            Arc::make_mut(&mut cache.histories).insert(source.id.clone(), state.history.clone());
+            checkpoint(
+                cache,
+                source,
+                &daily,
+                &cursors,
+                through.min(now),
+                boundary.min(day_start(through)),
+            )?;
+            last_slot = Some(slot);
+        }
         Ok(())
     };
     for row in ordered.db.iterator(IteratorMode::Start) {
@@ -583,7 +594,7 @@ pub(in crate::nav) fn build(
             flush(&mut batch, &mut cache, &mut state, &mut stats, bytes)?;
             bytes = 0;
         }
-        let mut event: NavEvent = serde_json::from_slice(&value)?;
+        let mut event: NavEvent = rmp_serde::from_slice(&value)?;
         ordered.join_role(&mut event)?;
         bytes += value.len();
         batch.push(Arc::new(event));

@@ -98,12 +98,17 @@ pub(super) fn spawn(state: WebState) {
         loop {
             timer.tick().await;
             // Paper accounts have no exchange equity to reconstruct.
-            for source in state
+            let day = day_start(unix_now_ms());
+            let mut sources = state
                 .config
                 .sources
                 .iter()
                 .filter(|source| source.enabled && !source.is_paper())
-            {
+                .collect::<Vec<_>>();
+            sources.sort_by_cached_key(|source| {
+                !state.account_overview.missing_opening(&source.id, day)
+            });
+            for source in sources {
                 if retry_after
                     .get(&source.id)
                     .is_some_and(|at| Instant::now() < *at)
@@ -141,13 +146,38 @@ async fn rebuild(state: &WebState, source: &SourceConfig) -> Result<Vec<daily::D
         supports_daily_equity(source),
         "account NAV and equity currency must be compatible"
     );
-    let (through_ms, timelines) = {
+    let strategy_allocation = !state.funding.settings(&source.id).enabled;
+    let (through_ms, timelines, symbols) = {
         let cache = state.cache.read().await;
         let cache = cache.report()?;
-        (
-            cache.dashboard.generated_at_us / 1000 - cache.dashboard.generation_duration_ms as i64,
-            cache.nav_timelines.clone(),
-        )
+        // Preflight from the existing strategy ledger, without replaying all
+        // historical fills or loading minute bars just to discover a cold rate.
+        let symbols = if strategy_allocation {
+            let report = cache
+                .dashboard
+                .report
+                .sources
+                .iter()
+                .find(|row| row.source_id == source.id)
+                .context("missing daily NAV source")?;
+            let mut symbols = BTreeSet::new();
+            for market in &report.symbols {
+                for v in &market.venues {
+                    if matches!(v.venue_code, 1 | 3)
+                        && crate::funding_rates::supported_symbol(&market.symbol)
+                    {
+                        symbols.insert(crate::market_data::cache_symbol(
+                            &market.symbol,
+                            v.venue_code,
+                        )?);
+                    }
+                }
+            }
+            symbols.into_iter().collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        (cache.scan_started_ms, cache.nav_timelines.clone(), symbols)
     };
     let max_age = state
         .refresh_interval_secs
@@ -155,25 +185,12 @@ async fn rebuild(state: &WebState, source: &SourceConfig) -> Result<Vec<daily::D
         .saturating_mul(1000)
         .saturating_add(45_000)
         .min(i64::MAX as u64) as i64;
-    let observation = state
-        .account_overview
-        .reconstruction_anchor(&source.id, through_ms, max_age)
-        .context("waiting for matching fresh equity and NAV generation")?;
     let day = day_start(unix_now_ms());
-    anyhow::ensure!(
-        observation.equity_at_ms >= day,
-        "waiting for equity after Shanghai midnight"
-    );
     // Match the NAV page default: actual funding uses account mode; otherwise
     // include the existing strategy allocation snapshot in the account total.
     // Starting from zero when only a strategy snapshot exists can invert PnL.
-    let strategy_allocation = !state.funding.settings(&source.id).enabled;
     let earliest = timelines
-        .start_ts_us(
-            &source.id,
-            observation.equity_at_ms * 1000,
-            strategy_allocation,
-        )
+        .start_ts_us(&source.id, through_ms * 1000, strategy_allocation)
         .context("account NAV history unavailable")?;
     // The public funding cache and overview cover the most recent month. Existing
     // daily database records outside this moving rebuild window are retained.
@@ -182,6 +199,45 @@ async fn rebuild(state: &WebState, source: &SourceConfig) -> Result<Vec<daily::D
     anyhow::ensure!(
         start <= day,
         "account has not crossed its first Shanghai settlement boundary"
+    );
+    let mut cutoff = through_ms;
+    if !symbols.is_empty() {
+        let priority = state.account_overview.missing_opening(&source.id, day);
+        cutoff = state
+            .funding_rates
+            .equity_cutoff(
+                &symbols,
+                start * 1000,
+                day * 1000,
+                through_ms * 1000,
+                priority,
+            )
+            .with_context(|| {
+                format!(
+                    "waiting for estimated funding coverage across {} markets",
+                    symbols.len()
+                )
+            })?
+            / 1000;
+    }
+    // Still require a connected equity feed and a current NAV generation.
+    // Use only a factual, fresh-at-capture sample from this Shanghai day, at
+    // or before the last timestamp all funding markets can price together.
+    let live = state
+        .account_overview
+        .reconstruction_anchor(&source.id, through_ms, max_age)
+        .context("waiting for matching fresh equity and NAV generation")?;
+    let observation = if live.equity_at_ms <= cutoff {
+        live
+    } else {
+        state
+            .account_overview
+            .reconstruction_anchor(&source.id, cutoff, DAY_MS)
+            .context("waiting for equity within funding coverage")?
+    };
+    anyhow::ensure!(
+        observation.equity_at_ms >= day,
+        "waiting for equity after Shanghai midnight"
     );
     let snapshot = rebuild_timeline_snapshot(
         state.clone(),
@@ -226,7 +282,9 @@ async fn rebuild(state: &WebState, source: &SourceConfig) -> Result<Vec<daily::D
     } else {
         let estimate = &snapshot.estimated_funding;
         anyhow::ensure!(
-            !estimate.loading && estimate.income_quote.is_some(),
+            !estimate.loading
+                && estimate.income_quote.is_some()
+                && estimate.unavailable_reason.is_none(),
             "estimated funding history is not ready"
         );
         let hour_start_us = observation.equity_at_ms.div_euclid(3_600_000) * 3_600_000_000;

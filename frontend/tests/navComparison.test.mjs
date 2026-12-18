@@ -42,3 +42,27 @@ test('no visible or populated reference leaves the actual series untouched', () 
   assert.equal(navComparisonEndUs(actual, [{ points: [] }]), null)
   assert.deepEqual(clipToComparison(actual, null), actual)
 })
+
+test('strategy theory exposes a single line for each fee mode and sorted unique TWAP windows', async () => {
+  const { strategyTheoryKey, strategyTwapWindows } = await import('../src/lib/navComparison.ts')
+  assert.equal(strategyTheoryKey('before'), 'theoretical_nav_before_fee_quote')
+  assert.equal(strategyTheoryKey('after'), 'theoretical_nav_after_fee_quote')
+  assert.equal(strategyTwapWindows([{twap_minutes:[5]}, {twap_minutes:[5]}]), '5 分钟')
+  assert.equal(strategyTwapWindows([{twap_minutes:[60,5]}, {twap_minutes:[60]}]), '5 / 60 分钟')
+  assert.equal(strategyTwapWindows([{twap_minutes:[]}]), '')
+})
+
+test('pending daily theory retries the exact cached interval outside the pending 1D cache', async () => {
+  const { overlayWindow } = await import('../src/lib/navComparison.ts')
+  const report = { start_ts_us: at(10,5), end_ts_us: at(11,5) }
+  assert.deepEqual(overlayWindow(true, report), {recentDay:false, startMs:at(10,5)/1000, endMs:at(11,5)/1000})
+  assert.deepEqual(overlayWindow(false, report), {})
+})
+
+test('running TWAP corrects each minute and stops after the last window closes', async () => {
+  const { overlayRetryMs } = await import('../src/lib/navComparison.ts')
+  assert.equal(overlayRetryMs([{ loading: false, provisional_window_count: 2 }]), 60_000)
+  assert.equal(overlayRetryMs([{ loading: true, provisional_window_count: 1 }]), 10_000)
+  assert.equal(overlayRetryMs([{ loading: false, provisional_window_count: 0 }]), null)
+  assert.equal(overlayRetryMs([{ loading: false }]), null)
+})

@@ -80,6 +80,10 @@ impl PricedWindow {
         Ok(Some(window))
     }
 
+    pub(crate) fn minutes(&self) -> usize {
+        self.prices.len()
+    }
+
     fn priced_count(&self) -> usize {
         self.model.sample_count() - self.skipped
     }

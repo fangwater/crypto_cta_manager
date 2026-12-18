@@ -2468,3 +2468,22 @@ tbody tr.is-selected td {
   .nav-analysis-stats .summary-item + .summary-item { border-left: 0; border-top: 1px solid var(--line); }
   .nav-analysis-stats .summary-item span { white-space: normal; }
 }
+
+.strategy-twap-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  padding: 10px 16px;
+  font-size: 12px;
+  color: var(--muted);
+  border-bottom: 1px solid var(--line-soft);
+}
+.strategy-twap-summary strong { color: var(--ink); }
+.strategy-twap-summary button {
+  margin-left: auto;
+  color: var(--green);
+  font-weight: 600;
+  cursor: pointer;
+}
+.strategy-twap-summary button:hover { text-decoration: underline; }

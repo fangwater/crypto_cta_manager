@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 use tokio::sync::{Notify, RwLock};
 use tokio::time::{Instant, sleep_until};
@@ -24,13 +24,14 @@ const MAX_IO_PRESSURE_PERCENT: f64 = 1.0;
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub(super) struct Windows {
-    account_end_ms: Option<i64>,
-    strategy_end_ms: Option<i64>,
+    pub(super) account_end_ms: Option<i64>,
+    pub(super) strategy_end_ms: Option<i64>,
 }
 
 #[derive(Default)]
 pub(super) struct Cache {
     dashboard_updated: Notify,
+    requested: std::sync::Mutex<VecDeque<(String, bool)>>,
     entries: RwLock<BTreeMap<(String, bool), Entry>>,
 }
 
@@ -58,6 +59,23 @@ impl Entry {
 }
 
 impl Cache {
+    fn prioritize(&self, id: &str, allocation: bool) {
+        let mut queue = self.requested.lock().unwrap();
+        if !queue.iter().any(|(queued, _)| queued == id) {
+            queue.push_back((id.to_owned(), allocation));
+        }
+    }
+
+    fn next_account(&self, remaining: &mut VecDeque<String>) -> Option<(String, bool)> {
+        let mut queue = self.requested.lock().unwrap();
+        if let Some(index) = queue.iter().position(|(id, _)| remaining.contains(id)) {
+            let (id, mode) = queue.remove(index)?;
+            remaining.retain(|other| other != &id);
+            return Some((id, mode));
+        }
+        Some((remaining.pop_front()?, true))
+    }
+
     pub(super) fn dashboard_updated(&self) {
         self.dashboard_updated.notify_one();
     }
@@ -105,10 +123,15 @@ impl Cache {
             ));
         }
         let entries = self.entries.read().await;
-        let entry = entries
+        let Some(entry) = entries
             .get(&(id.clone(), allocation))
             .filter(|entry| entry.authorized(state, visible))
-            .ok_or(super::AnalysisUnavailable { loading: true })?;
+        else {
+            // Only authorized cache misses can move work forward. Repeated
+            // browser polls never start another replay or bypass host pacing.
+            self.prioritize(id, allocation);
+            return Err(super::AnalysisUnavailable { loading: true }.into());
+        };
         let index = match query.view.unwrap_or_default() {
             timeline_proto::View::Portfolio => 0,
             timeline_proto::View::Symbols => 1,
@@ -149,7 +172,8 @@ pub(super) fn spawn_with_pacing(state: WebState, check_interval: Duration, max_w
         loop {
             // Dashboard updates coalesce while this worker finishes the current pass.
             state.recent_day.dashboard_updated.notified().await;
-            for id in &accounts {
+            let mut remaining = accounts.iter().cloned().collect::<VecDeque<_>>();
+            while !remaining.is_empty() {
                 let mut previous = CpuSample::read().ok();
                 let quiet = wait_for_headroom(check_interval, max_wait, || {
                     let current = CpuSample::read().ok();
@@ -166,10 +190,13 @@ pub(super) fn spawn_with_pacing(state: WebState, check_interval: Duration, max_w
                         && !failed
                 })
                 .await;
+                let Some((id, allocation)) = state.recent_day.next_account(&mut remaining) else {
+                    break;
+                };
                 if !quiet {
                     tracing::debug!(source_id = id, "1D NAV warmup proceeding after load wait");
                 }
-                warm_account(&state, id, &visible).await;
+                warm_account(&state, &id, &visible, allocation).await;
             }
         }
     });
@@ -192,7 +219,7 @@ async fn wait_for_headroom(
     }
 }
 
-async fn warm_account(state: &WebState, id: &str, visible: &BTreeSet<String>) {
+async fn warm_account(state: &WebState, id: &str, visible: &BTreeSet<String>, first: bool) {
     let (mut dashboard, scan_ms) = {
         let cache = state.cache.read().await;
         let Ok(build) = cache.report() else { return };
@@ -204,7 +231,7 @@ async fn warm_account(state: &WebState, id: &str, visible: &BTreeSet<String>) {
         return;
     };
     super::managed_accounts::project(&state.config, &mut dashboard, visible);
-    for allocation in [true, false] {
+    for allocation in [first, !first] {
         let key = (id.to_owned(), allocation);
         let windows = state
             .targets
@@ -271,6 +298,12 @@ async fn warm_account(state: &WebState, id: &str, visible: &BTreeSet<String>) {
                         {
                             continue;
                         }
+                        state
+                            .recent_day
+                            .requested
+                            .lock()
+                            .unwrap()
+                            .retain(|(queued, mode)| queued != id || *mode != allocation);
                         state.recent_day.entries.write().await.insert(
                             key,
                             Entry {
@@ -332,6 +365,24 @@ fn start_ms(dashboard: &super::DashboardSnapshot, id: &str, end_ms: i64, allocat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requested_accounts_jump_the_queue_once_per_pass_in_the_requested_mode() {
+        let cache = Cache::default();
+        let mut remaining = VecDeque::from(["a".into(), "b".into(), "c".into()]);
+        cache.prioritize("c", false);
+        cache.prioritize("c", true);
+        assert_eq!(cache.requested.lock().unwrap().len(), 1);
+        assert_eq!(
+            cache.next_account(&mut remaining),
+            Some(("c".into(), false))
+        );
+        cache.prioritize("c", false);
+        cache.prioritize("b", true);
+        assert_eq!(cache.next_account(&mut remaining), Some(("b".into(), true)));
+        assert_eq!(cache.next_account(&mut remaining), Some(("a".into(), true)));
+        assert!(cache.next_account(&mut remaining).is_none());
+    }
 
     #[tokio::test]
     async fn pacing_yields_under_load_and_releases_at_the_deadline() {

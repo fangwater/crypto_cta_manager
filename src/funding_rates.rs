@@ -429,6 +429,43 @@ impl FundingRateCache {
         view
     }
 
+    /// Daily reconstruction needs one common end, not a moving target at
+    /// every retry. A later refresh must not hide an already complete prefix.
+    pub(crate) fn equity_cutoff(
+        &self,
+        symbols: &[String],
+        from: i64,
+        day: i64,
+        through: i64,
+        priority: bool,
+    ) -> Option<i64> {
+        if through < day || from > day {
+            return None;
+        }
+        let coverage = if priority {
+            self.request_priority(symbols, from, day)
+        } else {
+            self.request(symbols, from, day)
+        };
+        if coverage.unavailable_reason.is_some() || coverage.complete_symbols.len() != symbols.len()
+        {
+            return None;
+        }
+        let entries = self.symbols.read().ok()?;
+        symbols.iter().try_fold(through, |end, symbol| {
+            let entry = entries.get(symbol)?;
+            let mut end = end.min(entry.through_us?);
+            if let Some(gap) = entry
+                .rates
+                .iter()
+                .find(|rate| rate.ts_us >= from && rate.ts_us <= end && rate.mark_price.is_none())
+            {
+                end = gap.ts_us.saturating_sub(1);
+            }
+            (end >= day).then_some(end)
+        })
+    }
+
     /// Used by the read-only reconciliation command; the service uses request().
     pub async fn wait_for(
         &self,
@@ -1186,13 +1223,22 @@ mod tests {
     #[tokio::test]
     async fn concurrent_symbols_share_request_pacing() {
         let cache = FundingRateCache::new(FundingRateConfig::default()).unwrap();
-        let reserve = || async {
-            cache.reserve(None).await;
-            Instant::now()
-        };
-        let (a, b, c) = tokio::join!(reserve(), reserve(), reserve());
-        let mut times = [a, b, c];
-        times.sort();
+        tokio::join!(
+            cache.reserve(None),
+            cache.reserve(None),
+            cache.reserve(None)
+        );
+        // Observe the actual reservations under the budget lock. A task may
+        // be descheduled between releasing the lock and reading the clock.
+        let times = cache
+            .budget
+            .lock()
+            .await
+            .requests
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(times.len(), 3);
         for pair in times.windows(2) {
             assert!(pair[1] - pair[0] >= REQUEST_INTERVAL);
         }
@@ -1370,6 +1416,50 @@ mod tests {
         assert!(old.unavailable_reason.is_some());
         assert!(!cache.symbols.read().unwrap().contains_key("ETHUSDT"));
         server.abort();
+    }
+
+    #[test]
+    fn daily_cutoff_requires_all_markets_but_accepts_a_common_prefix_during_refresh() {
+        let cache = FundingRateCache::new(FundingRateConfig::default()).unwrap();
+        let now = crate::kline::now_us();
+        let day = now - 3_600_000_000;
+        let from = day - 10 * DAY_US;
+        let symbols: Vec<String> = vec!["BTCUSDT".into(), "okex-futures:BTCUSDT".into()];
+        for (i, key) in symbols.iter().enumerate() {
+            cache.symbols.write().unwrap().insert(
+                key.clone(),
+                SymbolCache {
+                    from_us: Some(from),
+                    through_us: Some(now - (i as i64 + 1) * 60_000_000),
+                    attempted_us: now,
+                    loading: true,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(
+            cache.equity_cutoff(&symbols, from, day, now, true),
+            Some(now - 120_000_000)
+        );
+        assert_eq!(cache.pending_priority(None), (false, false));
+        let key = &symbols[1];
+        cache.symbols.write().unwrap().get_mut(key).unwrap().from_us = Some(from + 1);
+        assert_eq!(cache.equity_cutoff(&symbols, from, day, now, true), None);
+        assert_eq!(cache.pending_priority(Some(key)), (true, true));
+        {
+            let mut entries = cache.symbols.write().unwrap();
+            let second = entries.get_mut(key).unwrap();
+            second.from_us = Some(from);
+            second.rates = Arc::new(vec![FundingRate {
+                venue_code: 3,
+                symbol: "BTCUSDT".into(),
+                ts_us: day,
+                rate: 0.001,
+                mark_price: None,
+                rate_type: "Regular".into(),
+            }]);
+        }
+        assert_eq!(cache.equity_cutoff(&symbols, from, day, now, false), None);
     }
 
     #[test]

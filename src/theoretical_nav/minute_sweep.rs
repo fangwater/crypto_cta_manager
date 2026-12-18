@@ -49,7 +49,7 @@ impl<'a> MinuteSweep<'a> {
                 // The TWAP quantity is constant across traded minutes. A
                 // mixed RapidX VWAP reference still needs per-minute weights.
                 let equal_quantity = (delta.execution_model != ExecutionModel::Vwap3m).then(|| {
-                    delta.delta_qty / (delta.execution_model.sample_count() - priced.skipped) as f64
+                    delta.scheduled_quantity(priced) / (priced.minutes() - priced.skipped) as f64
                 });
                 self.active.push(Active {
                     index: self.next,

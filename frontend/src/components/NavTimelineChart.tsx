@@ -126,7 +126,7 @@ export function navSeriesLabel(key: NavSeriesKey, model?: TheoreticalExecutionMo
     if (key.startsWith('theoretical_instant_taker_')) return `理论瞬时taker（${fee}）`
     if (key.startsWith('theoretical_twap3m_')) return `理论3min_twap（${fee}）`
     if (model === 'vwap3m') return `理论3min_vwap（${fee}）`
-    if (model === 'strategy_twap') return `分策略 TWAP（${fee}）`
+    if (model === 'strategy_twap') return `理论汇总（${fee}）`
     if (model === 'twap5m') return `理论${fee}（5 分钟 TWAP）`
     return `理论${fee}`
   }

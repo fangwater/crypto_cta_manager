@@ -428,10 +428,17 @@ mod tests {
                 .nav_change_before_fee_quote,
             0.
         );
-        assert_eq!(
-            query(60, 0, 60, 64).await.unwrap().latest_point_ts_us,
-            Some(start + 5 * MINUTE_US)
-        );
+        let preview = query(60, 0, 60, 59).await.unwrap();
+        assert_eq!(preview.latest_point_ts_us, Some(start + 59 * MINUTE_US));
+        assert_eq!(preview.provisional_window_count, 1);
+        assert_eq!(preview.strategies[0].twap_minutes, BTreeSet::from([60]));
+        let estimated = preview.strategies[0].points.last().unwrap();
+        // 59 units, at prices 100..158, marked at 159.
+        assert!((estimated.estimated_trading_fee_quote - 59. * 129. * 0.001).abs() < 1e-10);
+        assert!((estimated.nav_change_before_fee_quote - 59. * 30.).abs() < 1e-10);
+        assert_eq!(preview.points, full.points[..preview.points.len()]);
+        assert_eq!(query(60, 0, 60, 60).await.unwrap(), full);
+        assert_eq!(query(60, 0, 60, 64).await.unwrap(), full);
         let carry = query(60, 62, 70, 160).await.unwrap();
         assert_eq!(carry.strategies.len(), 2);
         assert_eq!(
@@ -538,6 +545,8 @@ mod tests {
                 from,
                 end,
                 38,
+                i64::MAX,
+                false,
                 &mut output,
             )
             .unwrap();

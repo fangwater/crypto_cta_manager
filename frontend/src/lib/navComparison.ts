@@ -1,3 +1,5 @@
+import type { FeeMode, NavSeriesKey, TheoreticalStrategyNav } from '../types'
+
 interface Timed {
   ts_us: number
 }
@@ -30,4 +32,28 @@ export function navComparisonEndUs(
 /** Points at or before the comparison endpoint; unchanged without one. */
 export function clipToComparison<T extends Timed>(points: readonly T[], endUs: number | null): T[] {
   return endUs == null ? [...points] : points.filter((point) => point.ts_us <= endUs)
+}
+
+export function strategyTwapWindows(rows: readonly Pick<TheoreticalStrategyNav, 'twap_minutes'>[]) {
+  const minutes = [...new Set(rows.flatMap(row => row.twap_minutes))].sort((a, b) => a - b)
+  return minutes.length ? minutes.join(' / ') + ' 分钟' : ''
+}
+
+export function strategyTheoryKey(fee: FeeMode): NavSeriesKey {
+  return fee === 'after' ? 'theoretical_nav_after_fee_quote' : 'theoretical_nav_before_fee_quote'
+}
+
+// A cached 1D response can predate the requested clock. Reuse its actual
+// endpoints when refreshing a pending theoretical overlay independently.
+export function overlayWindow(recentDay: boolean, report?: { start_ts_us: number, end_ts_us: number }) {
+  return recentDay && report
+    ? { recentDay: false, startMs: report.start_ts_us / 1000, endMs: report.end_ts_us / 1000 }
+    : {}
+}
+
+// A closed minute is the smallest event that can advance a running TWAP.
+// Pending market/history reads can complete between minute boundaries.
+export function overlayRetryMs(references: readonly { loading: boolean, provisional_window_count?: number }[]) {
+  if (references.some(row => row.loading)) return 10_000
+  return references.some(row => (row.provisional_window_count ?? 0) > 0) ? 60_000 : null
 }

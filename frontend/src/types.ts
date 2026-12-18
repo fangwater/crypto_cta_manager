@@ -533,6 +533,7 @@ export interface TheoreticalStrategyNav {
 }
 
 export interface TheoreticalNavTimeline {
+  provisional_window_count?: number
   strategies?: TheoreticalStrategyNav[]
   execution_model: TheoreticalExecutionModel | null
   loading: boolean

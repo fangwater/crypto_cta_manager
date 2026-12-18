@@ -190,7 +190,31 @@ fn record_key(source: &str, timestamp: i64) -> Vec<u8> {
     key
 }
 
+// History is ordered by observation time. A valid equity payload can arrive
+// just after its timestamp, including on the other side of midnight.
+fn opening_sample(history: &[AccountObservation], day: i64) -> Option<&AccountObservation> {
+    let lo = history.partition_point(|row| row.observed_at_ms < day - SAMPLE_FRESH_MS);
+    let hi = history.partition_point(|row| row.observed_at_ms <= day + SAMPLE_FRESH_MS);
+    history[lo..hi]
+        .iter()
+        .filter(|row| (day - SAMPLE_FRESH_MS..=day).contains(&row.equity_at_ms))
+        .max_by_key(|row| row.equity_at_ms)
+}
+
 impl AccountOverview {
+    pub(crate) fn missing_opening(&self, source: &str, day: i64) -> bool {
+        self.state.read().is_ok_and(|state| {
+            !state
+                .daily
+                .get(source)
+                .is_some_and(|rows| rows.contains_key(&day))
+                && state
+                    .history
+                    .get(source)
+                    .is_some_and(|rows| opening_sample(rows, day).is_none())
+        })
+    }
+
     pub fn set_daily(&self, source: &str, rows: Vec<daily::DailyEquity>) -> Result<()> {
         ensure!(
             rows.iter().all(|row| row.source_id == source),
@@ -230,13 +254,17 @@ impl AccountOverview {
         if !(0..=SAMPLE_FRESH_MS).contains(&(now - current.equity_at_ms)) {
             return None;
         }
-        state
-            .history
-            .get(source)?
+        let rows = state.history.get(source)?;
+        let end = rows.partition_point(|row| {
+            row.observed_at_ms <= through_ms.saturating_add(SAMPLE_FRESH_MS)
+        });
+        rows[..end]
             .iter()
             .rev()
+            .take_while(|row| row.observed_at_ms >= now.saturating_sub(max_age_ms))
             .find(|row| {
                 row.equity_at_ms <= through_ms
+                    && (0..=SAMPLE_FRESH_MS).contains(&(row.observed_at_ms - row.equity_at_ms))
                     && (0..=max_age_ms).contains(&(now - row.equity_at_ms))
             })
             .cloned()
@@ -528,10 +556,7 @@ fn make_row(
     alerts: &OverviewAlertSettings,
 ) -> OverviewRow {
     let start = day_start(end);
-    let previous = history
-        .iter()
-        .filter(|row| row.equity_at_ms <= start && row.equity_at_ms >= start - SAMPLE_FRESH_MS)
-        .max_by_key(|row| row.equity_at_ms);
+    let previous = opening_sample(history, start);
     let yesterday = previous.map(|row| row.equity);
     let equity = current.map(|row| row.equity);
     let today_profit = current
@@ -747,6 +772,53 @@ rocksdb_path = "/unused"
             margin_at_ms: Some(ts),
         }
     }
+    #[test]
+    fn opening_priority_and_reconstruction_are_bounded_by_factual_samples() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = AccountOverview::open(ManagerDb::open(tmp.path()).unwrap()).unwrap();
+        let now = now_ms();
+        let day = day_start(now);
+        let before = observation(day - SAMPLE_FRESH_MS - 1, 50.0);
+        let mut late = observation(day - 1, 60.0);
+        late.observed_at_ms = day + 1;
+        let rows = vec![before, late];
+        assert_eq!(opening_sample(&rows, day).unwrap().equity, 60.0);
+        assert!(opening_sample(&rows[..1], day).is_none());
+        let mut stale = observation(now - 400_000, 80.0);
+        stale.observed_at_ms += SAMPLE_FRESH_MS + 1;
+        let history = vec![
+            observation(now - 500_000, 70.0),
+            stale,
+            observation(now, 90.0),
+        ];
+        hub.state
+            .write()
+            .unwrap()
+            .history
+            .insert("one".into(), history);
+        assert!(hub.missing_opening("one", day + DAY_MS));
+        assert!(
+            hub.reconstruction_anchor("one", now - 100_000, DAY_MS)
+                .is_none()
+        );
+        hub.set_latest(observation(now, 90.0)).unwrap();
+        assert_eq!(
+            hub.reconstruction_anchor("one", now - 100_000, DAY_MS)
+                .unwrap()
+                .equity,
+            70.0
+        );
+        assert!(
+            hub.reconstruction_anchor("one", now - 100_000, 165_000)
+                .is_none()
+        );
+        hub.set_latest(observation(now - 60_000, 90.0)).unwrap();
+        assert!(
+            hub.reconstruction_anchor("one", now - 100_000, DAY_MS)
+                .is_none()
+        );
+    }
+
     #[test]
     fn frozen_margin_stays_distinct_and_uses_fresh_equity_for_its_ratio() {
         let now = now_ms();

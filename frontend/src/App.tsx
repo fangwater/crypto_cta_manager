@@ -1,3 +1,4 @@
+import { overlayRetryMs, overlayWindow, strategyTheoryKey, strategyTwapWindows } from './lib/navComparison'
 import { ExecVizPage } from './pages/ExecVizPage'
 import { theoreticalExecutionLabel } from './lib/theoreticalExecution'
 import { accountFeeSummary } from './format'
@@ -455,19 +456,20 @@ function NavPage() {
     }
     const loadOverlay = async () => {
       try {
-        const next = await getTimelineOverlay(request, pnlMode === 'account')
+        const next = await getTimelineOverlay({ ...request, ...overlayWindow(cachedDay, factual?.report) }, pnlMode === 'account')
         if (controller.signal.aborted || adjustRange(next.theoretical)) return
         overlay = next
         publish()
-        if (next.theoretical.some(reference => reference.loading)) retryTimer = window.setTimeout(() => void loadOverlay(), 10_000)
+        const delay = overlayRetryMs(next.theoretical)
+        if (delay !== null) retryTimer = window.setTimeout(() => void loadOverlay(), delay)
       } catch (reason) {
         if (controller.signal.aborted) return
-        const loading = reason instanceof ApiError && reason.navPricing?.loading === true
+        const loading = reason instanceof ApiError && (reason.historyLoading || reason.navPricing?.loading === true)
         if (factual) {
           overlay = {
             generated_at_us: factual.generated_at_us, generation_duration_ms: 0,
             theoretical: factual.theoretical.map(reference => ({
-              ...reference, loading, unavailable_reason: '理论分析暂不可用，请稍后重试',
+              ...reference, loading, unavailable_reason: loading ? '理论净值仍在加载，10 秒后自动重试' : '理论分析暂不可用，请稍后重试',
             })),
             execution_slippage: factual.execution_slippage,
           }
@@ -494,9 +496,10 @@ function NavPage() {
         setNavPricingLoading(false)
         setNavHistoryLoading(false)
         setTimelineError(null)
-        if (!cachedDay && !overlayStarted && (paired || !pairedWindow) && next.theoretical.some(reference => reference.loading)) {
+        const delay = overlayRetryMs(next.theoretical)
+        if (!overlayStarted && (paired || !pairedWindow) && delay !== null) {
           overlayStarted = true
-          if (paired) retryTimer = window.setTimeout(() => void loadOverlay(), 10_000)
+          if (paired) retryTimer = window.setTimeout(() => void loadOverlay(), delay)
           else void loadOverlay()
         }
         if (!cachedDay && next.estimated_funding?.loading) fundingRetry = window.setTimeout(() => void load(), 10_000)
@@ -599,6 +602,9 @@ function NavPage() {
   const strategyChart = chartMode === 'strategies' || chartMode === 'strategyFunding'
   // Paper accounts never trade: their NAV is theoretical TWAP/VWAP execution.
   const paper = account?.kind === 'paper'
+  const strategyReference = timeline?.theoretical[0]?.execution_model === 'strategy_twap' ? timeline.theoretical[0] : null
+  const twapRows = strategyReference?.strategies ?? []
+  const twapWindows = strategyTwapWindows(twapRows)
   const fundingLabel = (key: NavSeriesKey) => {
     const label = navSeriesLabel(key, referenceForSeries(key, timeline?.theoretical)?.execution_model, native, paper)
     return usesEstimatedFunding ? label.replace('Funding', '估算 Funding').replace('funding', '估算 funding') : label
@@ -611,6 +617,7 @@ function NavPage() {
       return pnlMode === 'account' && Boolean(settlement?.days.length)
     }
     if (key.startsWith('theoretical_')) {
+      if (strategyReference) return key === strategyTheoryKey(feeMode)
       const reference = referenceForSeries(key, timeline?.theoretical)
       if (native) return Boolean(reference?.points.length)
       if (!key.startsWith('theoretical_nav_')) return Boolean(reference)
@@ -1077,8 +1084,32 @@ function NavPage() {
           {timeline?.report.valuation === 'quantity_fifo_window_delta' && (
             <p className="chart-notice">当前区间使用本地成交历史重建：已实现盈亏、数量和手续费按真实成交计算；浮盈及总净值按各合约最近成交价估值，不代表分钟市价。超出 K 线保留范围时，理论净值与滑点不可用。</p>
           )}
-          {timeline?.theoretical.map((reference, index) => reference.unavailable_reason && <div key={index} className="chart-notice" role="status">{theoreticalExecutionLabel(reference.execution_model)}：{reference.unavailable_reason}</div>)}
-          {timeline?.theoretical[0]?.latest_point_ts_us != null && timeline.theoretical[0].latest_point_ts_us < timeline.report.end_ts_us && (
+          {strategyReference && chartMode === 'portfolio' && !noSymbolsSelected && (
+            <div className="strategy-twap-summary">
+              <strong>分策略 TWAP 汇总</strong>
+              {twapWindows && <span>{twapWindows}</span>}
+              <span>按各策略当前模板回算，合计为一条{feeMode === 'after' ? '费后' : '费前'}理论净值曲线</span>
+              {twapRows.length > 0 && <button type="button" onClick={() => {
+                if (pnlMode !== 'strategy') {
+                  setPnlMode('strategy')
+                  setTimeline(null)
+                  setSelectedStrategies(null)
+                }
+                setChartMode('strategies')
+              }}>查看 {twapRows.length} 个策略对比 →</button>}
+            </div>
+          )}
+          {timeline?.theoretical.map((reference, index) => (reference.unavailable_reason || reference.loading) && (
+            <div key={index} className="chart-notice" role="status">
+              {theoreticalExecutionLabel(reference.execution_model)} · {reference.unavailable_reason ?? '加载中'}
+            </div>
+          ))}
+          {timeline?.theoretical.map((reference, index) => (reference.provisional_window_count ?? 0) > 0 && reference.latest_point_ts_us != null && (
+            <div key={index} className="chart-notice" role="status">
+              <strong>TWAP 暂估</strong> · 截至 {timestampUs(reference.latest_point_ts_us)}，{reference.provisional_window_count} 个执行窗口按已收盘分钟占计划时长的比例计入数量和手续费。行情补齐后自动校正。
+            </div>
+          ))}
+          {timeline?.theoretical[0]?.latest_point_ts_us != null && !timeline.theoretical[0].loading && timeline.theoretical[0].execution_model !== 'strategy_twap' && timeline.theoretical[0].latest_point_ts_us < timeline.report.end_ts_us && (
             <div className="chart-notice" role="status">{theoreticalExecutionLabel(timeline.theoretical[0].execution_model)} 等待完整执行窗口（最长 {timeline.theoretical[0].execution_window_secs / 60} 分钟），该参考曲线截至 {timestampUs(timeline.theoretical[0].latest_point_ts_us)}。</div>
           )}
           {chartComparisonEndUs != null && timeline && chartComparisonEndUs < timeline.report.end_ts_us && (
@@ -1277,7 +1308,7 @@ function NavPage() {
           )}
         </section>
 
-        {timeline?.theoretical[0]?.strategies?.length && !noSymbolsSelected ? (
+        {chartMode === 'strategies' && timeline?.theoretical[0]?.strategies?.length && !noSymbolsSelected ? (
           <StrategyTwapPanel rows={timeline.theoretical[0].strategies} compare={pnlMode === 'strategy'} feeMode={feeMode} key={scope} />
         ) : null}
 

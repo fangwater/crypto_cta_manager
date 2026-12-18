@@ -321,13 +321,12 @@ impl CachedTimelineSource {
                 latest_marks: im::OrdMap::new(),
                 strategy_allocation_active: self.prepared.strategy_allocation_active,
             });
-        for fill in self
-            .prepared
-            .fill_events
-            .iter()
-            .skip(cp.map_or(0, |c| c.next_fill))
-            .take_while(|f| f.fill_ts_us() < ts)
-        {
+        let mut fills = self.prepared.fill_events.focus();
+        for index in cp.map_or(0, |c| c.next_fill)..fills.len() {
+            let fill = fills.index(index);
+            if fill.fill_ts_us() >= ts {
+                break;
+            }
             state.apply_fill(fill)?;
         }
         state.activate_snapshot_at(ts);

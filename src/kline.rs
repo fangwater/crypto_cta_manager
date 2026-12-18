@@ -699,6 +699,29 @@ impl KlineStore {
         open: i64,
         model: ExecutionModel,
     ) -> Result<Option<Arc<PricedWindow>>> {
+        self.window_or_prefix(symbol, open, model, i64::MAX, false)
+    }
+
+    pub(crate) fn window_or_prefix(
+        &self,
+        symbol: &str,
+        open: i64,
+        model: ExecutionModel,
+        closed: i64,
+        allow_prefix: bool,
+    ) -> Result<Option<Arc<PricedWindow>>> {
+        let configured = model;
+        let model = if matches!(model, ExecutionModel::StrategyTwap(_))
+            && open + model.sample_count() as i64 * MINUTE_US > closed
+        {
+            let elapsed = (closed - open).div_euclid(MINUTE_US);
+            if elapsed <= 0 {
+                return Ok(None);
+            }
+            ExecutionModel::StrategyTwap(elapsed as u32)
+        } else {
+            model
+        };
         let count = model.sample_count();
         let now = now_us();
         if open < self.cutoff_us(now) || open + count as i64 * MINUTE_US > now {
@@ -716,11 +739,27 @@ impl KlineStore {
             *ts = open + index as i64 * MINUTE_US;
         }
         let candles = self.read_minutes_locked(symbol, &opens, now, &mut cache)?;
+        // Never cache a shortened schedule under the full duration. Reuse
+        // the same read and stop at the first gap, even if later bars exist.
+        if allow_prefix
+            && matches!(model, ExecutionModel::StrategyTwap(_))
+            && let Some(n) = candles.iter().position(Option::is_none)
+        {
+            if n == 0 {
+                return Ok(None);
+            }
+            return Ok(PricedWindow::from_candles(
+                ExecutionModel::StrategyTwap(n as u32),
+                &candles[..n],
+            )?
+            .map(Arc::new));
+        }
         let Some(window) = PricedWindow::from_candles(model, &candles)? else {
             return Ok(None);
         };
         let priced = Arc::new(window);
-        if open >= cache.cutoff {
+        // Avoid retaining a separate window for every minute of a long TWAP.
+        if model == configured && open >= cache.cutoff {
             cache.longest_window = cache.longest_window.max(count as i64 * MINUTE_US);
             cache.prices.insert((open, model), priced.clone());
         }

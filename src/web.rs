@@ -2416,6 +2416,7 @@ async fn rebuild_timeline_snapshot_projected(
         Ok::<_, anyhow::Error>((result?, started.elapsed().as_millis()))
     };
     let theory = async {
+        let theory_started = Instant::now();
         let result = match models {
             Some(Ok(models)) => {
                 let mut references = Vec::with_capacity(models.len());
@@ -2449,7 +2450,7 @@ async fn rebuild_timeline_snapshot_projected(
             }
             None => vec![crate::theoretical_nav::TheoreticalNavTimeline::default()],
         };
-        Ok::<_, anyhow::Error>((result, started.elapsed().as_millis()))
+        Ok::<_, anyhow::Error>((result, theory_started.elapsed().as_millis()))
     };
     let valuations = if query.recent_day {
         // Keep the cache worker sequential even if a valuation fails.
@@ -2622,7 +2623,18 @@ async fn rebuild_timeline_snapshot_projected(
         state.funding.timeline(&report)
     };
     let generation_duration_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+    let reference = theoretical.first();
     info!(
+        source_id = sources.first().map(String::as_str).unwrap_or_default(),
+        source_count = sources.len(),
+        recent_day = query.recent_day,
+        strategy_allocation = use_strategy_allocation,
+        model = ?reference.and_then(|r| r.execution_model),
+        theory_points = reference.map_or(0, |r| r.points.len()),
+        theory_strategies = reference.map_or(0, |r| r.strategies.len()),
+        theory_loading = theoretical.iter().any(|r| r.loading),
+        provisional_windows = reference.map_or(0, |r| r.provisional_window_count),
+        theory_missing = reference.map_or(0, |r| r.missing_price_count),
         actual_duration_ms,
         theoretical_duration_ms, generation_duration_ms, "built CTA timeline"
     );
@@ -7044,12 +7056,10 @@ mod tests {
         );
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if state
-                    .recent_day
-                    .response(&state, &query(true), false, &visible)
-                    .await
-                    .is_ok()
-                {
+                // A requested account view can now warm before the
+                // strategy view. Wait for both before dropping the dashboard.
+                let windows = state.recent_day.windows(&state, &id, &visible).await;
+                if windows.account_end_ms.is_some() && windows.strategy_end_ms.is_some() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;

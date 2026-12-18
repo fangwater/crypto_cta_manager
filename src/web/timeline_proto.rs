@@ -100,6 +100,7 @@ fn metadata(snapshot: &TimelineSnapshot, view: View) -> Value {
             "sampled": r.sampled,
             "loading": r.loading,
             "unavailable_reason": r.unavailable_reason,
+            "provisional_window_count": r.provisional_window_count,
             "missing_price_count": r.missing_price_count,
             "legacy_fee_delta_count": r.legacy_fee_delta_count,
             "zero_volume_skipped_sample_count": r.zero_volume_skipped_sample_count,
