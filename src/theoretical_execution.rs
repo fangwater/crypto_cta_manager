@@ -5,13 +5,26 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(into = "&'static str")]
 pub enum ExecutionModel {
     #[default]
     Twap5m,
+    StrategyTwap(u32),
     Vwap3m,
     Twap3m,
     InstantTaker,
+}
+
+impl From<ExecutionModel> for &'static str {
+    fn from(model: ExecutionModel) -> Self {
+        match model {
+            ExecutionModel::Twap5m => "twap5m",
+            ExecutionModel::StrategyTwap(_) => "strategy_twap",
+            ExecutionModel::Twap3m => "twap3m",
+            ExecutionModel::Vwap3m => "vwap3m",
+            ExecutionModel::InstantTaker => "instant_taker",
+        }
+    }
 }
 
 impl ExecutionModel {
@@ -33,6 +46,7 @@ impl ExecutionModel {
     pub fn sample_count(self) -> usize {
         match self {
             Self::Twap5m => 5,
+            Self::StrategyTwap(minutes) => minutes as usize,
             Self::Vwap3m | Self::Twap3m => 3,
             Self::InstantTaker => 1,
         }
@@ -71,6 +85,7 @@ impl ExecutionModel {
 
     pub fn price_basis(self) -> &'static str {
         match self {
+            Self::StrategyTwap(_) => "current_strategy_twap_over_traded_minutes_or_all_empty_close",
             Self::Twap5m => {
                 "equal_qty_over_traded_minutes_in_complete_5m_window_or_all_empty_close"
             }
@@ -82,6 +97,9 @@ impl ExecutionModel {
 
     pub fn nav_price_basis(self) -> &'static str {
         match self {
+            Self::StrategyTwap(_) => {
+                "current_strategy_twap_over_traded_minutes_or_all_empty_close+closed_1m_close_mark"
+            }
             Self::Twap5m => {
                 "equal_qty_over_traded_minutes_in_complete_5m_window_or_all_empty_close+closed_1m_close_mark"
             }

@@ -70,6 +70,7 @@ fn reference_curve(
                     delta.source_id.clone(),
                     delta.symbol.clone(),
                     delta.venue.clone(),
+                    None,
                 ))
                 .or_insert_with(|| {
                     (
@@ -101,7 +102,7 @@ fn reference_curve(
             ts_us: ts,
             ..Default::default()
         };
-        for ((_, symbol, _), (state, lots)) in &states {
+        for ((_, symbol, _, _), (state, lots)) in &states {
             let floating = if lots.is_empty() {
                 0.0
             } else {
@@ -172,8 +173,10 @@ fn month_curve_matches_full_scan_after_day_boundary_mark_is_repaired() {
         legacy_fee: false,
         target_signal: 0,
     }];
-    let carry =
-        CarriedInventory::from([(("bench".into(), key.into(), "binance-futures".into()), 2.0)]);
+    let carry = CarriedInventory::from([(
+        ("bench".into(), key.into(), "binance-futures".into(), None),
+        2.0,
+    )]);
     let fills = vec![(first + DAY_US, 0, 0)];
     let curve = || {
         let mut result = TheoreticalNavTimeline::default();
@@ -243,7 +246,12 @@ fn seven_day_curve_benchmark() {
             .save_page(&symbol, start - MINUTE_US, end + 6 * MINUTE_US, &bars)
             .unwrap();
         carry.insert(
-            ("bench".into(), symbol.clone(), "binance-futures".into()),
+            (
+                "bench".into(),
+                symbol.clone(),
+                "binance-futures".into(),
+                None,
+            ),
             1.0,
         );
         let mut previous = 1.0;

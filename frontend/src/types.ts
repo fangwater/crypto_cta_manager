@@ -521,9 +521,19 @@ export interface TheoreticalNavPoint {
   estimated_trading_fee_quote: number
 }
 
-export type TheoreticalExecutionModel = 'native_reference' | 'native_twap' | 'native_vwap' | 'native_twap5m' | 'native_vwap5m' | 'twap5m' | 'vwap3m' | 'twap3m' | 'instant_taker'
+export type TheoreticalExecutionModel = 'native_reference' | 'native_twap' | 'native_vwap' | 'native_twap5m' | 'native_vwap5m' | 'twap5m' | 'strategy_twap' | 'vwap3m' | 'twap3m' | 'instant_taker'
+
+export interface TheoreticalStrategyNav {
+  source_id: string
+  binding_name: string
+  twap_minutes: number[]
+  points: TheoreticalNavPoint[]
+  actual_points?: TheoreticalNavPoint[]
+  actual_unavailable_reason?: string | null
+}
 
 export interface TheoreticalNavTimeline {
+  strategies?: TheoreticalStrategyNav[]
   execution_model: TheoreticalExecutionModel | null
   loading: boolean
   unavailable_reason: string | null
@@ -786,6 +796,7 @@ export interface VirtualAccount {
   can_manage_grants: boolean
   followers: {
     source_id: string
+    account?: string
     multiplier: number
     pending_publishes: { binding_name: string; error: string | null }[]
   }[]

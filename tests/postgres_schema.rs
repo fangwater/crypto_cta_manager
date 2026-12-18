@@ -836,8 +836,28 @@ async fn virtual_follow_replaces_scales_stops_and_preserves_durable_delivery() -
         )
         .await?;
     }
+    postgres::save_source_alias(&db.pool, "test-source", Some("策略账户 A")).await?;
     let virtual_list = virtual_accounts::list(&db.pool).await?;
     assert_eq!(virtual_list[0].followers.len(), 2);
+    assert!(
+        virtual_list[0]
+            .followers
+            .iter()
+            .any(|f| f.source_id == "other-source" && f.account == "other")
+    );
+    assert!(
+        virtual_list[0]
+            .followers
+            .iter()
+            .any(|f| f.source_id == "test-source" && f.account == "策略账户 A")
+    );
+    postgres::save_source_alias(&db.pool, "test-source", None).await?;
+    assert!(
+        virtual_accounts::list(&db.pool).await?[0]
+            .followers
+            .iter()
+            .any(|f| f.source_id == "test-source" && f.account == "test-account")
+    );
     assert!(
         virtual_list[0]
             .followers

@@ -691,7 +691,11 @@ mod tests {
                 candle(&db, "BTCUSDT", open, 105.0 + i as f64 / 10.0);
             }
         }
-        let config = app_config(vec![source]);
+        let mut config = app_config(vec![source]);
+        config
+            .dashboard
+            .strategy_twap_sources
+            .insert("trade01".into());
         let full = NavTimelineCache::build(
             config.clone(),
             Arc::default(),
@@ -763,7 +767,20 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(paired.aligned_cta_summaries[&cut], standalone.cta_summary);
+            assert_eq!(
+                paired.aligned_strategy_summaries[&cut]["alpha"],
+                standalone
+                    .strategy_points
+                    .iter()
+                    .find(|s| s.strategy == "alpha")
+                    .unwrap()
+                    .summary
+            );
         }
+        assert!(!paired.aligned_strategy_summaries.contains_key(&missing_cut));
+        Arc::make_mut(&mut paired)
+            .aligned_strategy_summaries
+            .clear();
         Arc::make_mut(&mut paired).aligned_cta_summaries.clear();
         assert_eq!(paired, expected);
         assert_eq!(store.status().requests, 0);

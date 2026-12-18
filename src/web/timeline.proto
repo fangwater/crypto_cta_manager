@@ -27,6 +27,9 @@ enum CurveKind {
   CURVE_KIND_ESTIMATED_FUNDING = 5;
   CURVE_KIND_STRATEGY_FUNDING = 6;
   CURVE_KIND_THEORETICAL = 7;
+  // Key is "reference_index/strategy_index" within theoretical metadata.
+  CURVE_KIND_THEORETICAL_STRATEGY = 8;
+  CURVE_KIND_STRATEGY_ACTUAL = 9;
 }
 
 enum Metric {

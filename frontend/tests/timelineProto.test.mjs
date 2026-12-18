@@ -101,3 +101,69 @@ test('production request adapter fetches theory alone and retains factual NAV an
     assert.equal(combined.theoretical[0].loading, false)
   } finally { globalThis.fetch = savedFetch }
 })
+
+test('strategy TWAP keeps per-source contributions on the account axis and rejects invalid references', () => {
+  const columns = value => [
+    { metric: Metric.NAV_BEFORE_FEE, values: [0, value] },
+    { metric: Metric.TRADING_FEE, values: [0] },
+    { metric: Metric.NAV_AFTER_FEE, values: [0, value] },
+  ]
+  const wire = create(TimelineSchema, {
+    metadata: { theoretical: [{ execution_model: 'strategy_twap', points: [],
+      strategies: ['a', 'b'].map((source_id, i) => ({
+        source_id, binding_name: 'trend', twap_minutes: [i ? 60 : 5], points: [],
+      })) }], execution_slippage: [] },
+    axes: [{ startUs: 1000n, deltasUs: [60000000n] }],
+    curves: [
+      { kind: CurveKind.THEORETICAL, key: '0', axis: 0, columns: columns(5) },
+      { kind: CurveKind.THEORETICAL_STRATEGY, key: '0/1', axis: 0, columns: columns(-2) },
+      { kind: CurveKind.THEORETICAL_STRATEGY, key: '0/0', axis: 0, columns: columns(7) },
+    ],
+  })
+  const decode = () => decodeTimeline(toBinary(TimelineSchema, wire)).theoretical[0]
+  const result = decode()
+  assert.deepEqual(result.strategies.map(row => [row.source_id, row.twap_minutes, row.points[1].nav_change_after_fee_quote]),
+    [['a', [5], 7], ['b', [60], -2]])
+  for (const [i, point] of result.points.entries()) {
+    assert.ok(result.strategies.every(row => row.points[i].ts_us === point.ts_us))
+    assert.equal(result.strategies.reduce((sum, row) => sum + row.points[i].nav_change_after_fee_quote, 0), point.nav_change_after_fee_quote)
+  }
+  wire.curves[1].key = '0/01'
+  assert.throws(decode, /理论策略索引错误/)
+  wire.curves[1].key = '0/2'
+  assert.throws(decode, /缺少理论策略说明/)
+})
+
+test('TWAP comparison preserves the actual axis, fee mode, rebates and the exact comparison endpoint', async () => {
+  const { strategyComparison } = await import('../src/lib/strategyComparison.ts')
+  const wire = create(TimelineSchema, {
+    metadata: { theoretical: [{ strategies: [{ source_id: 'a', binding_name: 'alpha', twap_minutes: [60] }] }], execution_slippage: [] },
+    axes: [{ startUs: 1n, deltasUs: [20n] }, { startUs: 1n, deltasUs: [5n, 15n] }],
+    curves: [
+      { kind: CurveKind.THEORETICAL_STRATEGY, key: '0/0', axis: 0, columns: [
+        { metric: Metric.NAV_BEFORE_FEE, values: [0, 12] },
+        { metric: Metric.TRADING_FEE, values: [0, 1] },
+        { metric: Metric.NAV_AFTER_FEE, values: [0, 11] },
+      ] },
+      { kind: CurveKind.STRATEGY_ACTUAL, key: '0/0', axis: 1, columns: [
+        { metric: Metric.NAV_BEFORE_FEE, values: [0, 5, 10] },
+        { metric: Metric.TRADING_FEE, values: [0, 0, -0.25] },
+        { metric: Metric.NAV_AFTER_FEE, values: [0, 5, 10.25] },
+      ] },
+    ],
+  })
+  const decode = () => decodeTimeline(toBinary(TimelineSchema, wire)).theoretical[0].strategies[0]
+  const row = decode()
+  assert.deepEqual(row.actual_points.map(point => point.ts_us), [1, 6, 21])
+  assert.equal(strategyComparison(row, 'before').gap, 2)
+  assert.deepEqual(strategyComparison(row, 'after'), {
+    actual: 10.25, theory: 11, gap: 0.75, reason: null, actualFee: -0.25, theoryFee: 1,
+  })
+  for (const delta of [{ actual_points: [] }, { actual_unavailable_reason: '缺少实际净值' }]) {
+    assert.equal(strategyComparison({ ...row, ...delta }, 'after').gap, null)
+  }
+  wire.axes[1].deltasUs[1] = 16n
+  assert.equal(strategyComparison(decode(), 'after').actual, null)
+  wire.curves[1].key = '0/1'
+  assert.throws(decode, /缺少理论策略说明/)
+})

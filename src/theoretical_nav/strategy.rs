@@ -1,0 +1,567 @@
+//! Query-time TWAP configuration. No current targets or shares enter historical replay.
+use super::*;
+use crate::order_config::{ExecutionAlgorithm, OrderParameters};
+use crate::strategy_catalog::{AccountBinding, OrderStrategy, PositionStrategy};
+
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct StrategyWindows(BTreeMap<String, BTreeMap<String, BindingWindow>>);
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct BindingWindow {
+    position: String,
+    minutes: u32,
+    overrides: BTreeMap<String, u32>,
+}
+
+#[derive(Debug)]
+pub(crate) struct WindowError(pub String);
+impl std::fmt::Display for WindowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for WindowError {}
+
+fn named_minutes(name: &str) -> Option<u32> {
+    // Only complete duration tokens in the order template name count.
+    // Never infer a strategy, user, account or fill from a name.
+    let lower = name.to_ascii_lowercase();
+    let mut minutes = None;
+    for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let (digits, scale) = if let Some(n) = token
+            .strip_suffix("min")
+            .or_else(|| token.strip_suffix('m'))
+        {
+            (n, 1)
+        } else if let Some(n) = token.strip_suffix('h') {
+            (n, 60)
+        } else {
+            continue;
+        };
+        if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let value = digits.parse::<u32>().ok()?.checked_mul(scale)?;
+        if value == 0 || minutes.is_some_and(|previous| previous != value) {
+            return None;
+        }
+        minutes = Some(value);
+    }
+    minutes
+}
+
+fn template_minutes(
+    name: &str,
+    params: &OrderParameters,
+    explicit: &BTreeMap<String, u32>,
+) -> Result<u32> {
+    let duration = if params.algorithm == ExecutionAlgorithm::PacedTwap {
+        u32::try_from(params.twap_minutes).ok()
+    } else {
+        explicit
+            .get(name)
+            .copied()
+            .or_else(|| (name == "rbf").then_some(5))
+            .or_else(|| named_minutes(name))
+    };
+    duration.filter(|&m| m > 0).ok_or_else(|| {
+        WindowError(format!(
+            "下单模板 {name} 缺少明确的 TWAP 分钟数，请配置 strategy_twap_minutes"
+        ))
+        .into()
+    })
+}
+
+impl StrategyWindows {
+    pub(crate) fn resolve<'a>(
+        sources: &[String],
+        explicit: &BTreeMap<String, u32>,
+        bindings: &[AccountBinding],
+        orders: &[OrderStrategy],
+        position: impl Fn(&str) -> Option<&'a PositionStrategy>,
+    ) -> Result<Self> {
+        let templates: BTreeMap<_, _> = orders
+            .iter()
+            .map(|order| (order.strategy_name.as_str(), &order.order_parameters))
+            .collect();
+        let minutes = |name: &str| -> Result<u32> {
+            let params: &OrderParameters = templates.get(name).ok_or_else(|| {
+                WindowError(format!(
+                    "当前配置缺少下单模板 {name}，无法确定理论 TWAP 分钟数"
+                ))
+            })?;
+            template_minutes(name, params, explicit)
+        };
+        let mut schedules = Self::default();
+        for source in sources {
+            let rows = schedules.0.entry(source.clone()).or_default();
+            for binding in bindings.iter().filter(|b| b.source_id == *source) {
+                let strategy = position(&binding.position_strategy_name)
+                    .context("missing position strategy for theoretical NAV")?;
+                let overrides = strategy
+                    .symbol_order_strategy_overrides
+                    .iter()
+                    .map(|(symbol, name)| Ok((symbol.clone(), minutes(name)?)))
+                    .collect::<Result<_>>()?;
+                rows.insert(
+                    binding.binding_name.clone(),
+                    BindingWindow {
+                        position: binding.position_strategy_name.clone(),
+                        minutes: minutes(&binding.order_strategy_name)?,
+                        overrides,
+                    },
+                );
+            }
+        }
+        Ok(schedules)
+    }
+
+    pub(crate) fn apply(&self, mut models: ExecutionModels) -> NavPlan {
+        for (source, windows) in &self.0 {
+            if let Some(model @ ExecutionModel::Twap5m) = models.get_mut(source) {
+                let longest = windows
+                    .values()
+                    .flat_map(|w| std::iter::once(&w.minutes).chain(w.overrides.values()))
+                    .max()
+                    .copied()
+                    .unwrap_or(1);
+                *model = ExecutionModel::StrategyTwap(longest);
+            }
+        }
+        NavPlan {
+            models,
+            windows: self.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct NavPlan {
+    pub(crate) models: ExecutionModels,
+    windows: StrategyWindows,
+}
+
+impl From<ExecutionModels> for NavPlan {
+    fn from(models: ExecutionModels) -> Self {
+        Self {
+            models,
+            windows: StrategyWindows::default(),
+        }
+    }
+}
+
+impl NavPlan {
+    pub(super) fn model(&self, terms: &DeltaTerms) -> Result<ExecutionModel> {
+        let (source, symbol, _, _) = &terms.market;
+        let model = self.models[source];
+        if !matches!(model, ExecutionModel::StrategyTwap(_)) {
+            return Ok(model);
+        }
+        // A deleted/rebound strategy must never inherit the new owner's parameters.
+        let binding = self.windows.0[source]
+            .get(&terms.binding_name)
+            .filter(|w| w.position == terms.strategy_name)
+            .ok_or_else(|| {
+                WindowError(format!(
+                    "账户 {source} 的历史绑定 {} 无匹配的当前下单模板，无法回算 TWAP",
+                    terms.binding_name
+                ))
+            })?;
+        let minutes = binding
+            .overrides
+            .get(terms.template_symbol.as_ref().unwrap_or(symbol))
+            .copied()
+            .unwrap_or(binding.minutes);
+        Ok(ExecutionModel::StrategyTwap(minutes))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct StrategyNav {
+    pub source_id: String,
+    pub binding_name: String,
+    pub twap_minutes: BTreeSet<usize>,
+    pub points: Vec<TheoreticalNavPoint>,
+    /// Filled by the web projection only, outside the theoretical curve cache.
+    pub actual_points: Vec<TheoreticalNavPoint>,
+    pub actual_unavailable_reason: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::order_config::TargetPosition;
+    use crate::position_archive::published_account;
+
+    #[test]
+    fn duration_precedence_and_unambiguous_names() {
+        let explicit = crate::config::DashboardConfig::default().strategy_twap_minutes;
+        let order = OrderParameters::default();
+        for (name, expected) in [
+            ("1h_attemp4_h45_o2", 60),
+            ("44min_attemp4_h45_o2", 44),
+            ("5min_attemp4_h45_o2", 5),
+            ("test_12M", 12),
+            ("rbf", 5),
+        ] {
+            assert_eq!(template_minutes(name, &order, &explicit).unwrap(), expected);
+        }
+        for name in ["unconfigured", "h45_o2", "1h_12m", "0min", "12mish"] {
+            assert!(template_minutes(name, &order, &explicit).is_err());
+        }
+        let map = BTreeMap::from([("paced_twap_12m".into(), 15)]);
+        assert_eq!(
+            template_minutes("paced_twap_12m", &order, &map).unwrap(),
+            15
+        );
+        let paced = OrderParameters {
+            algorithm: ExecutionAlgorithm::PacedTwap,
+            twap_minutes: 60,
+            ..order
+        };
+        assert_eq!(
+            template_minutes("paced_twap_12m", &paced, &map).unwrap(),
+            60
+        );
+        assert_eq!(
+            serde_json::to_value(ExecutionModel::StrategyTwap(60)).unwrap(),
+            "strategy_twap"
+        );
+    }
+
+    #[test]
+    fn opt_in_preserves_other_sources_and_rejects_a_reused_binding() {
+        let windows = StrategyWindows(BTreeMap::from([(
+            "selected".into(),
+            BTreeMap::from([(
+                "alpha".into(),
+                BindingWindow {
+                    position: "current".into(),
+                    minutes: 5,
+                    overrides: BTreeMap::from([("BTCUSDT".into(), 60)]),
+                },
+            )]),
+        )]));
+        let plan = windows.apply(BTreeMap::from([
+            ("selected".into(), ExecutionModel::Twap5m),
+            ("other".into(), ExecutionModel::Twap5m),
+            ("rx".into(), ExecutionModel::Vwap3m),
+        ]));
+        assert_eq!(plan.models["other"], ExecutionModel::Twap5m);
+        assert_eq!(plan.models["rx"], ExecutionModel::Vwap3m);
+        let mut terms = DeltaTerms {
+            market: (
+                "selected".into(),
+                "BTCUSDC".into(),
+                "binance-futures".into(),
+                Some("alpha".into()),
+            ),
+            binding_name: "alpha".into(),
+            strategy_name: "current".into(),
+            template_symbol: Some("BTCUSDT".into()),
+            fee_bits: None,
+            taker_fee_bits: None,
+        };
+        assert_eq!(
+            plan.model(&terms).unwrap(),
+            ExecutionModel::StrategyTwap(60)
+        );
+        terms.template_symbol = None;
+        assert_eq!(plan.model(&terms).unwrap(), ExecutionModel::StrategyTwap(5));
+        terms.strategy_name = "former".into();
+        assert!(plan.model(&terms).unwrap_err().is::<WindowError>());
+    }
+
+    fn fixture() -> (tempfile::TempDir, KlineStore, i64) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = crate::manager_db::ManagerDb::open(dir.path()).unwrap();
+        let engine = dir.path().join("engine.toml");
+        std::fs::write(&engine, "local_ips = [\"198.51.100.9\"]").unwrap();
+        let store = KlineStore::from_db(
+            db,
+            crate::config::KlineConfig {
+                enabled: true,
+                local_ip: Some("10.1.1.2".parse().unwrap()),
+                public_ip: Some("198.51.100.4".parse().unwrap()),
+                trade_engine_configs: vec![engine],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let start = now_us().div_euclid(MINUTE_US) * MINUTE_US - crate::kline::DAY_US;
+        let bars = (-1..181)
+            .map(|i| {
+                let price = 100. + i as f64;
+                crate::kline::Kline {
+                    open_ts_us: start + i * MINUTE_US,
+                    open: price,
+                    high: price + 2.,
+                    low: price - 1.,
+                    close: price + 1.,
+                    base_volume: 1.,
+                    quote_volume: price,
+                    trades: 1,
+                }
+            })
+            .collect::<Vec<_>>();
+        store
+            .save_page("BTCUSDT", start - MINUTE_US, start + 181 * MINUTE_US, &bars)
+            .unwrap();
+        (dir, store, start)
+    }
+
+    #[tokio::test]
+    async fn current_templates_reprice_history_and_split_offsetting_carry() {
+        let (_dir, store, start) = fixture();
+        let mut config: AppConfig =
+            toml::from_str(include_str!("../../config/cta-manager.example.toml")).unwrap();
+        let source = config.sources[0].id.clone();
+        config
+            .dashboard
+            .strategy_twap_sources
+            .insert(source.clone());
+        let archive_dir = tempfile::TempDir::new().unwrap();
+        let db = crate::manager_db::ManagerDb::open(archive_dir.path()).unwrap();
+        let archive = Arc::new(PositionArchive::open(db).unwrap());
+        let mut bindings = Vec::new();
+        let mut positions = BTreeMap::new();
+        for (name, qty) in [("a", 30.), ("b", -30.)] {
+            let strategy = PositionStrategy {
+                strategy_name: name.into(),
+                targets: BTreeMap::from([(
+                    "BTCUSDT".into(),
+                    TargetPosition {
+                        qty,
+                        signal: 0,
+                        clear: false,
+                    },
+                )]),
+                updated_at_us: start,
+                symbol_order_strategy_overrides: if name == "a" {
+                    BTreeMap::from([("BTCUSDT".into(), "paced_twap_12m".into())])
+                } else {
+                    BTreeMap::new()
+                },
+            };
+            let mut account = published_account(&source, name, 2.);
+            account.theoretical_fee_rate = Some(0.001);
+            archive
+                .append(start, &strategy, vec![], vec![account])
+                .unwrap();
+            bindings.push(AccountBinding {
+                source_id: source.clone(),
+                binding_name: name.into(),
+                position_strategy_name: name.into(),
+                order_strategy_name: "5min_batch".into(),
+                shares: 99.,
+                updated_at_us: start,
+            });
+            positions.insert(name.to_owned(), strategy);
+        }
+        let targets = TheoreticalTargetCache::new(Arc::new(config), archive);
+        let ids = [source.clone()];
+        let query = |duration, offset, end, as_of| {
+            let orders = [
+                OrderStrategy {
+                    strategy_name: "5min_batch".into(),
+                    order_parameters: OrderParameters::default(),
+                    updated_at_us: start,
+                },
+                OrderStrategy {
+                    strategy_name: "paced_twap_12m".into(),
+                    order_parameters: OrderParameters {
+                        algorithm: ExecutionAlgorithm::PacedTwap,
+                        twap_minutes: duration,
+                        ..Default::default()
+                    },
+                    updated_at_us: start,
+                },
+            ];
+            let plan =
+                StrategyWindows::resolve(&ids, &BTreeMap::new(), &bindings, &orders, |name| {
+                    positions.get(name)
+                })
+                .unwrap()
+                .apply(BTreeMap::from([(source.clone(), ExecutionModel::Twap5m)]));
+            load_timeline_with_models(
+                BTreeMap::new(),
+                &targets,
+                &store,
+                start + offset * MINUTE_US,
+                start + end * MINUTE_US,
+                &ids,
+                100,
+                plan,
+                start + as_of * MINUTE_US,
+                true,
+            )
+        };
+        let full = query(60, 0, 60, 120).await.unwrap();
+        assert_eq!(full.strategies.len(), 2, "{:?}", full.unavailable_reason);
+        assert_eq!(full.execution_window_secs, 3600);
+        assert_eq!(full.strategies[0].twap_minutes, BTreeSet::from([60]));
+        assert_eq!(full.strategies[1].twap_minutes, BTreeSet::from([5]));
+        for (i, point) in full.points.iter().enumerate() {
+            let a = full.strategies[0].points[i];
+            let b = full.strategies[1].points[i];
+            assert_eq!((a.ts_us, b.ts_us), (point.ts_us, point.ts_us));
+            assert!(
+                (a.nav_change_after_fee_quote + b.nav_change_after_fee_quote
+                    - point.nav_change_after_fee_quote)
+                    .abs()
+                    < 1e-9
+            );
+        }
+        // +60 at 129.5 and -60 at 102.0. Neither template shares nor
+        // equal strategy weighting can reproduce these contributions.
+        let last = full.points.last().unwrap();
+        assert_eq!(last.nav_change_before_fee_quote, -1650.);
+        assert!((last.estimated_trading_fee_quote - 13.89).abs() < 1e-10);
+        assert_eq!(query(60, 0, 60, 120).await.unwrap(), full);
+        assert_eq!(
+            query(5, 0, 60, 120)
+                .await
+                .unwrap()
+                .points
+                .last()
+                .unwrap()
+                .nav_change_before_fee_quote,
+            0.
+        );
+        assert_eq!(
+            query(60, 0, 60, 64).await.unwrap().latest_point_ts_us,
+            Some(start + 5 * MINUTE_US)
+        );
+        let carry = query(60, 62, 70, 160).await.unwrap();
+        assert_eq!(carry.strategies.len(), 2);
+        assert_eq!(
+            carry.strategies[0]
+                .points
+                .last()
+                .unwrap()
+                .nav_change_after_fee_quote,
+            480.
+        );
+        assert_eq!(
+            carry.strategies[1]
+                .points
+                .last()
+                .unwrap()
+                .nav_change_after_fee_quote,
+            -480.
+        );
+        assert_eq!(carry.points.last().unwrap().nav_change_after_fee_quote, 0.);
+        assert_eq!(store.status().requests, 0);
+    }
+
+    fn compare_sweep(count: usize) {
+        let (_dir, store, start) = fixture();
+        let mut bar = store
+            .get("BTCUSDT", start + 55 * MINUTE_US)
+            .unwrap()
+            .unwrap();
+        let model = ExecutionModel::StrategyTwap(60);
+        assert_eq!(
+            store
+                .window_prices("BTCUSDT", start, model)
+                .unwrap()
+                .unwrap()
+                .priced_sample_count(),
+            60
+        );
+        bar.quote_volume = 0.;
+        bar.base_volume = 0.;
+        bar.trades = 0;
+        store
+            .save_page(
+                "BTCUSDT",
+                bar.open_ts_us,
+                bar.open_ts_us + MINUTE_US,
+                &[bar],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .window_prices("BTCUSDT", start, model)
+                .unwrap()
+                .unwrap()
+                .priced_sample_count(),
+            59
+        );
+        let deltas = (0..count)
+            .map(|i| VirtualDelta {
+                execution_model: ExecutionModel::StrategyTwap([60, 5, 44, 12][i % 4]),
+                source_id: "s".into(),
+                binding_name: format!("b{}", i % 7),
+                strategy_name: "test".into(),
+                symbol: "BTCUSDT".into(),
+                venue: "binance-futures".into(),
+                received_at_us: start + (i * 110 / count) as i64 * MINUTE_US,
+                seq: i as u32,
+                delta_qty: if i % 3 == 0 { -6. } else { 3. },
+                fee_rate: 0.0001,
+                legacy_fee: i % 4 == 1,
+                archived_taker_fee_rate: None,
+                target_signal: 0,
+            })
+            .collect::<Vec<_>>();
+        let from = start + 20 * MINUTE_US + 1;
+        let end = start + 153 * MINUTE_US;
+        let compare = |stream| {
+            let before = std::time::Instant::now();
+            let mut output = TheoreticalNavTimeline::default();
+            let fills = if stream {
+                None
+            } else {
+                let mut expanded = Vec::new();
+                for (index, d) in deltas.iter().enumerate() {
+                    for slice in 0..d.execution_model.sample_count() {
+                        let ts = d.slice_ts_us(slice);
+                        if ts <= end {
+                            expanded.push((ts, index, slice))
+                        }
+                    }
+                }
+                expanded.sort_unstable();
+                eprintln!(
+                    "expanded slices={} bytes={}",
+                    expanded.len(),
+                    std::mem::size_of_val(expanded.as_slice())
+                );
+                Some(expanded)
+            };
+            replay_timeline(
+                &deltas,
+                BTreeMap::new(),
+                fills,
+                &store,
+                from,
+                end,
+                38,
+                &mut output,
+            )
+            .unwrap();
+            eprintln!(
+                "stream={stream} delta_count={count} elapsed={:?}",
+                before.elapsed()
+            );
+            output
+        };
+        let streamed = compare(true);
+        assert_eq!(streamed.missing_price_count, 0);
+        assert!(streamed.sampled);
+        for _ in 0..if count > 1000 { 5 } else { 1 } {
+            assert_eq!(streamed, compare(false));
+            assert_eq!(streamed, compare(true));
+        }
+    }
+    #[test]
+    fn overlapping_schedules_preserve_fifo_carry_and_sampled_axis() {
+        compare_sweep(120);
+    }
+    #[test]
+    #[ignore = "timed execution schedule comparison"]
+    fn benchmark_strategy_sweep() {
+        compare_sweep(12_000);
+    }
+}

@@ -75,6 +75,7 @@ impl VirtualAccount {
 #[derive(Debug, Serialize)]
 pub struct VirtualFollower {
     pub source_id: String,
+    pub account: String,
     pub multiplier: f64,
     pub pending_publishes: Vec<PendingPublish>,
 }
@@ -167,10 +168,17 @@ pub async fn list(pool: &PgPool) -> Result<Vec<VirtualAccount>> {
         let definition = &definitions[&id];
         let bindings = definition.bindings.clone();
         let mut followers = Vec::new();
-        for row in sqlx::query("SELECT source_id, multiplier FROM cta_account_follows WHERE virtual_id = $1 ORDER BY source_id")
+        for row in sqlx::query(
+            "SELECT f.source_id, f.multiplier,
+                    COALESCE(NULLIF(btrim(s.display_alias), ''), NULLIF(btrim(s.account_label), ''), f.source_id) AS account
+             FROM cta_account_follows f
+             LEFT JOIN cta_order_sources s USING (source_id)
+             WHERE f.virtual_id = $1 ORDER BY f.source_id",
+        )
             .bind(&id).fetch_all(pool).await? {
             let source_id: String = row.try_get("source_id")?;
             followers.push(VirtualFollower {
+                account: row.try_get("account")?,
                 pending_publishes: pending(pool, &source_id).await?,
                 source_id,
                 multiplier: row.try_get("multiplier")?,

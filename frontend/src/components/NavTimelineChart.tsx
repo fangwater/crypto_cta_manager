@@ -20,6 +20,7 @@ import type {
   StrategyFundingEstimate,
   SymbolNavTimeline,
   TheoreticalNavTimeline,
+  TheoreticalStrategyNav,
   TheoreticalExecutionModel,
   TimelineChartMode,
 } from '../types'
@@ -41,6 +42,7 @@ echarts.use([
 interface Props {
   points: NavTimelinePoint[]
   theoretical: TheoreticalNavTimeline[]
+  contributions?: TheoreticalStrategyNav[]
   fundingPoints?: FundingNavPoint[]
   settlement?: NativeSettlementIncome
   fundingIsEstimate?: boolean
@@ -124,6 +126,7 @@ export function navSeriesLabel(key: NavSeriesKey, model?: TheoreticalExecutionMo
     if (key.startsWith('theoretical_instant_taker_')) return `理论瞬时taker（${fee}）`
     if (key.startsWith('theoretical_twap3m_')) return `理论3min_twap（${fee}）`
     if (model === 'vwap3m') return `理论3min_vwap（${fee}）`
+    if (model === 'strategy_twap') return `分策略 TWAP（${fee}）`
     if (model === 'twap5m') return `理论${fee}（5 分钟 TWAP）`
     return `理论${fee}`
   }
@@ -228,6 +231,7 @@ function chartTime(value: number) {
 export function NavTimelineChart({
   points,
   theoretical,
+  contributions,
   fundingPoints,
   settlement,
   fundingIsEstimate,
@@ -255,8 +259,26 @@ export function NavTimelineChart({
     // the visible gap never includes price moves after the last complete window.
     const comparisonEnd = mode === 'portfolio' ? portfolioComparisonEndUs(points, visibleSeries, theoretical) : null
     const actualPoints = clipToComparison(points, comparisonEnd)
-    const series =
-      mode === 'portfolio'
+    const series = contributions
+      ? contributions.flatMap((row, index) => {
+          const color = symbolPalette[index % symbolPalette.length]
+          const name = `${row.binding_name} · ${row.source_id}`
+          const minutes = row.twap_minutes.join('/') || ''
+          const line = (samples: TheoreticalStrategyNav['points'], actual: boolean) => ({
+            name: `${name} · ${actual ? '实际' : minutes ? minutes + ' 分钟 TWAP' : '理论'}`,
+            type: 'line' as const,
+            data: samples.map(point => [point.ts_us / 1000, feeMode === 'after' ? point.nav_change_after_fee_quote : point.nav_change_before_fee_quote]),
+            showSymbol: false,
+            step: 'end' as const,
+            lineStyle: { color, width: actual ? 2 : 1.8, type: actual ? 'solid' as const : 'dashed' as const },
+            itemStyle: { color },
+            emphasis: { focus: 'series' as const },
+          })
+          return row.actual_points?.length
+            ? [line(row.actual_points, true), line(row.points, false)]
+            : [line(row.points, false)]
+        })
+      : mode === 'portfolio'
         ? visibleSeries.map((key) => {
             const reference = referenceForSeries(key, theoretical)
             const meta = { ...navSeriesMeta[key], label: navSeriesLabel(key, reference?.execution_model, native, paper) }
@@ -438,6 +460,7 @@ export function NavTimelineChart({
     strategyPoints,
     symbolPoints,
     theoretical,
+    contributions,
     fundingPoints,
     settlement,
     fundingIsEstimate,

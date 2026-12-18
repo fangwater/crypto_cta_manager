@@ -6,6 +6,12 @@ url_env = "CRYPTO_CTA_LOCAL_DATABASE_URL"
 max_connections = 8
 
 [dashboard]
+# Exact source IDs only. Reprice historical native NAV using current per-strategy
+# Paced TWAP minutes. Empty preserves the existing references for all accounts.
+strategy_twap_sources = []
+# Non-Paced order template names without an unambiguous 5min / 12m / 1h token.
+# Explicit names win over inferred durations. Paced always uses twap_minutes.
+strategy_twap_minutes = { rbf = 5 }
 # Refresh the cached NAV report from position snapshots and read-only Exec RocksDB.
 refresh_secs = 60
 # Bounded analysis CPU pool, independent of kline.concurrency and API weights.

@@ -38,6 +38,7 @@ struct Entry {
     generated_at_us: i64,
     end_ms: i64,
     funding_enabled: BTreeMap<String, bool>,
+    windows: Result<crate::theoretical_nav::StrategyWindows, String>,
     payloads: [Bytes; 4],
 }
 
@@ -45,7 +46,14 @@ impl Entry {
     fn authorized(&self, state: &WebState, visible: &BTreeSet<String>) -> bool {
         self.funding_enabled.iter().all(|(id, &enabled)| {
             visible.contains(id) && state.funding.settings(id).enabled == enabled
-        })
+        }) && state
+            .targets
+            .strategy_windows(
+                &state.config,
+                &self.funding_enabled.keys().cloned().collect::<Vec<_>>(),
+            )
+            .map_err(|error| error.to_string())
+            == self.windows
     }
 }
 
@@ -198,6 +206,10 @@ async fn warm_account(state: &WebState, id: &str, visible: &BTreeSet<String>) {
     super::managed_accounts::project(&state.config, &mut dashboard, visible);
     for allocation in [true, false] {
         let key = (id.to_owned(), allocation);
+        let windows = state
+            .targets
+            .strategy_windows(&state.config, &sources)
+            .map_err(|error| error.to_string());
         let funding_enabled = sources
             .iter()
             .map(|id| (id.clone(), state.funding.settings(id).enabled))
@@ -212,6 +224,7 @@ async fn warm_account(state: &WebState, id: &str, visible: &BTreeSet<String>) {
                 entry.generated_at_us == dashboard.generated_at_us
                     && entry.end_ms == end_ms
                     && entry.funding_enabled == funding_enabled
+                    && entry.windows == windows
             })
         {
             continue;
@@ -248,12 +261,23 @@ async fn warm_account(state: &WebState, id: &str, visible: &BTreeSet<String>) {
                 .await;
                 match encoded {
                     Ok(Ok(payloads)) => {
+                        // A template can be edited while the worker is replaying.
+                        // Never attach that result to an earlier configuration.
+                        if state
+                            .targets
+                            .strategy_windows(&state.config, &sources)
+                            .map_err(|error| error.to_string())
+                            != windows
+                        {
+                            continue;
+                        }
                         state.recent_day.entries.write().await.insert(
                             key,
                             Entry {
                                 generated_at_us: dashboard.generated_at_us,
                                 end_ms,
                                 funding_enabled,
+                                windows,
                                 payloads,
                             },
                         );

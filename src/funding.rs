@@ -1272,6 +1272,7 @@ mod tests {
             sampled: true,
             cta_summary: Default::default(),
             aligned_cta_summaries: BTreeMap::new(),
+            aligned_strategy_summaries: BTreeMap::new(),
         };
         let record = |symbol: &str, ts_us, income_quote| FundingRecord {
             source_id: "a".into(),

@@ -23,6 +23,7 @@ export function theoreticalExecutionLabel(model?: TheoreticalExecutionModel | nu
   if (model === 'vwap3m') return '理论3min_vwap'
   if (model === 'twap3m') return '理论3min_twap'
   if (model === 'instant_taker') return '理论瞬时taker'
+  if (model === 'strategy_twap') return '分策略 TWAP'
   if (model === 'twap5m') return '理论 TWAP（5 分钟）'
   return '理论成交价'
 }

@@ -194,6 +194,7 @@ impl NavTimelineCache {
             sampled: false,
             cta_summary: Default::default(),
             aligned_cta_summaries: BTreeMap::new(),
+            aligned_strategy_summaries: BTreeMap::new(),
         })
     }
 

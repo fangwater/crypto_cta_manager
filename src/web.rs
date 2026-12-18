@@ -1,4 +1,5 @@
 mod managed_accounts;
+mod strategy_comparison;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -2362,13 +2363,21 @@ async fn rebuild_timeline_snapshot_projected(
     let as_of = unix_now_us();
     let models = include_theory.then(|| {
         let models = crate::theoretical_execution::resolve_models(&state.config, &sources)?;
+        // The opt-in replaces only the five-minute native model. A RapidX
+        // template must not prevent its own independent references loading.
+        let native = models
+            .iter()
+            .filter(|(_, model)| **model == crate::theoretical_execution::ExecutionModel::Twap5m)
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        let windows = state.targets.strategy_windows(&state.config, &native)?;
         Ok::<_, anyhow::Error>(
             crate::theoretical_execution::references_for_models(&state.config, &models)
                 .into_iter()
                 .map(|reference| {
                     let mut comparison = models.clone();
                     crate::theoretical_execution::select_reference(&mut comparison, reference);
-                    comparison
+                    windows.apply(comparison)
                 })
                 .collect::<Vec<_>>(),
         )
@@ -2380,7 +2389,9 @@ async fn rebuild_timeline_snapshot_projected(
             .map_or_else(Vec::new, |models| {
                 models
                     .iter()
-                    .map(|m| crate::theoretical_nav::effective_timeline_end(m, end_ts_us, as_of))
+                    .map(|m| {
+                        crate::theoretical_nav::effective_timeline_end(&m.models, end_ts_us, as_of)
+                    })
                     .collect()
             });
     let factual = async {
@@ -2449,16 +2460,18 @@ async fn rebuild_timeline_snapshot_projected(
     } else {
         tokio::try_join!(factual, theory)
     };
-    let ((report, actual_duration_ms), (theoretical, theoretical_duration_ms)) = match valuations {
-        Ok(results) => results,
-        Err(error) if is_timeline_request_error(&error) => {
-            return Ok(Err(bad_request(error.to_string())));
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let ((report, actual_duration_ms), (mut theoretical, theoretical_duration_ms)) =
+        match valuations {
+            Ok(results) => results,
+            Err(error) if is_timeline_request_error(&error) => {
+                return Ok(Err(bad_request(error.to_string())));
+            }
+            Err(error) => return Err(error.into()),
+        };
 
     let mut execution_slippage = Vec::new();
     let mut aligned_totals = BTreeMap::new();
+    let mut comparisons = BTreeMap::new();
     // Theoretical NAV models only archived CTA targets, so only CTA strategy
     // ledgers are comparable. Unallocated opening inventory cannot be split.
     let cta_totals = |report: &nav::NavTimelineReport, totals: nav::NavTotals| {
@@ -2506,7 +2519,16 @@ async fn rebuild_timeline_snapshot_projected(
                         )
                         .await
                         .map_err(|error| format!("滑点所需的分钟估值暂不可用：{error}"))
-                        .and_then(|aligned| cta_totals(&aligned, aligned.cta_summary)),
+                        .and_then(|aligned| {
+                            let totals = cta_totals(&aligned, aligned.cta_summary);
+                            if use_strategy_allocation
+                                && sources.len() == 1
+                                && !reference.strategies.is_empty()
+                            {
+                                comparisons.insert(point.ts_us, aligned);
+                            }
+                            totals
+                        }),
                 };
                 entry.insert(totals)
             }
@@ -2523,6 +2545,17 @@ async fn rebuild_timeline_snapshot_projected(
             ),
         });
     }
+    strategy_comparison::project(
+        &mut theoretical,
+        use_strategy_allocation,
+        &report,
+        &comparisons,
+        &nav_timelines,
+        &request,
+        &state.klines,
+    )
+    .await;
+    drop(comparisons);
     let funding_timelines = nav_timelines;
     let public_rates = state.funding_rates.clone();
     let supported =
@@ -2610,7 +2643,11 @@ fn theoretical_timeline_error(
 ) -> crate::theoretical_nav::TheoreticalNavTimeline {
     warn!(%error, "minute-candle theoretical NAV unavailable");
     crate::theoretical_nav::TheoreticalNavTimeline {
-        unavailable_reason: Some("理论分析暂不可用，请稍后重试".into()),
+        unavailable_reason: Some(
+            error
+                .downcast_ref::<crate::theoretical_nav::WindowError>()
+                .map_or_else(|| "理论分析暂不可用，请稍后重试".into(), |e| e.to_string()),
+        ),
         ..Default::default()
     }
 }
@@ -7313,6 +7350,7 @@ mod tests {
                 sampled: false,
                 cta_summary: Default::default(),
                 aligned_cta_summaries: BTreeMap::new(),
+                aligned_strategy_summaries: BTreeMap::new(),
             },
             theoretical: Vec::new(),
             execution_slippage: Default::default(),

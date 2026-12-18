@@ -161,6 +161,18 @@ export enum CurveKind {
    * @generated from enum value: CURVE_KIND_THEORETICAL = 7;
    */
   THEORETICAL = 7,
+
+  /**
+   * Key is "reference_index/strategy_index" within theoretical metadata.
+   *
+   * @generated from enum value: CURVE_KIND_THEORETICAL_STRATEGY = 8;
+   */
+  THEORETICAL_STRATEGY = 8,
+
+  /**
+   * @generated from enum value: CURVE_KIND_STRATEGY_ACTUAL = 9;
+   */
+  STRATEGY_ACTUAL = 9,
 }
 
 /**

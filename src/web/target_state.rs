@@ -123,6 +123,32 @@ impl Targets {
         Ok(self.catalog.read().unwrap().clone())
     }
 
+    pub(super) fn strategy_windows(
+        &self,
+        config: &AppConfig,
+        sources: &[String],
+    ) -> Result<crate::theoretical_nav::StrategyWindows> {
+        let selected = sources
+            .iter()
+            .filter(|id| config.dashboard.strategy_twap_sources.contains(*id))
+            .cloned()
+            .collect::<Vec<_>>();
+        if selected.is_empty() {
+            return Ok(Default::default());
+        }
+        // Same lock order as install(). One consistent view of bindings, templates
+        // and the latest accepted symbol overrides, including pending PG mirrors.
+        let current = self.current.read().unwrap();
+        let catalog = self.catalog()?;
+        crate::theoretical_nav::StrategyWindows::resolve(
+            &selected,
+            &config.dashboard.strategy_twap_minutes,
+            &catalog.bindings,
+            &catalog.orders,
+            |name| current.get(name).map(|entry| &entry.strategy),
+        )
+    }
+
     pub fn current(&self, name: &str) -> Option<strategy_catalog::PositionStrategy> {
         self.current
             .read()
@@ -336,7 +362,7 @@ impl Targets {
             );
             catalog
                 .bindings
-                .extend(strategy_catalog::list_active_bindings_for_position(pool, &name).await?);
+                .extend(strategy_catalog::list_bindings_for_position(pool, &name).await?);
         }
         catalog.orders = strategy_catalog::list_order_strategies(pool).await?;
         catalog.fees = postgres::load_theoretical_twap_fee_rates(pool).await?;

@@ -19,7 +19,7 @@ export function retainedQuickRangeStartMs(
   ) return startMs
 
   const availableFromMs = Math.ceil(availableFromUs / 1_000)
-  // A delta crossing the start still needs all five pricing minutes. The
+  // A delta crossing the start still needs its entire pricing window. The
   // server boundary already includes the preceding baseline candle; reserve
   // the execution window too so a slow backfill can survive subsequent polls.
   const nextStartMs = availableFromMs + Math.max(MINUTE_MS, executionWindowSecs * 1_000)

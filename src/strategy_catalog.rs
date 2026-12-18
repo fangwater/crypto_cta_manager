@@ -379,6 +379,17 @@ pub async fn list_active_bindings_for_position(
     pool: &PgPool,
     strategy_name: &str,
 ) -> Result<Vec<AccountBinding>> {
+    Ok(list_bindings_for_position(pool, strategy_name)
+        .await?
+        .into_iter()
+        .filter(|binding| binding.shares > 0.0)
+        .collect())
+}
+
+pub(crate) async fn list_bindings_for_position(
+    pool: &PgPool,
+    strategy_name: &str,
+) -> Result<Vec<AccountBinding>> {
     let rows = sqlx::query(
         r#"
         SELECT
@@ -390,7 +401,6 @@ pub async fn list_active_bindings_for_position(
             b.updated_at_us
         FROM cta_account_strategy_bindings b
         WHERE b.position_strategy_name = $1
-          AND b.shares > 0
         ORDER BY b.source_id, b.binding_name
         "#,
     )

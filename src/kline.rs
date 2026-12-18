@@ -50,9 +50,10 @@ impl MinutePrices {
             return 0.0;
         }
         match self.execution_model {
-            ExecutionModel::Twap5m | ExecutionModel::Twap3m | ExecutionModel::InstantTaker => {
-                delta / self.priced_sample_count() as f64
-            }
+            ExecutionModel::Twap5m
+            | ExecutionModel::StrategyTwap(_)
+            | ExecutionModel::Twap3m
+            | ExecutionModel::InstantTaker => delta / self.priced_sample_count() as f64,
             ExecutionModel::Vwap3m => delta * self.quantity_weights[index],
         }
     }
@@ -66,21 +67,26 @@ struct MinuteCache {
     cutoff: i64,
     candles: HotCandles,
     prices: BTreeMap<(i64, ExecutionModel), Arc<PricedWindow>>,
+    longest_window: i64,
 }
 
 impl MinuteCache {
     fn insert(&mut self, candle: Kline) {
         if self.candles.insert(candle).is_some_and(|old| old != candle) {
-            for index in 0..5 {
-                for model in [
-                    ExecutionModel::Twap5m,
-                    ExecutionModel::Vwap3m,
-                    ExecutionModel::Twap3m,
-                    ExecutionModel::InstantTaker,
-                ] {
-                    self.prices
-                        .remove(&(candle.open_ts_us - index * MINUTE_US, model));
-                }
+            // A correction can invalidate a long TWAP even near its last minute.
+            use std::ops::Bound::{Excluded, Included};
+            let ts = candle.open_ts_us;
+            let affected: Vec<_> = self
+                .prices
+                .range((
+                    Included((ts - self.longest_window, ExecutionModel::Twap5m)),
+                    Excluded((ts + 1, ExecutionModel::Twap5m)),
+                ))
+                .filter(|((open, model), _)| *open + model.sample_count() as i64 * MINUTE_US > ts)
+                .map(|(key, _)| *key)
+                .collect();
+            for key in affected {
+                self.prices.remove(&key);
             }
         }
     }
@@ -705,16 +711,17 @@ impl KlineStore {
             self.inner.status.lock().unwrap().pricing_cache_hits += 1;
             return Ok(Some(priced));
         }
-        let mut opens = [open; 5];
-        for (index, ts) in opens[..count].iter_mut().enumerate() {
+        let mut opens = vec![open; count];
+        for (index, ts) in opens.iter_mut().enumerate() {
             *ts = open + index as i64 * MINUTE_US;
         }
-        let candles = self.read_minutes_locked(symbol, &opens[..count], now, &mut cache)?;
+        let candles = self.read_minutes_locked(symbol, &opens, now, &mut cache)?;
         let Some(window) = PricedWindow::from_candles(model, &candles)? else {
             return Ok(None);
         };
         let priced = Arc::new(window);
         if open >= cache.cutoff {
+            cache.longest_window = cache.longest_window.max(count as i64 * MINUTE_US);
             cache.prices.insert((open, model), priced.clone());
         }
         Ok(Some(priced))

@@ -39,6 +39,17 @@ function points<T>(curve: Curve, axes: number[][], required: Metric[]): T[] {
     seen.add(column.metric)
   }
   if (required.some(metric => !seen.has(metric))) throw new Error('净值曲线缺少数值列')
+  // Strategy comparisons share this three-column layout. Resolve the
+  // wire order once per curve and keep each sample a fixed-shape object.
+  if (required === theoryMetrics && curve.columns.length === theoryMetrics.length) {
+    const [before, after, fee] = theoryMetrics.map(metric => curve.columns.find(c => c.metric === metric)!.values)
+    return times.map((ts_us, i) => ({
+      ts_us,
+      nav_change_before_fee_quote: before[before.length === 1 ? 0 : i],
+      nav_change_after_fee_quote: after[after.length === 1 ? 0 : i],
+      estimated_trading_fee_quote: fee[fee.length === 1 ? 0 : i],
+    })) as T[]
+  }
   return times.map((ts_us, i) => {
     const point: Record<string, number> = { ts_us }
     for (const column of curve.columns) point[metricNames[column.metric]!] = column.values[column.values.length === 1 ? 0 : i]
@@ -94,6 +105,16 @@ export function decodeTimeline(bytes: Uint8Array): TimelinePayload {
         const row = result.estimated_funding?.strategies.find(row => row.strategy === curve.key)
         if (!row) throw new Error('净值响应缺少策略资金费汇总')
         row.points = points<FundingNavPoint>(curve, axes, fundingMetrics)
+        break
+      }
+      case CurveKind.STRATEGY_ACTUAL:
+      case CurveKind.THEORETICAL_STRATEGY: {
+        if (!/^(0|[1-9]\d*)\/(0|[1-9]\d*)$/.test(curve.key)) throw new Error('理论策略索引错误')
+        const [reference, strategy] = curve.key.split('/').map(Number)
+        const row = result.theoretical[reference]?.strategies?.[strategy]
+        if (!row) throw new Error('净值响应缺少理论策略说明')
+        const field = curve.kind === CurveKind.STRATEGY_ACTUAL ? 'actual_points' : 'points'
+        row[field] = points<TheoreticalNavPoint>(curve, axes, theoryMetrics)
         break
       }
       case CurveKind.THEORETICAL: {

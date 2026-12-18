@@ -46,6 +46,7 @@ import {
   portfolioComparisonEndUs,
   referenceForSeries,
 } from './components/NavTimelineChart'
+import { StrategyTwapPanel } from './components/StrategyTwapPanel'
 import { PositionLeverageChart } from './components/PositionLeverageChart'
 import { ExecutionSlippagePanel } from './components/ExecutionSlippagePanel'
 import { FundingPanel } from './components/FundingPanel'
@@ -1078,12 +1079,15 @@ function NavPage() {
           )}
           {timeline?.theoretical.map((reference, index) => reference.unavailable_reason && <div key={index} className="chart-notice" role="status">{theoreticalExecutionLabel(reference.execution_model)}：{reference.unavailable_reason}</div>)}
           {timeline?.theoretical[0]?.latest_point_ts_us != null && timeline.theoretical[0].latest_point_ts_us < timeline.report.end_ts_us && (
-            <div className="chart-notice" role="status">{theoreticalExecutionLabel(timeline.theoretical[0].execution_model)} 的最新 {timeline.theoretical[0].execution_window_secs / 60} 分钟窗口尚未结束，该参考曲线截至 {timestampUs(timeline.theoretical[0].latest_point_ts_us)}。</div>
+            <div className="chart-notice" role="status">{theoreticalExecutionLabel(timeline.theoretical[0].execution_model)} 等待完整执行窗口（最长 {timeline.theoretical[0].execution_window_secs / 60} 分钟），该参考曲线截至 {timestampUs(timeline.theoretical[0].latest_point_ts_us)}。</div>
           )}
           {chartComparisonEndUs != null && timeline && chartComparisonEndUs < timeline.report.end_ts_us && (
             <div className="chart-notice" role="status">理论与实际曲线对比截至 {timestampUs(chartComparisonEndUs)}（两条曲线最后的共同时间点），图中实际曲线同步截止；区间最新实际值见上方汇总。</div>
           )}
           {Boolean(timeline?.theoretical[0]?.zero_volume_skipped_sample_count) && <div className="chart-notice" role="status">跳过 {timeline?.theoretical[0]?.zero_volume_skipped_sample_count} 个无成交分钟样本，{timeline?.theoretical[0]?.execution_model === 'vwap3m' ? '其余分钟按市场成交量占比分配理论数量。' : '其余分钟按账户理论执行规则分配数量。'}</div>}
+          {timeline?.theoretical[0]?.execution_model === 'strategy_twap' && Boolean(timeline.theoretical[0].zero_volume_fallback_sample_count) && (
+            <div className="chart-notice" role="status">部分策略的执行窗口全部无成交，使用对应分钟的收盘价定价。</div>
+          )}
           {timeline?.theoretical[0]?.execution_model === 'twap5m' && Boolean(timeline?.theoretical[0]?.zero_volume_fallback_sample_count) && (
             <div className="chart-notice" role="status">{integer((timeline?.theoretical[0]?.zero_volume_fallback_sample_count ?? 0) / 5)} 个目标的五分钟全部无成交，使用收盘价定价。</div>
           )}
@@ -1272,6 +1276,10 @@ function NavPage() {
             </div>
           )}
         </section>
+
+        {timeline?.theoretical[0]?.strategies?.length && !noSymbolsSelected ? (
+          <StrategyTwapPanel rows={timeline.theoretical[0].strategies} compare={pnlMode === 'strategy'} feeMode={feeMode} key={scope} />
+        ) : null}
 
         <section className="chart-section" aria-labelledby="position-chart-title">
           <div className="panel-heading pnl-chart-header">

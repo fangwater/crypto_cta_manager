@@ -213,6 +213,10 @@ pub struct DashboardConfig {
     /// Host-enforced account visibility cap, including administrators. Normal
     /// database grants still determine view/configure within this boundary.
     pub source_viewers: BTreeMap<String, Vec<String>>,
+    /// Reprice native theoretical NAV per binding using current Paced TWAP templates.
+    pub strategy_twap_sources: BTreeSet<String>,
+    /// Exact non-Paced order template names, e.g. rbf = 5.
+    pub strategy_twap_minutes: BTreeMap<String, u32>,
     /// Sources that require an explicit database grant even for administrators.
     pub grant_only_sources: BTreeSet<String>,
     /// Named order templates accessible to each listed username.
@@ -453,6 +457,8 @@ impl Default for DashboardConfig {
     fn default() -> Self {
         Self {
             source_viewers: BTreeMap::new(),
+            strategy_twap_sources: BTreeSet::new(),
+            strategy_twap_minutes: BTreeMap::from([("rbf".into(), 5)]),
             grant_only_sources: BTreeSet::new(),
             order_strategy_allowlists: BTreeMap::new(),
             overview_alerts: Default::default(),
@@ -675,6 +681,18 @@ impl AppConfig {
                             })
                     }),
                 "dashboard.source_viewers requires configured source IDs and nonempty valid usernames"
+            );
+        }
+        for (name, minutes) in &self.dashboard.strategy_twap_minutes {
+            anyhow::ensure!(
+                !name.trim().is_empty() && *minutes > 0,
+                "dashboard.strategy_twap_minutes requires template names and positive minutes"
+            );
+        }
+        for id in &self.dashboard.strategy_twap_sources {
+            anyhow::ensure!(
+                self.sources.iter().any(|s| &s.id == id && !s.is_paper()),
+                "dashboard.strategy_twap_sources requires configured live source IDs: {id}"
             );
         }
         for source_id in &self.dashboard.grant_only_sources {

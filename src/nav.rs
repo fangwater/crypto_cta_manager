@@ -466,6 +466,9 @@ pub struct NavTimelineReport {
     /// CTA-only totals at theoretical comparison endpoints.
     #[serde(skip)]
     pub aligned_cta_summaries: BTreeMap<i64, NavTotals>,
+    /// Exact strategy values at comparison endpoints, independent of downsampling.
+    #[serde(skip)]
+    pub aligned_strategy_summaries: BTreeMap<i64, BTreeMap<String, NavTotals>>,
 }
 
 impl NavTimelineReport {
@@ -3250,6 +3253,9 @@ fn rebuild_nav_timeline_with_cache(
         )
     };
     let mut aligned_cta_summaries = BTreeMap::new();
+    let mut aligned_strategy_summaries = BTreeMap::new();
+    let compare_strategies = matches!(selected_source_ids.as_slice(), [source]
+        if config.dashboard.strategy_twap_sources.contains(source));
     let mut aligned_ticks = alignment
         .into_iter()
         .flat_map(|a| a.ends.iter().copied())
@@ -3278,13 +3284,22 @@ fn rebuild_nav_timeline_with_cache(
                 continue;
             }
             if !collecting_marks {
+                let current = timeline_totals_by_strategy_symbol(&endpoint);
+                if compare_strategies {
+                    let strategies =
+                        strategy_window_totals(&current, &strategy_baselines, &selected_symbol_set);
+                    aligned_strategy_summaries.insert(
+                        ts,
+                        strategies
+                            .into_iter()
+                            .filter(|(name, _)| is_cta_strategy(name))
+                            .map(|(name, totals)| (name.to_owned(), totals.cleaned()))
+                            .collect(),
+                    );
+                }
                 aligned_cta_summaries.insert(
                     ts,
-                    cta_window_totals(
-                        &timeline_totals_by_strategy_symbol(&endpoint),
-                        &strategy_baselines,
-                        &selected_symbol_set,
-                    ),
+                    cta_window_totals(&current, &strategy_baselines, &selected_symbol_set),
                 );
             }
         }
@@ -3549,6 +3564,7 @@ fn rebuild_nav_timeline_with_cache(
         sampled,
         cta_summary,
         aligned_cta_summaries,
+        aligned_strategy_summaries,
     })
 }
 
@@ -4241,26 +4257,11 @@ fn push_timeline_sample(
         }
     }
     let current_by_strategy_symbol = timeline_totals_by_strategy_symbol(runtimes);
-    let mut current_by_strategy = BTreeMap::<&str, NavTotals>::new();
-    // A strategy with no state in a symbol at either boundary contributes zero.
-    // Iterate actual keys in symbol order to preserve the original sums.
-    for key in current_by_strategy_symbol
-        .keys()
-        .chain(strategy_baselines.keys())
-        .collect::<BTreeSet<_>>()
-    {
-        if selected_symbol_set.contains(&key.1) {
-            let current = current_by_strategy_symbol
-                .get(key)
-                .copied()
-                .unwrap_or_default();
-            let baseline = strategy_baselines.get(key).copied().unwrap_or_default();
-            current_by_strategy
-                .entry(&key.0)
-                .or_default()
-                .add(current.difference(baseline));
-        }
-    }
+    let current_by_strategy = strategy_window_totals(
+        &current_by_strategy_symbol,
+        strategy_baselines,
+        selected_symbol_set,
+    );
     let mut portfolio_totals = NavTotals::default();
     for symbol in selected_symbols {
         let (totals, gross, net) = current_by_symbol
@@ -4342,6 +4343,34 @@ pub fn is_cta_strategy(strategy: &str) -> bool {
             | UNATTRIBUTED_STRATEGY
             | crate::bnb_auto::HEDGE_STRATEGY
     ) && !is_system_position_close(strategy)
+}
+
+fn strategy_window_totals<'a>(
+    current_by_strategy_symbol: &'a BTreeMap<(String, String), NavTotals>,
+    strategy_baselines: &'a BTreeMap<(String, String), NavTotals>,
+    selected_symbol_set: &BTreeSet<String>,
+) -> BTreeMap<&'a str, NavTotals> {
+    let mut current_by_strategy = BTreeMap::<&str, NavTotals>::new();
+    // A strategy with no state in a symbol at either boundary contributes zero.
+    // Iterate actual keys in symbol order to preserve the original sums.
+    for key in current_by_strategy_symbol
+        .keys()
+        .chain(strategy_baselines.keys())
+        .collect::<BTreeSet<_>>()
+    {
+        if selected_symbol_set.contains(&key.1) {
+            let current = current_by_strategy_symbol
+                .get(key)
+                .copied()
+                .unwrap_or_default();
+            let baseline = strategy_baselines.get(key).copied().unwrap_or_default();
+            current_by_strategy
+                .entry(&key.0)
+                .or_default()
+                .add(current.difference(baseline));
+        }
+    }
+    current_by_strategy
 }
 
 /// Window change of the selected symbols' CTA strategy ledgers.

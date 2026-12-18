@@ -292,7 +292,7 @@ export function VirtualAccountsPage() {
             {selectedAccount.parents.length > 0 && <p className="mb-3 text-sm text-muted">上层 Virtual：{selectedAccount.parents.join('、')}。子组合修改会同步到跟随这些上层组合的实际账户。</p>}
             {selectedAccount.followers.length === 0 ? <p className="text-sm leading-relaxed text-muted">暂无直接跟随账户。可由上层 Virtual 引用，也可在实际账户的策略启用页选择跟随。</p> : <div className="grid gap-3 xl:grid-cols-2">{selectedAccount.followers.map((follower) => <div key={follower.source_id} className="min-w-0 rounded-xl border border-border p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <a href={routes.configBindings(follower.source_id)} className="min-w-0 break-all text-sm font-medium text-brand">{follower.source_id} →</a>
+                <a href={routes.configBindings(follower.source_id)} className="min-w-0 break-all text-sm font-medium text-brand">{follower.account || follower.source_id} →</a>
                 <Badge tone={follower.pending_publishes.length ? 'warning' : 'success'}>{follower.pending_publishes.length ? `待同步 ${follower.pending_publishes.length} 条` : '已同步'}</Badge>
               </div>
               <p className="mt-2 text-sm text-muted">跟随倍率：{follower.multiplier}x</p>

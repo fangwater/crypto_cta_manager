@@ -17,7 +17,11 @@ const ZERO_EPSILON: f64 = 1e-12;
 
 mod close_marks;
 mod inventory;
+mod minute_sweep;
+mod strategy;
 use inventory::Inventory;
+pub use strategy::StrategyNav;
+pub(crate) use strategy::{NavPlan, StrategyWindows, WindowError};
 
 #[cfg(test)]
 #[path = "theoretical_nav/performance_tests.rs"]
@@ -47,6 +51,8 @@ pub struct TheoreticalNavTimeline {
     pub available_from_us: Option<i64>,
     pub latest_point_ts_us: Option<i64>,
     pub points: Vec<TheoreticalNavPoint>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub strategies: Vec<StrategyNav>,
     pub sampled: bool,
     pub loading: bool,
     pub unavailable_reason: Option<String>,
@@ -67,6 +73,7 @@ impl Default for TheoreticalNavTimeline {
             available_from_us: None,
             latest_point_ts_us: None,
             points: Vec::new(),
+            strategies: Vec::new(),
             sampled: false,
             loading: false,
             unavailable_reason: None,
@@ -96,6 +103,15 @@ pub struct VirtualDelta {
 pub use crate::kline::MinutePrices as VirtualPrices;
 
 impl VirtualDelta {
+    fn inventory_key(&self) -> MarketKey {
+        (
+            self.source_id.clone(),
+            self.symbol.clone(),
+            self.venue.clone(),
+            matches!(self.execution_model, ExecutionModel::StrategyTwap(_))
+                .then(|| self.binding_name.clone()),
+        )
+    }
     pub fn open_ts_us(&self, index: usize) -> i64 {
         self.execution_model.open_ts_us(self.received_at_us) + index as i64 * MINUTE_US
     }
@@ -139,7 +155,8 @@ struct MarketDeltaIndex {
     retired_count: usize,
 }
 
-type MarketKey = (String, String, String);
+// The optional binding isolates strategy inventory only on opted-in accounts.
+type MarketKey = (String, String, String, Option<String>);
 type CarriedInventory = BTreeMap<MarketKey, f64>;
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -153,6 +170,7 @@ struct TargetQueryRevision {
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
 struct DeltaTerms {
     market: MarketKey,
+    template_symbol: Option<String>,
     binding_name: String,
     strategy_name: String,
     fee_bits: Option<u64>,
@@ -174,7 +192,7 @@ impl IndexedDelta {
         rates: &BTreeMap<String, TheoreticalFeeRates>,
     ) -> Result<VirtualDelta> {
         let terms = &self.terms;
-        let (source, symbol, venue) = &terms.market;
+        let (source, symbol, venue, _) = &terms.market;
         let archived_taker_fee_rate = terms.taker_fee_bits.map(f64::from_bits);
         let archived_fee = if model == ExecutionModel::InstantTaker {
             archived_taker_fee_rate
@@ -219,7 +237,8 @@ struct TargetQueryInputs {
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 struct CurveQueryKey {
-    execution_models: ExecutionModels,
+    execution_models: NavPlan,
+    closed_through: Option<i64>,
     start: i64,
     end: i64,
     max_points: usize,
@@ -438,10 +457,41 @@ impl TheoreticalTargetCache {
                     .find(|s| s.enabled && s.id == source_id)
                 {
                     latest.venue = source.venue.clone();
+                    if self
+                        .config
+                        .dashboard
+                        .strategy_twap_sources
+                        .contains(&source_id)
+                    {
+                        // The account checkpoint nets opposing strategies. Restore
+                        // the per-binding opening quantities from its frozen targets.
+                        for (symbol, qty) in &latest.targets {
+                            let venue =
+                                crate::exec_routing::archived_symbol_market(&source.venue, symbol)?;
+                            state
+                                .markets
+                                .entry((
+                                    source_id.clone(),
+                                    symbol.clone(),
+                                    venue.into(),
+                                    Some(binding.clone()),
+                                ))
+                                .or_default()
+                                .base_quantity = *qty;
+                        }
+                    }
                     state.latest.insert((source_id, binding), latest);
                 }
             }
             for ((source_id, symbol), quantity) in checkpoint.cumulative {
+                if self
+                    .config
+                    .dashboard
+                    .strategy_twap_sources
+                    .contains(&source_id)
+                {
+                    continue;
+                }
                 if let Some(source) = self
                     .config
                     .sources
@@ -453,7 +503,7 @@ impl TheoreticalTargetCache {
                             .to_string();
                     state
                         .markets
-                        .entry((source_id, symbol, venue))
+                        .entry((source_id, symbol, venue, None))
                         .or_default()
                         .base_quantity = quantity;
                 }
@@ -566,8 +616,9 @@ impl TheoreticalTargetCache {
         strategy: Option<&str>,
         nav_start: Option<i64>,
         received_start: Option<i64>,
-        models: ExecutionModels,
+        plan: impl Into<NavPlan>,
     ) -> Result<Option<TargetQueryInputs>> {
+        let plan = plan.into();
         if !self.ready_for_query(true).await? {
             return Ok(None);
         }
@@ -634,7 +685,10 @@ impl TheoreticalTargetCache {
                             index
                                 .positions
                                 .partition_point(|position| {
-                                    models[&market.0]
+                                    // Completion is not monotone when adjacent
+                                    // signals use different durations. Partition
+                                    // on a conservative bound, then check each.
+                                    plan.models[&market.0]
                                         .execution_ts_us(values[*position - base].received_at_us)
                                         < start
                                 })
@@ -642,7 +696,11 @@ impl TheoreticalTargetCache {
                         },
                     );
                     if nav_start.is_some() {
-                        *carry.entry(market.clone()).or_default() += if first_index > 0 {
+                        let mut key = market.clone();
+                        if !matches!(plan.models[&market.0], ExecutionModel::StrategyTwap(_)) {
+                            key.3 = None;
+                        }
+                        *carry.entry(key).or_default() += if first_index > 0 {
                             index.cumulative_quantity[first_index - 1]
                         } else {
                             index.base_quantity
@@ -672,7 +730,14 @@ impl TheoreticalTargetCache {
                 {
                     continue;
                 }
-                deltas.push(delta.for_query(models[&delta.terms.market.0], &fee_rates)?);
+                let model = plan.model(&delta.terms)?;
+                if nav_start
+                    .is_some_and(|start| model.execution_ts_us(delta.received_at_us) < start)
+                {
+                    *carry.entry(delta.terms.market.clone()).or_default() += delta.delta_qty;
+                } else {
+                    deltas.push(delta.for_query(model, &fee_rates)?);
+                }
             }
             carry.retain(|_, quantity| clean_zero(*quantity) != 0.0);
             let revision = state.query_revision(&source_ids, end);
@@ -724,8 +789,26 @@ fn ingest_target(
                 let venue =
                     crate::exec_routing::archived_symbol_market(&next.venue, &symbol)?.to_string();
                 let taker_fee_bits = account.taker_fee_for_symbol(&symbol).map(f64::to_bits);
+                let separate = config.dashboard.strategy_twap_sources.contains(&source.id);
+                let template_symbol = if separate {
+                    account.target_projection.as_ref().and_then(|projection| {
+                        projection
+                            .matched
+                            .iter()
+                            .find(|(_, mapped)| mapped.symbol == symbol)
+                            .map(|(input, _)| input.clone())
+                    })
+                } else {
+                    None
+                };
                 let terms = DeltaTerms {
-                    market: (source.id.clone(), symbol, venue),
+                    template_symbol,
+                    market: (
+                        source.id.clone(),
+                        symbol,
+                        venue,
+                        separate.then(|| account.binding_name.clone()),
+                    ),
                     binding_name: account.binding_name.clone(),
                     strategy_name: next.position_strategy_name.clone(),
                     fee_bits: archived_fee.map(f64::to_bits),
@@ -889,14 +972,27 @@ pub(crate) async fn load_timeline_with_models(
     end: i64,
     source_ids: &[String],
     max_points: usize,
-    models: crate::theoretical_execution::ExecutionModels,
+    plan: impl Into<NavPlan>,
     as_of: i64,
     wait_for_initial: bool,
 ) -> Result<TheoreticalNavTimeline> {
-    let model = scope_model(&models);
+    let plan = plan.into();
+    let models = &plan.models;
+    let strategy_twap = models
+        .values()
+        .any(|m| matches!(m, ExecutionModel::StrategyTwap(_)));
+    let model = if strategy_twap
+        && models
+            .values()
+            .all(|m| matches!(m, ExecutionModel::StrategyTwap(_)))
+    {
+        models.values().max().copied()
+    } else {
+        scope_model(models)
+    };
     let mut output = TheoreticalNavTimeline {
         execution_model: model,
-        execution_window_secs: scope_window_secs(&models),
+        execution_window_secs: scope_window_secs(models),
         price_basis: model.map_or(
             "source_specific_execution+closed_1m_close_mark",
             ExecutionModel::nav_price_basis,
@@ -909,6 +1005,12 @@ pub(crate) async fn load_timeline_with_models(
         available_from_us: Some(first_complete_open(store.cutoff_us(now_us())) + MINUTE_US),
         ..Default::default()
     };
+    if strategy_twap
+        && output.execution_window_secs >= (as_of - store.cutoff_us(as_of)) as u64 / 1_000_000
+    {
+        output.unavailable_reason = Some("策略 TWAP 窗口超出分钟行情保留范围，无法回算".into());
+        return Ok(output);
+    }
     let retained_from = targets.archive.retention_floor().0;
     if retained_from > 1 && start < retained_from {
         output.available_from_us = Some(
@@ -956,7 +1058,13 @@ pub(crate) async fn load_timeline_with_models(
             )
         })
         .collect();
-    let effective_end = effective_timeline_end(&models, end, as_of);
+    // For variable schedules select all candidates through the requested end,
+    // then derive the common cutoff from the windows actually used.
+    let effective_end = if strategy_twap {
+        end
+    } else {
+        effective_timeline_end(models, end, as_of)
+    };
     if effective_end < start {
         output.loading = true;
         output.unavailable_reason = Some(if model == Some(ExecutionModel::InstantTaker) {
@@ -980,13 +1088,13 @@ pub(crate) async fn load_timeline_with_models(
             revision
                 .prefixes
                 .iter()
-                .filter(|((_, _, venue), _)| {
+                .filter(|((_, _, venue, _), _)| {
                     matches!(
                         venue.as_str(),
                         "binance-futures" | "binance-margin" | "okex-futures" | "okex-margin"
                     )
                 })
-                .map(|((_, symbol, venue), _)| {
+                .map(|((_, symbol, venue, _), _)| {
                     Ok((
                         crate::market_data::market_key(venue, symbol)?,
                         (range_start, range_end),
@@ -1003,6 +1111,8 @@ pub(crate) async fn load_timeline_with_models(
         return Ok(history_loading());
     }
     let cache_curve = end.saturating_sub(start) <= crate::nav::daily::MEMORY_WINDOW_US;
+    let closed_through =
+        strategy_twap.then(|| range_end.min(as_of.div_euclid(MINUTE_US) * MINUTE_US));
     if cache_curve && let Ok(state) = targets.state.try_lock() {
         let (revision, _, _) = targets
             .archive
@@ -1010,7 +1120,8 @@ pub(crate) async fn load_timeline_with_models(
         let target_revision = state.query_revision(&sources, effective_end);
         if revision == state.revision
             && let Some(curve) = targets.curves.get(&CurveQueryKey {
-                execution_models: models.clone(),
+                execution_models: plan.clone(),
+                closed_through,
                 start,
                 end: effective_end,
                 max_points,
@@ -1036,7 +1147,7 @@ pub(crate) async fn load_timeline_with_models(
             None,
             Some(start),
             None,
-            models.clone(),
+            plan.clone(),
         )
         .await?
     else {
@@ -1048,25 +1159,54 @@ pub(crate) async fn load_timeline_with_models(
     };
     // The quantity per traded minute is known only after the full window
     // close. Bound the curve so every displayed execution has a full schedule.
-    let end = effective_end;
+    let end = if strategy_twap {
+        let max_minutes = deltas
+            .iter()
+            .filter(|d| d.slice_ts_us(0) <= end)
+            .map(|d| d.execution_model.sample_count())
+            .chain(
+                models
+                    .values()
+                    .filter(|m| !matches!(m, ExecutionModel::StrategyTwap(_)))
+                    .map(|m| m.sample_count()),
+            )
+            .max()
+            .unwrap_or(1);
+        output.execution_window_secs = max_minutes as u64 * 60;
+        let cutoff = as_of.div_euclid(MINUTE_US) * MINUTE_US - (max_minutes as i64 - 1) * MINUTE_US;
+        if cutoff < start {
+            output.loading = true;
+            output.unavailable_reason = Some(format!(
+                "最长 {max_minutes} 分钟的策略 TWAP 窗口尚未完整收盘"
+            ));
+            return Ok(output);
+        }
+        end.min(cutoff)
+    } else {
+        effective_end
+    };
     // Exact inventory immediately before start follows from the frozen schedules,
     // without needing old execution prices. Carry lots use the start's mark.
+    let stream = strategy_twap && !models.values().any(|m| *m == ExecutionModel::InstantTaker);
     let mut fills = Vec::<(i64, usize, usize)>::new();
     let mut ranges = BTreeMap::new();
     for (index, delta) in deltas.iter().enumerate() {
-        let first_slice = fills.len();
-        for slice in 0..delta.execution_model.sample_count() {
-            let ts = delta.slice_ts_us(slice);
-            if ts <= end {
+        if delta.slice_ts_us(0) > end {
+            continue;
+        }
+        if !stream {
+            for slice in 0..delta.execution_model.sample_count() {
+                let ts = delta.slice_ts_us(slice);
+                if ts > end {
+                    break;
+                }
                 fills.push((ts, index, slice));
             }
         }
-        if fills.len() > first_slice
-            && matches!(
-                delta.venue.as_str(),
-                "binance-futures" | "binance-margin" | "okex-futures" | "okex-margin"
-            )
-        {
+        if matches!(
+            delta.venue.as_str(),
+            "binance-futures" | "binance-margin" | "okex-futures" | "okex-margin"
+        ) {
             add_range(
                 &mut ranges,
                 &crate::market_data::market_key(&delta.venue, &delta.symbol)?,
@@ -1076,7 +1216,7 @@ pub(crate) async fn load_timeline_with_models(
         }
     }
     carry.retain(|_, qty| clean_zero(*qty) != 0.0);
-    for ((_, symbol, venue), _) in &carry {
+    for ((_, symbol, venue, _), _) in &carry {
         if matches!(
             venue.as_str(),
             "binance-futures" | "binance-margin" | "okex-futures" | "okex-margin"
@@ -1106,9 +1246,10 @@ pub(crate) async fn load_timeline_with_models(
     let compute_store = store.clone();
     let key = if cache_curve {
         Some(CurveQueryKey {
-            execution_models: models,
+            execution_models: plan,
+            closed_through,
             start,
-            end,
+            end: effective_end,
             max_points,
             sources,
             fees: curve_fees,
@@ -1123,10 +1264,10 @@ pub(crate) async fn load_timeline_with_models(
         let _replay = replay;
         let compute = || {
             crate::analysis::run(|| {
-                rebuild_timeline(
+                replay_timeline(
                     &deltas,
                     carry,
-                    fills,
+                    (!stream).then_some(fills),
                     &compute_store,
                     start,
                     end,
@@ -1151,6 +1292,7 @@ pub(crate) async fn load_timeline_with_models(
         && watched.is_some_and(|(revision, ranges)| store.range_revision(&ranges) != revision)
     {
         output.points.clear();
+        output.strategies.clear();
         output.latest_point_ts_us = None;
         output.sampled = false;
         output.loading = true;
@@ -1171,10 +1313,33 @@ pub(crate) async fn load_timeline_with_models(
     Ok(output)
 }
 
+#[cfg(test)]
 fn rebuild_timeline(
     deltas: &[VirtualDelta],
-    mut carry: BTreeMap<(String, String, String), f64>,
-    mut fills: Vec<(i64, usize, usize)>,
+    carry: CarriedInventory,
+    fills: Vec<(i64, usize, usize)>,
+    store: &KlineStore,
+    start: i64,
+    end: i64,
+    max_points: usize,
+    output: &mut TheoreticalNavTimeline,
+) -> Result<()> {
+    replay_timeline(
+        deltas,
+        carry,
+        Some(fills),
+        store,
+        start,
+        end,
+        max_points,
+        output,
+    )
+}
+
+fn replay_timeline(
+    deltas: &[VirtualDelta],
+    mut carry: CarriedInventory,
+    fills: Option<Vec<(i64, usize, usize)>>,
     store: &KlineStore,
     start: i64,
     end: i64,
@@ -1182,10 +1347,17 @@ fn rebuild_timeline(
     output: &mut TheoreticalNavTimeline,
 ) -> Result<()> {
     let started = std::time::Instant::now();
-    let virtual_slice_count = fills.len();
+    let stream = fills.is_none();
+    let mut fills = fills.unwrap_or_default();
     let mut used_deltas = vec![false; deltas.len()];
-    for (_, index, _) in &fills {
-        used_deltas[*index] = true;
+    if stream {
+        for (used, delta) in used_deltas.iter_mut().zip(deltas) {
+            *used = delta.slice_ts_us(0) <= end;
+        }
+    } else {
+        for (_, index, _) in &fills {
+            used_deltas[*index] = true;
+        }
     }
     let schedules = crate::analysis::run(|| {
         deltas
@@ -1208,40 +1380,41 @@ fn rebuild_timeline(
             output.missing_price_count += 1;
             continue;
         };
-        output.zero_volume_skipped_sample_count += usize::from(priced.skipped);
-        output.zero_volume_fallback_sample_count += usize::from(priced.fallback);
+        output.zero_volume_skipped_sample_count += priced.skipped;
+        output.zero_volume_fallback_sample_count += priced.fallback;
     }
     let pricing_duration_ms = started.elapsed().as_millis();
-    for (_, index, slice) in fills.iter().filter(|(ts, _, _)| *ts < start) {
-        if let Some(priced) = &schedules[*index]
-            && priced.price(*slice).is_some()
-        {
-            let delta = &deltas[*index];
-            *carry
-                .entry((
-                    delta.source_id.clone(),
-                    delta.symbol.clone(),
-                    delta.venue.clone(),
-                ))
-                .or_default() += priced.quantity(delta.delta_qty, *slice);
+    let mut sweep = minute_sweep::MinuteSweep::new(deltas, &schedules);
+    if stream {
+        used_deltas.fill(false);
+        fills = sweep.prepare(start, end, &mut carry, &mut used_deltas)?;
+    } else {
+        for (_, index, slice) in fills.iter().filter(|(ts, _, _)| *ts < start) {
+            if let Some(priced) = &schedules[*index]
+                && priced.price(*slice).is_some()
+            {
+                let delta = &deltas[*index];
+                *carry.entry(delta.inventory_key()).or_default() +=
+                    priced.quantity(delta.delta_qty, *slice);
+            }
+        }
+        fills.retain(|(ts, index, slice)| {
+            *ts >= start
+                && schedules[*index]
+                    .as_ref()
+                    .is_some_and(|p| p.price(*slice).is_some())
+        });
+        used_deltas.fill(false);
+        for (_, index, _) in &fills {
+            used_deltas[*index] = true;
         }
     }
     carry.retain(|_, qty| clean_zero(*qty) != 0.0);
-    fills.retain(|(ts, index, slice)| {
-        *ts >= start
-            && schedules[*index]
-                .as_ref()
-                .is_some_and(|p| p.price(*slice).is_some())
-    });
-    used_deltas.fill(false);
-    for (_, index, _) in &fills {
-        used_deltas[*index] = true;
-    }
-    let mut states = BTreeMap::<(String, String, String), (SymbolState, VecDeque<FifoLot>)>::new();
+    let mut states = BTreeMap::<MarketKey, (SymbolState, VecDeque<FifoLot>)>::new();
     let mut needed = carry
         .keys()
-        .filter(|(_, _, venue)| crate::market_data::venue_code(venue).is_ok())
-        .map(|(_, symbol, venue)| crate::market_data::market_key(venue, symbol))
+        .filter(|(_, _, venue, _)| crate::market_data::venue_code(venue).is_ok())
+        .map(|(_, symbol, venue, _)| crate::market_data::market_key(venue, symbol))
         .collect::<Result<BTreeSet<_>>>()?;
     for (delta, used) in deltas.iter().zip(&used_deltas) {
         if *used && crate::market_data::venue_code(&delta.venue).is_ok() {
@@ -1295,21 +1468,15 @@ fn rebuild_timeline(
     // strings for each virtual fill and each market at every sample.
     for (delta, used) in deltas.iter().zip(&used_deltas) {
         if *used {
-            states
-                .entry((
-                    delta.source_id.clone(),
-                    delta.symbol.clone(),
-                    delta.venue.clone(),
-                ))
-                .or_insert_with(|| {
-                    (
-                        SymbolState {
-                            next_lot_seq: 1,
-                            ..Default::default()
-                        },
-                        VecDeque::new(),
-                    )
-                });
+            states.entry(delta.inventory_key()).or_insert_with(|| {
+                (
+                    SymbolState {
+                        next_lot_seq: 1,
+                        ..Default::default()
+                    },
+                    VecDeque::new(),
+                )
+            });
         }
     }
     let state_indices = states
@@ -1323,54 +1490,82 @@ fn rebuild_timeline(
         .zip(used_deltas)
         .map(|(delta, used)| {
             if used {
-                state_indices[&(
-                    delta.source_id.clone(),
-                    delta.symbol.clone(),
-                    delta.venue.clone(),
-                )]
+                state_indices[&delta.inventory_key()]
             } else {
                 usize::MAX
             }
         })
         .collect::<Vec<_>>();
     let symbol_count = symbols.len();
+    let mut strategies = Vec::<StrategyNav>::new();
+    let mut strategy_indices = BTreeMap::new();
     let mut states = states
         .into_iter()
-        .map(|((_, symbol, venue), (state, lots))| {
+        .map(|((source, symbol, venue, binding), (state, lots))| {
+            let strategy = binding.map(|binding| {
+                *strategy_indices
+                    .entry((source.clone(), binding.clone()))
+                    .or_insert_with(|| {
+                        strategies.push(StrategyNav {
+                            source_id: source,
+                            binding_name: binding,
+                            ..Default::default()
+                        });
+                        strategies.len() - 1
+                    })
+            });
             let market = crate::market_data::market_key(&venue, &symbol)?;
             let inventory = Inventory::new(&lots);
-            Ok((state, lots, market_indices[market.as_str()], inventory))
+            Ok((
+                state,
+                lots,
+                market_indices[market.as_str()],
+                inventory,
+                strategy,
+            ))
         })
         .collect::<Result<Vec<_>>>()?;
+    for (delta, &index) in deltas.iter().zip(&state_by_delta) {
+        if index != usize::MAX
+            && let Some(row) = states[index].4
+        {
+            strategies[row]
+                .twap_minutes
+                .insert(delta.execution_model.sample_count());
+        }
+    }
     let mut mark_minute = None;
     let mut marks = vec![0.0; symbols.len()];
     let ticks = theoretical_ticks(start, end, &fills);
     let point_count = ticks.clone().count();
     let mut cursor = 0;
-    let mut legacy = BTreeSet::new();
+    let mut virtual_slice_count = 0usize;
     let points = ticks.map(|ts| -> Result<TheoreticalNavPoint> {
-        while cursor < fills.len() && fills[cursor].0 <= ts {
-            let (_, index, slice) = fills[cursor];
+        let mut apply = |index: usize, quantity: f64, price: f64| -> Result<()> {
+            virtual_slice_count += 1;
             let delta = &deltas[index];
-            cursor += 1;
-            let priced = schedules[index]
-                .as_ref()
-                .context("missing execution schedule")?;
-            let price = priced
-                .price(slice)
-                .context("scheduled minute has no price")?;
-            if delta.legacy_fee {
-                legacy.insert(index);
+            let (state, lots, _, inventory, _) = &mut states[state_by_delta[index]];
+            *state = apply_fill(*state, lots, inventory, quantity, price, delta.fee_rate)?;
+            Ok(())
+        };
+        if stream {
+            sweep.visit(ts, apply)?;
+        } else {
+            while cursor < fills.len() && fills[cursor].0 <= ts {
+                let (_, index, slice) = fills[cursor];
+                cursor += 1;
+                let priced = schedules[index]
+                    .as_ref()
+                    .context("missing execution schedule")?;
+                let price = priced
+                    .price(slice)
+                    .context("scheduled minute has no price")?;
+                apply(
+                    index,
+                    priced.quantity(deltas[index].delta_qty, slice),
+                    price,
+                )?;
             }
-            let (state, lots, _, inventory) = &mut states[state_by_delta[index]];
-            *state = apply_fill(
-                *state,
-                lots,
-                inventory,
-                priced.quantity(delta.delta_qty, slice),
-                price,
-                delta.fee_rate,
-            )?;
         }
         let minute = ts.div_euclid(MINUTE_US);
         if mark_minute != Some(minute) {
@@ -1384,7 +1579,10 @@ fn rebuild_timeline(
             ts_us: ts,
             ..Default::default()
         };
-        for (state, lots, market, inventory) in &states {
+        for row in &mut strategies {
+            row.points.push(point);
+        }
+        for (state, lots, market, inventory, strategy) in &states {
             let floating = if lots.is_empty() {
                 0.0
             } else if marks[*market] > 0.0 {
@@ -1393,8 +1591,26 @@ fn rebuild_timeline(
                 output.missing_price_count += 1;
                 0.0
             };
-            point.nav_change_before_fee_quote += state.realized_pnl_before_fee_quote + floating;
-            point.estimated_trading_fee_quote += state.estimated_trading_fee_quote;
+            let target = if let Some(index) = strategy {
+                strategies[*index].points.last_mut().unwrap()
+            } else {
+                &mut point
+            };
+            target.nav_change_before_fee_quote += state.realized_pnl_before_fee_quote + floating;
+            target.estimated_trading_fee_quote += state.estimated_trading_fee_quote;
+        }
+        for row in &mut strategies {
+            let contribution = row.points.last_mut().unwrap();
+            if ts == start && start < end {
+                *contribution = TheoreticalNavPoint {
+                    ts_us: ts,
+                    ..Default::default()
+                };
+            }
+            contribution.nav_change_after_fee_quote =
+                contribution.nav_change_before_fee_quote - contribution.estimated_trading_fee_quote;
+            point.nav_change_before_fee_quote += contribution.nav_change_before_fee_quote;
+            point.estimated_trading_fee_quote += contribution.estimated_trading_fee_quote;
         }
         point.nav_change_after_fee_quote =
             point.nav_change_before_fee_quote - point.estimated_trading_fee_quote;
@@ -1410,7 +1626,11 @@ fn rebuild_timeline(
         Ok(point)
     });
     output.points = sample_theoretical_points(points, point_count, max_points)?;
-    output.legacy_fee_delta_count = legacy.len();
+    output.legacy_fee_delta_count = deltas
+        .iter()
+        .zip(&state_by_delta)
+        .filter(|(delta, index)| delta.legacy_fee && **index != usize::MAX)
+        .count();
     if output.missing_price_count > 0 {
         output.points.clear();
         output.unavailable_reason = Some(format!(
@@ -1418,6 +1638,15 @@ fn rebuild_timeline(
             output.missing_price_count
         ));
     } else {
+        // Reuse the account's sampled axis so contributions remain additive
+        // even when individual extrema would select different timestamps.
+        for row in &mut strategies {
+            let mut axis = output.points.iter().peekable();
+            row.points
+                .retain(|p| axis.next_if(|sample| sample.ts_us == p.ts_us).is_some());
+            row.points.shrink_to_fit();
+        }
+        output.strategies = strategies;
         output.latest_point_ts_us = output.points.last().map(|point| point.ts_us);
         output.sampled = point_count > max_points;
     }
@@ -2457,11 +2686,16 @@ mod tests {
         );
         let carry = BTreeMap::from([
             (
-                ("bn".into(), "BTCUSDT".into(), "binance-futures".into()),
+                (
+                    "bn".into(),
+                    "BTCUSDT".into(),
+                    "binance-futures".into(),
+                    None,
+                ),
                 2.0,
             ),
             (
-                ("okx".into(), "BTCUSDT".into(), "okex-futures".into()),
+                ("okx".into(), "BTCUSDT".into(), "okex-futures".into(), None),
                 -2.0,
             ),
         ]);
@@ -2584,7 +2818,8 @@ mod tests {
             .unwrap();
             assert!(!curve.points.is_empty());
             let key = CurveQueryKey {
-                execution_models: models.clone(),
+                execution_models: models.clone().into(),
+                closed_through: None,
                 start: from,
                 end,
                 max_points: 200,
@@ -3713,7 +3948,12 @@ mod tests {
     fn carried_inventory_uses_zero_fee_mark_anchor() {
         let (_dir, store, start, _) = cached_market();
         let carry = BTreeMap::from([(
-            ("test".into(), "BTCUSDT".into(), "binance-futures".into()),
+            (
+                "test".into(),
+                "BTCUSDT".into(),
+                "binance-futures".into(),
+                None,
+            ),
             2.0,
         )]);
         let delta = delta(start);
@@ -4042,13 +4282,7 @@ mod tests {
                 let mut deltas = Vec::new();
                 for delta in &full {
                     if delta.execution_ts_us() < start {
-                        *carry
-                            .entry((
-                                delta.source_id.clone(),
-                                delta.symbol.clone(),
-                                delta.venue.clone(),
-                            ))
-                            .or_default() += delta.delta_qty;
+                        *carry.entry(delta.inventory_key()).or_default() += delta.delta_qty;
                     } else {
                         deltas.push(delta.clone());
                     }

@@ -85,6 +85,14 @@ fn metadata(snapshot: &TimelineSnapshot, view: View) -> Value {
             "valuation": r.valuation,
             "execution_model": r.execution_model,
             "execution_window_secs": r.execution_window_secs,
+            "strategies": r.strategies.iter().map(|row| json!({
+                "source_id": row.source_id,
+                "binding_name": row.binding_name,
+                "twap_minutes": row.twap_minutes,
+                "actual_points": [],
+                "actual_unavailable_reason": row.actual_unavailable_reason,
+                "points": [],
+            })).collect::<Vec<_>>(),
             "price_basis": r.price_basis,
             "fee_basis": r.fee_basis,
             "available_from_us": r.available_from_us,
@@ -268,9 +276,18 @@ impl Encoder {
     }
 
     fn reference(&mut self, index: usize, points: &[crate::theoretical_nav::TheoreticalNavPoint]) {
+        self.theory_curve(CurveKind::Theoretical, index.to_string(), points);
+    }
+
+    fn theory_curve(
+        &mut self,
+        kind: CurveKind,
+        key: String,
+        points: &[crate::theoretical_nav::TheoreticalNavPoint],
+    ) {
         self.curve(
-            CurveKind::Theoretical,
-            index.to_string(),
+            kind,
+            key,
             points.iter().map(|p| p.ts_us).collect(),
             vec![
                 (
@@ -362,6 +379,20 @@ pub(super) fn encode(snapshot: &TimelineSnapshot, view: View) -> Result<Vec<u8>>
     }
     for (index, reference) in snapshot.theoretical.iter().enumerate() {
         encoder.reference(index, &reference.points);
+        for (row, strategy) in reference.strategies.iter().enumerate() {
+            encoder.theory_curve(
+                CurveKind::TheoreticalStrategy,
+                format!("{index}/{row}"),
+                &strategy.points,
+            );
+            if !strategy.actual_points.is_empty() {
+                encoder.theory_curve(
+                    CurveKind::StrategyActual,
+                    format!("{index}/{row}"),
+                    &strategy.actual_points,
+                );
+            }
+        }
     }
     let mut bytes = Vec::with_capacity(encoder.message.encoded_len());
     encoder
@@ -445,11 +476,180 @@ mod tests {
                 sampled: false,
                 cta_summary: Default::default(),
                 aligned_cta_summaries: BTreeMap::new(),
+                aligned_strategy_summaries: BTreeMap::new(),
             },
             theoretical: vec![Default::default()],
             execution_slippage: vec![Default::default()],
             funding: Default::default(),
             estimated_funding: Default::default(),
+        }
+    }
+
+    #[test]
+    fn strategy_reference_shares_the_account_axis_without_json_point_arrays() {
+        use crate::theoretical_nav::{StrategyNav, TheoreticalNavPoint};
+        let mut snapshot = snapshot();
+        let row = &mut snapshot.theoretical[0];
+        row.points = vec![
+            TheoreticalNavPoint {
+                ts_us: 10,
+                ..Default::default()
+            },
+            TheoreticalNavPoint {
+                ts_us: 11,
+                nav_change_before_fee_quote: 3.,
+                estimated_trading_fee_quote: -0.125,
+                nav_change_after_fee_quote: 3.125,
+            },
+        ];
+        row.strategies.push(StrategyNav {
+            source_id: "s".into(),
+            binding_name: "alpha".into(),
+            twap_minutes: [5, 60].into(),
+            points: row.points.clone(),
+            actual_points: row.points.clone(),
+            ..Default::default()
+        });
+        let meta = metadata(&snapshot, View::Theoretical);
+        assert_eq!(meta["theoretical"][0]["strategies"][0]["points"], json!([]));
+        assert_eq!(
+            meta["theoretical"][0]["strategies"][0]["twap_minutes"],
+            json!([5, 60])
+        );
+        let msg =
+            Timeline::decode(encode(&snapshot, View::Theoretical).unwrap().as_slice()).unwrap();
+        assert_eq!(msg.axes.len(), 1);
+        assert_eq!(msg.curves.len(), 3);
+        assert_eq!(msg.curves[2].kind, CurveKind::StrategyActual as i32);
+        assert_eq!(msg.curves[2].key, "0/0");
+        assert_eq!(msg.curves[1].kind, CurveKind::TheoreticalStrategy as i32);
+        assert_eq!(msg.curves[1].key, "0/0");
+        assert_eq!(msg.curves[1].columns, msg.curves[0].columns);
+    }
+
+    #[test]
+    fn comparison_uses_exact_unsampled_cut_and_source_binding() {
+        use super::super::strategy_comparison::attach;
+        use crate::theoretical_nav::StrategyNav;
+        let mut report = snapshot().report;
+        report.valuation = crate::nav::minute_marks::VALUATION;
+        let start = report.start_ts_us;
+        let end = start + 1;
+        let value = NavTotals {
+            nav_change_before_fee_quote: 7.0,
+            estimated_trading_fee_quote: -0.25,
+            nav_change_after_fee_quote: 7.25,
+            ..Default::default()
+        };
+        report
+            .aligned_strategy_summaries
+            .insert(end, BTreeMap::from([("alpha".into(), value)]));
+        let make = |source: &str, binding: &str| StrategyNav {
+            source_id: source.into(),
+            binding_name: binding.into(),
+            ..Default::default()
+        };
+        let mut rows = [
+            make("account", "alpha"),
+            make("other", "alpha"),
+            make("account", "missing"),
+        ];
+        attach(&mut rows, &report, start, end);
+        assert_eq!(rows[0].actual_points.len(), 2);
+        let last = rows[0].actual_points.last().unwrap();
+        assert_eq!(
+            (
+                last.ts_us,
+                last.nav_change_after_fee_quote,
+                last.estimated_trading_fee_quote
+            ),
+            (end, 7.25, -0.25)
+        );
+        assert!(rows[1].actual_points.is_empty());
+        assert!(rows[2].actual_points.is_empty() && rows[2].actual_unavailable_reason.is_some());
+        report.aligned_strategy_summaries.clear();
+        attach(&mut rows, &report, start, end);
+        assert!(rows[0].actual_points.is_empty() && rows[0].actual_unavailable_reason.is_some());
+    }
+
+    #[test]
+    #[ignore = "timed factual projection and browser encoding"]
+    fn benchmark_strategy_comparison() {
+        use super::super::strategy_comparison::attach;
+        use crate::theoretical_nav::{StrategyNav, TheoreticalNavPoint};
+        use std::time::Instant;
+        let mut snapshot = snapshot();
+        let report = &mut snapshot.report;
+        report.valuation = crate::nav::minute_marks::VALUATION;
+        let start = report.start_ts_us;
+        let end = start + 799 * 60_000_000;
+        report.end_ts_us = end;
+        let mut sample = report.strategy_points.remove(0);
+        sample.points = (0..800)
+            .map(|i| NavTimelinePoint {
+                ts_us: start + i * 60_000_000,
+                totals: NavTotals {
+                    nav_change_before_fee_quote: i as f64,
+                    estimated_trading_fee_quote: i as f64 * 0.01,
+                    nav_change_after_fee_quote: i as f64 * 0.99,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .collect();
+        sample.summary = sample.points.last().unwrap().totals;
+        for i in 0..100 {
+            let name = format!("strategy-{i}");
+            report
+                .strategy_points
+                .push(crate::nav::StrategyNavTimeline {
+                    strategy: name.clone(),
+                    ..sample.clone()
+                });
+            snapshot.theoretical[0].strategies.push(StrategyNav {
+                source_id: "account".into(),
+                binding_name: name,
+                twap_minutes: [60].into(),
+                points: sample
+                    .points
+                    .iter()
+                    .map(|p| TheoreticalNavPoint {
+                        ts_us: p.ts_us,
+                        nav_change_before_fee_quote: p.totals.nav_change_before_fee_quote,
+                        nav_change_after_fee_quote: p.totals.nav_change_after_fee_quote,
+                        estimated_trading_fee_quote: p.totals.estimated_trading_fee_quote,
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+        }
+        for i in 0..21 {
+            let rows = &mut snapshot.theoretical[0].strategies;
+            for row in rows.iter_mut() {
+                row.actual_points = Vec::new();
+            }
+            let t = Instant::now();
+            let base = encode(&snapshot, View::Theoretical).unwrap();
+            let base_us = t.elapsed().as_micros();
+            let t = Instant::now();
+            attach(
+                &mut snapshot.theoretical[0].strategies,
+                &snapshot.report,
+                start,
+                end,
+            );
+            let joined = t.elapsed().as_micros();
+            let t = Instant::now();
+            let paired = encode(&snapshot, View::Theoretical).unwrap();
+            let paired_us = t.elapsed().as_micros();
+            assert_eq!(
+                snapshot.theoretical[0].strategies[99].actual_points.len(),
+                800
+            );
+            eprintln!(
+                "iteration={i} base_us={base_us} join_us={joined} paired_us={paired_us} extra_bytes={}",
+                paired.len() - base.len()
+            );
         }
     }
 
