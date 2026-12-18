@@ -83,3 +83,14 @@ export function initialTargetProgress(status?: { ready: boolean; loading: boolea
 export function retryNavGateway(status: number, retries: number) {
   return (status === 502 || status === 504) && retries < 3
 }
+
+// An early warmup can finish long after the snapshot it started from.
+// Never move an open aggregate query back to an older cached cutoff.
+export function usableDayEnd(end: number | null | undefined, aggregate: boolean, now: number, requested?: number | null) {
+  if (!aggregate || end == null) return end
+  return end >= Math.max(now - 5 * 60_000, requested ?? 0) ? end : undefined
+}
+
+export function splitDayQuery(aggregate: boolean, day: boolean, allSymbols: boolean, fromCache: boolean) {
+  return aggregate && day && allSymbols && !fromCache
+}

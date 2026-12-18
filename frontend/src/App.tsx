@@ -1,5 +1,5 @@
 import { TheoryMode } from './components/TheoryMode'
-import { initialTargetProgress, retryNavGateway, overlayRetryMs, overlayWindow, strategyTheoryKey, strategyTwapWindows, withTheoryMode } from './lib/navComparison'
+import { initialTargetProgress, retryNavGateway, splitDayQuery, usableDayEnd, overlayRetryMs, overlayWindow, strategyTheoryKey, strategyTwapWindows, withTheoryMode } from './lib/navComparison'
 import { ExecVizPage } from './pages/ExecVizPage'
 import { theoreticalExecutionLabel } from './lib/theoreticalExecution'
 import { accountFeeSummary } from './format'
@@ -222,8 +222,10 @@ function defaultPnlMode(dashboard: DashboardSnapshot, sourceId: string): PnlMode
 }
 
 function recentDayEndMs(dashboard: DashboardSnapshot, sourceId: string, mode: PnlMode) {
-  const windows = dashboard.accounts?.find(account => account.source_id === sourceId)?.recent_day
-  return mode === 'account' ? windows?.account_end_ms : windows?.strategy_end_ms
+  const account = dashboard.accounts?.find(row => row.source_id === sourceId)
+  const windows = account?.recent_day
+  const end = mode === 'account' ? windows?.account_end_ms : windows?.strategy_end_ms
+  return usableDayEnd(end, account?.strategy_twap_enabled === true, serverClock.now())
 }
 
 export default function App() {
@@ -306,9 +308,10 @@ function NavPage() {
   )
   const scopeAccount = dashboard?.accounts?.find(account => account.source_id === scope)
   const theoryMode = scopeAccount?.strategy_twap_enabled
+  const cacheEnd = pnlMode === 'account' ? scopeAccount?.recent_day?.account_end_ms : scopeAccount?.recent_day?.strategy_end_ms
   const cachedDay = activeRange === '1D' && selectedSymbols === null
     && scopeAccount?.recent_day != null
-    && (theoryMode == null || (dashboard != null && recentDayEndMs(dashboard, scope, pnlMode) != null))
+    && (theoryMode == null || usableDayEnd(cacheEnd, theoryMode, serverClock.now(), endMs) != null)
   const native = dashboard?.report.valuation.startsWith('native_') === true || isNativeFuturesVenue(selectedSource?.configured_venue)
   const currency = quoteUnit(native)
   const feeMode = native ? 'after' : feePreference
@@ -442,6 +445,7 @@ function NavPage() {
     let factual: TimelineSnapshot | null = null
     let overlay: TimelineOverlay | null = null
     let overlayStarted = false
+    let overlayFailure: { loading: boolean } | null = null
     let usedDayCache = cachedDay
     let gatewayRetries = 0
     let overlayRetries = 0
@@ -449,6 +453,16 @@ function NavPage() {
     let fundingRetry: number | undefined
     const publish = () => {
       if (!factual || controller.signal.aborted) return
+      if (overlayFailure) {
+        const { loading } = overlayFailure
+        setTimeline({
+          ...factual,
+          theoretical: factual.theoretical.map(reference => ({
+            ...reference, loading, unavailable_reason: loading ? '理论净值仍在加载，10 秒后自动重试' : '理论分析暂不可用，请稍后重试',
+          })),
+        })
+        return
+      }
       setTimeline(overlay ? {
         ...factual, theoretical: overlay.theoretical, execution_slippage: overlay.execution_slippage,
         generation_duration_ms: factual.generation_duration_ms + overlay.generation_duration_ms,
@@ -469,6 +483,7 @@ function NavPage() {
         const next = await getTimelineOverlay({ ...request, ...overlayWindow(usedDayCache, factual?.report) }, pnlMode === 'account')
         if (controller.signal.aborted || adjustRange(next.theoretical)) return
         overlayRetries = 0
+        overlayFailure = null
         overlay = next
         publish()
         const delay = overlayRetryMs(next.theoretical)
@@ -478,30 +493,29 @@ function NavPage() {
         const gateway = theoryMode === true && reason instanceof ApiError && retryNavGateway(reason.status, overlayRetries)
         if (gateway) overlayRetries++
         const loading = gateway || (reason instanceof ApiError && (reason.historyLoading || reason.navPricing?.loading === true))
-        if (factual) {
-          overlay = {
-            generated_at_us: factual.generated_at_us, generation_duration_ms: 0,
-            theoretical: factual.theoretical.map(reference => ({
-              ...reference, loading, unavailable_reason: loading ? '理论净值仍在加载，10 秒后自动重试' : '理论分析暂不可用，请稍后重试',
-            })),
-            execution_slippage: factual.execution_slippage,
-          }
-          publish()
-        }
+        // The overlay can fail before the factual response arrives.
+        overlayFailure = { loading }
+        publish()
         if (loading) retryTimer = window.setTimeout(() => void loadOverlay(), 10_000)
       }
     }
     const load = async () => {
       try {
-        const paired = pairedWindow && (!factual || native)
-        if (!factual && !cachedDay && theoryMode === true && activeRange === '1D' && selectedSymbols === null) {
+        if (!factual && !overlayStarted && !cachedDay && theoryMode === true && activeRange === '1D' && selectedSymbols === null) {
           const status = await getKlineCacheStatus(controller.signal).catch(() => null)
           if (controller.signal.aborted) return
           const progress = initialTargetProgress(status?.target_history)
           setQueueNotice(progress ?? '正在加载账户净值，完成后自动显示')
           usedDayCache = progress !== null
         }
-        const next = await loadTimeline({ ...request, recentDay: usedDayCache, includeTheoretical: paired })
+        const split = splitDayQuery(theoryMode === true, activeRange === '1D', selectedSymbols === null, usedDayCache)
+        const paired = !split && pairedWindow && (!factual || native)
+        const pending = loadTimeline({ ...request, recentDay: usedDayCache, includeTheoretical: paired })
+        if (split && !overlayStarted) {
+          overlayStarted = true
+          void loadOverlay()
+        }
+        const next = await pending
         if (controller.signal.aborted || adjustRange(next.theoretical)) return
         setQueueNotice(null)
         gatewayRetries = 0
@@ -716,8 +730,10 @@ function NavPage() {
   ) {
     if (!dashboard) return
     const parsedEnd = fromDatetimeLocal(endInput)
+    const aggregateDay = key === '1D' && selectedSymbols === null
+      && dashboard.accounts?.find(row => row.source_id === nextScope)?.strategy_twap_enabled === true
     const nextEnd = (key === '1D' && selectedSymbols === null ? recentDayEndMs(dashboard, nextScope, mode) : undefined)
-      ?? endOverride ?? (Number.isFinite(parsedEnd) ? parsedEnd : serverClock.now())
+      ?? endOverride ?? (aggregateDay || !Number.isFinite(parsedEnd) ? serverClock.now() : parsedEnd)
     const earliest = scopeStartMs(dashboard, nextScope, nextEnd, mode)
     const days = rangeOptions.find((option) => option.key === key)?.days ?? null
     const requestedStart =

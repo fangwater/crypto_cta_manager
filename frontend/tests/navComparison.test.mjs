@@ -96,3 +96,19 @@ test('only cold target indexing uses the prioritized 1D cache while waiting', as
   assert.equal(retryNavGateway(502, 3), false)
   assert.equal(retryNavGateway(403, 0), false)
 })
+
+test('a late aggregate cache cannot rewind the requested day or replace it with a cold snapshot', async () => {
+  const { usableDayEnd, splitDayQuery } = await import('../src/lib/navComparison.ts')
+  const now = at(18, 41) / 1000
+  const old = at(18, 2) / 1000
+  const fresh = at(18, 39) / 1000
+  assert.equal(usableDayEnd(old, true, now), undefined)
+  assert.equal(usableDayEnd(fresh, true, now, now), undefined)
+  assert.equal(usableDayEnd(fresh, true, now, old), fresh)
+  assert.equal(usableDayEnd(old, false, now), old)
+  assert.equal(splitDayQuery(true, true, true, false), true)
+  assert.equal(splitDayQuery(true, true, true, true), false)
+  assert.equal(splitDayQuery(true, true, false, false), false)
+  assert.equal(splitDayQuery(false, true, true, false), false)
+  assert.equal(splitDayQuery(true, false, true, false), false)
+})
