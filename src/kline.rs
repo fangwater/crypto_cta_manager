@@ -67,6 +67,9 @@ struct MinuteCache {
     cutoff: i64,
     candles: HotCandles,
     prices: BTreeMap<(i64, ExecutionModel), Arc<PricedWindow>>,
+    // Per market and opening minute, keep only the latest priced prefix.
+    // Quantity, source, fees and the configured participation fraction never enter it.
+    provisional: BTreeMap<i64, Arc<PricedWindow>>,
     longest_window: i64,
 }
 
@@ -88,6 +91,9 @@ impl MinuteCache {
             for key in affected {
                 self.prices.remove(&key);
             }
+            self.provisional.retain(|&open, window| {
+                ts < open || ts >= open + window.minutes() as i64 * MINUTE_US
+            });
         }
     }
     fn prune(&mut self, cutoff: i64) {
@@ -96,6 +102,13 @@ impl MinuteCache {
         }
         self.cutoff = cutoff;
         self.candles.prune_before(cutoff);
+        while self
+            .provisional
+            .first_key_value()
+            .is_some_and(|(&ts, _)| ts < cutoff)
+        {
+            self.provisional.pop_first();
+        }
         while self
             .prices
             .first_key_value()
@@ -730,7 +743,21 @@ impl KlineStore {
         let cache = self.minute_cache(symbol);
         let mut cache = cache.lock().unwrap();
         cache.prune(self.memory_cutoff(now));
-        if let Some(priced) = cache.prices.get(&(open, model)).cloned() {
+        if let Some(priced) = cache
+            .prices
+            .get(&(open, model))
+            .or_else(|| {
+                if model != configured {
+                    cache
+                        .provisional
+                        .get(&open)
+                        .filter(|p| p.minutes() == count)
+                } else {
+                    None
+                }
+            })
+            .cloned()
+        {
             self.inner.status.lock().unwrap().pricing_cache_hits += 1;
             return Ok(Some(priced));
         }
@@ -762,6 +789,21 @@ impl KlineStore {
         if model == configured && open >= cache.cutoff {
             cache.longest_window = cache.longest_window.max(count as i64 * MINUTE_US);
             cache.prices.insert((open, model), priced.clone());
+            if matches!(model, ExecutionModel::StrategyTwap(_))
+                && cache
+                    .provisional
+                    .get(&open)
+                    .is_some_and(|p| p.minutes() <= count)
+            {
+                cache.provisional.remove(&open);
+            }
+        } else if model != configured && open >= cache.cutoff && count <= 60 {
+            // A gap above returns early. Only a fully priced, closed prefix can
+            // be shared by another account. Bound memory even under clock skew.
+            cache.provisional.insert(open, priced.clone());
+            while cache.provisional.len() > 64 {
+                cache.provisional.pop_first();
+            }
         }
         Ok(Some(priced))
     }
@@ -2152,6 +2194,65 @@ mod tests {
                 .prices
                 .contains_key(&(rows[5].open_ts_us, ExecutionModel::Twap5m))
         );
+    }
+
+    #[test]
+    fn strategy_twap_shares_only_matching_priced_prefixes_and_invalidates_corrections() {
+        let dir = TempDir::new().unwrap();
+        let store =
+            KlineStore::from_db(ManagerDb::open(dir.path()).unwrap(), Default::default()).unwrap();
+        let start = first_complete_open(now_us() - DAY_US);
+        let symbol = "BTCUSDT";
+        let bars: Vec<_> = (0..60).map(|i| candle(start + i * MINUTE_US)).collect();
+        store
+            .save_page(symbol, start, start + 60 * MINUTE_US, &bars)
+            .unwrap();
+        let price = |n, k| {
+            store
+                .window_or_prefix(
+                    symbol,
+                    start,
+                    ExecutionModel::StrategyTwap(n),
+                    start + k * MINUTE_US,
+                    true,
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let first = price(60, 58);
+        assert!(Arc::ptr_eq(&first, &price(60, 58)));
+        assert!(Arc::ptr_eq(&first, &price(90, 58)));
+        let next = price(60, 59);
+        assert_eq!(next.minutes(), 59);
+        assert!(!Arc::ptr_eq(&first, &next));
+        assert_eq!(
+            store.minute_cache(symbol).lock().unwrap().provisional.len(),
+            1
+        );
+        let mut correction = bars[58];
+        correction.quote_volume += 1.;
+        store
+            .save_page(
+                symbol,
+                correction.open_ts_us,
+                correction.end_ts_us(),
+                &[correction],
+            )
+            .unwrap();
+        let fixed = price(60, 59);
+        assert_ne!(next.price(58), fixed.price(58));
+        assert!(Arc::ptr_eq(&fixed, &price(60, 59)));
+        let full = price(60, 60);
+        assert_eq!(full.minutes(), 60);
+        assert!(
+            store
+                .minute_cache(symbol)
+                .lock()
+                .unwrap()
+                .provisional
+                .is_empty()
+        );
+        assert_eq!(price(60, 59).minutes(), 59);
     }
 
     #[test]

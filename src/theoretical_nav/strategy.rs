@@ -389,7 +389,7 @@ mod tests {
         }
         let targets = TheoreticalTargetCache::new(Arc::new(config), archive);
         let ids = [source.clone()];
-        let query = |duration, offset, end, as_of| {
+        let plan_for = |duration| {
             let orders = [
                 OrderStrategy {
                     strategy_name: "5min_batch".into(),
@@ -406,12 +406,14 @@ mod tests {
                     updated_at_us: start,
                 },
             ];
-            let plan =
-                StrategyWindows::resolve(&ids, &BTreeMap::new(), &bindings, &orders, |name| {
-                    positions.get(name)
-                })
-                .unwrap()
-                .apply(BTreeMap::from([(source.clone(), ExecutionModel::Twap5m)]));
+            StrategyWindows::resolve(&ids, &BTreeMap::new(), &bindings, &orders, |name| {
+                positions.get(name)
+            })
+            .unwrap()
+            .apply(BTreeMap::from([(source.clone(), ExecutionModel::Twap5m)]))
+        };
+        let query_with = |duration, offset, end, as_of, policy| {
+            let plan = plan_for(duration);
             load_timeline_with_models(
                 BTreeMap::new(),
                 &targets,
@@ -422,10 +424,73 @@ mod tests {
                 100,
                 plan,
                 start + as_of * MINUTE_US,
-                TimelineWait::Initial,
+                policy,
             )
         };
+        let query = |duration, offset, end, as_of| {
+            query_with(duration, offset, end, as_of, TimelineWait::Initial)
+        };
         let full = query(60, 0, 60, 120).await.unwrap();
+        // Refresh an in-window append and compute an uncached curve while a
+        // long factual replay owns the normal permit. Compare against a fresh
+        // unbounded calculation using the same archives, marks and templates.
+        let history = crate::nav::daily::replay_lock_async().await;
+        let mut changed = positions["a"].clone();
+        changed.updated_at_us = start + 101 * MINUTE_US;
+        changed.targets.get_mut("BTCUSDT").unwrap().qty = 31.;
+        let mut account = published_account(&source, "a", 2.);
+        account.theoretical_fee_rate = Some(0.001);
+        targets
+            .archive
+            .append(changed.updated_at_us, &changed, vec![], vec![account])
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let recent = tokio::time::timeout_at(
+            deadline,
+            query_with(60, 0, 105, 170, TimelineWait::QueuedUntil(deadline)),
+        )
+        .await
+        .expect("1D aggregate must not wait on the historical replay")
+        .unwrap();
+        assert!(
+            !recent.loading && !recent.points.is_empty(),
+            "{:?}",
+            recent.unavailable_reason
+        );
+        assert_eq!(
+            targets.state.lock().unwrap().cursor.unwrap().0,
+            changed.updated_at_us
+        );
+        // A large TWAP still needs the normal budget.
+        let queued = query_with(
+            61,
+            0,
+            105,
+            170,
+            TimelineWait::QueuedUntil(tokio::time::Instant::now()),
+        )
+        .await
+        .unwrap();
+        assert!(queued.loading && queued.points.is_empty());
+        drop(history);
+        let checked = TheoreticalTargetCache::new(targets.config.clone(), targets.archive.clone());
+        let plan = plan_for(60);
+        let expected = load_timeline_with_models(
+            BTreeMap::new(),
+            &checked,
+            &store,
+            start,
+            start + 105 * MINUTE_US,
+            &ids,
+            100,
+            plan,
+            start + 170 * MINUTE_US,
+            TimelineWait::Initial,
+        )
+        .await
+        .unwrap();
+        assert_eq!(recent.points, expected.points);
+        assert_eq!(recent.strategies, expected.strategies);
         assert_eq!(full.strategies.len(), 2, "{:?}", full.unavailable_reason);
         assert_eq!(full.execution_window_secs, 3600);
         assert_eq!(full.strategies[0].twap_minutes, BTreeSet::from([60]));

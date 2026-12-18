@@ -310,6 +310,7 @@ struct TargetCacheState {
     delta_terms: BTreeSet<Arc<DeltaTerms>>,
     deltas: VecDeque<IndexedDelta>,
     tail_deltas: VecDeque<IndexedDelta>,
+    tail_messages: u64,
     delta_base: usize,
     markets: BTreeMap<MarketKey, MarketDeltaIndex>,
     tail_markets: BTreeMap<MarketKey, MarketDeltaIndex>,
@@ -471,7 +472,6 @@ impl TheoreticalTargetCache {
         }
         let cache = self.clone();
         tokio::task::spawn_blocking(move || {
-            let _replay = crate::nav::daily::replay_lock();
             let result = cache.refresh_blocking();
             *cache.error.lock().unwrap() = result.err().map(|error| error.to_string());
             cache.loading.store(false, Ordering::Release);
@@ -479,6 +479,21 @@ impl TheoreticalTargetCache {
         });
     }
     fn refresh_blocking(&self) -> Result<()> {
+        if self.ready.load(Ordering::Acquire)
+            && !self.config.dashboard.strategy_twap_sources.is_empty()
+            && self.error.lock().unwrap().is_none()
+        {
+            let _permit = futures_executor::block_on(crate::nav::daily::day_theory_lock_async());
+            if self.refresh_index(true)? {
+                return Ok(());
+            }
+        }
+        // Release the short-query permit and all index locks before waiting.
+        let _permit = crate::nav::daily::replay_lock();
+        self.refresh_index(false).map(|_| ())
+    }
+
+    fn refresh_index(&self, small_only: bool) -> Result<bool> {
         let started = std::time::Instant::now();
         let initial = !self.ready.load(Ordering::Acquire);
         let processed_before = self.processed_messages.load(Ordering::Relaxed);
@@ -490,6 +505,20 @@ impl TheoreticalTargetCache {
         let floor = self.archive.retention_floor();
         let invalidated =
             late_invalidated || (retained && state.cursor.is_none_or(|cursor| cursor < floor));
+        // Check after taking the state and retention locks, before changing
+        // any prefix. Count the two-minute tail that must be read again.
+        if small_only
+            && (initial
+                || state.cursor.is_none()
+                || invalidated
+                || retained
+                || state
+                    .tail_messages
+                    .saturating_add(revision.saturating_sub(state.revision))
+                    > 2048)
+        {
+            return Ok(false);
+        }
         if invalidated {
             let epoch = state
                 .epoch
@@ -590,10 +619,12 @@ impl TheoreticalTargetCache {
             now_us(),
             |message| {
                 ingest_target(&self.config, &mut tail, &message)?;
+                tail.tail_messages += 1;
                 self.processed_messages.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             },
         )?;
+        state.tail_messages = tail.tail_messages;
         state.tail_deltas = tail.deltas;
         state.tail_markets = tail.markets;
         state.revision = revision;
@@ -612,7 +643,7 @@ impl TheoreticalTargetCache {
                 "rebuilt theoretical target index"
             );
         }
-        Ok(())
+        Ok(true)
     }
     #[cfg(test)]
     async fn query(
@@ -701,23 +732,20 @@ impl TheoreticalTargetCache {
         plan: NavPlan,
         policy: TimelineWait,
     ) -> Result<Option<TargetQueryInputs>> {
-        // Wait for target refresh before acquiring the budget that it also
-        // needs. Hold it from cloning deltas through pricing and replay.
-        let replay = if nav_start.is_some() {
-            let Ok(permit) =
-                tokio::time::timeout_at(policy.deadline(), crate::nav::daily::replay_lock_async())
-                    .await
-            else {
-                return Ok(None);
-            };
-            Some(permit)
-        } else {
-            None
-        };
+        let small = matches!(policy, TimelineWait::QueuedUntil(_))
+            && source_ids.len() == 1
+            && nav_start.is_some_and(|start| {
+                (0..=crate::kline::DAY_US).contains(&end.saturating_sub(start))
+            })
+            && matches!(
+                plan.models.get(&source_ids[0]),
+                Some(ExecutionModel::StrategyTwap(1..=60))
+            );
         let cache = self.clone();
         let source_ids = source_ids.to_vec();
         let strategy = strategy.map(str::to_owned);
-        tokio::task::spawn_blocking(move || {
+        let project = Arc::new(move |replay: Option<crate::nav::daily::ReplayGuard>| -> Result<Option<TargetQueryInputs>> {
+            let limited = replay.as_ref().is_some_and(|guard| guard.day_theory);
             let state = cache.state.lock().unwrap();
             if let Some(error) = cache.error.lock().unwrap().clone() {
                 bail!("target history cache: {error}");
@@ -736,6 +764,7 @@ impl TheoreticalTargetCache {
             );
             let mut carry = CarriedInventory::new();
             let mut selected = Vec::new();
+            let mut bindings = BTreeSet::new();
             for (tail, markets, values, base) in [
                 (false, &state.markets, &state.deltas, state.delta_base),
                 (true, &state.tail_markets, &state.tail_deltas, 0),
@@ -772,6 +801,16 @@ impl TheoreticalTargetCache {
                                 .min(end_index)
                         },
                     );
+                    // Check the real projected size before cloning any deltas.
+                    // A larger projection retries from scratch on the normal budget.
+                    if limited {
+                        bindings.insert(market.3.as_deref());
+                        if selected.len() + (end_index - first_index) > 65_536
+                            || (carry.len() >= 512 && !carry.contains_key(market))
+                            || bindings.len() > 64 {
+                            return Ok(None);
+                        }
+                    }
                     if nav_start.is_some() {
                         let mut key = market.clone();
                         if !matches!(plan.models[&market.0], ExecutionModel::StrategyTwap(_)) {
@@ -824,9 +863,40 @@ impl TheoreticalTargetCache {
                 revision,
                 replay,
             }))
-        })
-        .await
-        .context("theoretical target reader failed")?
+        });
+        // Transfer each permit to the blocking worker so cancellation cannot
+        // let another query start while it still owns the projection.
+        if small {
+            let Ok(permit) = tokio::time::timeout_at(
+                policy.deadline(),
+                crate::nav::daily::day_theory_lock_async(),
+            )
+            .await
+            else {
+                return Ok(None);
+            };
+            let bounded = project.clone();
+            if let Some(inputs) = tokio::task::spawn_blocking(move || bounded(Some(permit)))
+                .await
+                .context("day theory target reader failed")??
+            {
+                return Ok(Some(inputs));
+            }
+        }
+        let replay = if nav_start.is_some() {
+            let Ok(permit) =
+                tokio::time::timeout_at(policy.deadline(), crate::nav::daily::replay_lock_async())
+                    .await
+            else {
+                return Ok(None);
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        tokio::task::spawn_blocking(move || project(replay))
+            .await
+            .context("theoretical target reader failed")?
     }
 }
 
@@ -1342,9 +1412,10 @@ pub(crate) async fn load_timeline_with_models(
     let allow_prefix =
         strategy_twap && cache_curve && !matches!(policy, TimelineWait::Initial) && warm.pending;
     output = tokio::task::spawn_blocking(move || {
+        let recent = replay.as_ref().is_some_and(|permit| permit.day_theory);
         let _replay = replay;
         let compute = || {
-            crate::analysis::run(|| {
+            let work = || {
                 replay_timeline(
                     &deltas,
                     carry,
@@ -1358,7 +1429,12 @@ pub(crate) async fn load_timeline_with_models(
                     &mut output,
                 )?;
                 anyhow::Ok(output)
-            })
+            };
+            if recent {
+                crate::analysis::run_recent_nav(work)
+            } else {
+                crate::analysis::run(work)
+            }
         };
         if let Some(key) = key {
             compute_targets

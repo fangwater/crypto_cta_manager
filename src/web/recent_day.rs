@@ -40,10 +40,21 @@ struct Entry {
     end_ms: i64,
     funding_enabled: BTreeMap<String, bool>,
     windows: Result<crate::theoretical_nav::StrategyWindows, String>,
+    paired: bool,
+    pending: bool,
     payloads: [Bytes; 4],
 }
 
 impl Entry {
+    // Keep a coherent pair while a refresh is queued. A permanent error,
+    // template change or funding switch must invalidate the old result.
+    fn keep_during(&self, next: &Self) -> bool {
+        self.paired
+            && next.pending
+            && self.windows == next.windows
+            && self.funding_enabled == next.funding_enabled
+    }
+
     fn authorized(&self, state: &WebState, visible: &BTreeSet<String>) -> bool {
         self.funding_enabled.iter().all(|(id, &enabled)| {
             visible.contains(id) && state.funding.settings(id).enabled == enabled
@@ -133,7 +144,9 @@ impl Cache {
             timeline_proto::View::Symbols => 1,
             timeline_proto::View::Strategies => 2,
             timeline_proto::View::Theoretical => 3,
-            timeline_proto::View::Sectors => 4,
+            timeline_proto::View::Sectors => {
+                return Ok(bad_request("sector view requires domestic futures".into()));
+            }
         };
         Ok((
             NO_STORE,
@@ -270,6 +283,16 @@ async fn warm_account(state: &WebState, id: &str, visible: &BTreeSet<String>, fi
         .await
         {
             Ok(Ok(snapshot)) => {
+                let aggregate = snapshot.theoretical.first().filter(|row| {
+                    matches!(
+                        row.execution_model,
+                        Some(crate::theoretical_execution::ExecutionModel::StrategyTwap(
+                            _
+                        ))
+                    )
+                });
+                let pending = aggregate.is_some_and(|row| row.loading);
+                let paired = aggregate.is_some_and(|row| !row.loading && !row.points.is_empty());
                 let encoded = tokio::task::spawn_blocking(move || {
                     use timeline_proto::View::*;
                     let encode = |view| timeline_proto::encode(&snapshot, view).map(Bytes::from);
@@ -298,16 +321,19 @@ async fn warm_account(state: &WebState, id: &str, visible: &BTreeSet<String>, fi
                             .lock()
                             .unwrap()
                             .retain(|(queued, mode)| queued != id || *mode != allocation);
-                        state.recent_day.entries.write().await.insert(
-                            key,
-                            Entry {
-                                generated_at_us: dashboard.generated_at_us,
-                                end_ms,
-                                funding_enabled,
-                                windows,
-                                payloads,
-                            },
-                        );
+                        let next = Entry {
+                            generated_at_us: dashboard.generated_at_us,
+                            end_ms,
+                            funding_enabled,
+                            windows,
+                            paired,
+                            pending,
+                            payloads,
+                        };
+                        let mut entries = state.recent_day.entries.write().await;
+                        if !entries.get(&key).is_some_and(|old| old.keep_during(&next)) {
+                            entries.insert(key, next);
+                        }
                     }
                     error => tracing::warn!(
                         source_id = id,
@@ -359,6 +385,30 @@ fn start_ms(dashboard: &super::DashboardSnapshot, id: &str, end_ms: i64, allocat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_refresh_preserves_only_an_authorized_pair_with_the_same_settings() {
+        let entry = |paired, pending| Entry {
+            generated_at_us: 0,
+            end_ms: 0,
+            funding_enabled: BTreeMap::from([("source".into(), false)]),
+            windows: Ok(Default::default()),
+            paired,
+            pending,
+            payloads: Default::default(),
+        };
+        let ok = entry(true, false);
+        let mut pending = entry(false, true);
+        assert!(ok.keep_during(&pending));
+        assert!(!pending.keep_during(&pending));
+        assert!(!ok.keep_during(&entry(false, false)));
+        assert!(!ok.keep_during(&entry(true, false)));
+        pending.windows = Err("invalid".into());
+        assert!(!ok.keep_during(&pending));
+        pending.windows = ok.windows.clone();
+        pending.funding_enabled.insert("source".into(), true);
+        assert!(!ok.keep_during(&pending));
+    }
 
     #[test]
     fn requested_accounts_jump_the_queue_once_per_pass_in_the_requested_mode() {

@@ -1,5 +1,5 @@
 import { TheoryMode } from './components/TheoryMode'
-import { initialTargetProgress, retryNavGateway, splitDayQuery, usableDayEnd, overlayRetryMs, overlayWindow, strategyTheoryKey, strategyTwapWindows, withTheoryMode } from './lib/navComparison'
+import { dayQueryEndMs, pairedDayThrough, initialTargetProgress, retryNavGateway, splitDayQuery, usableDayEnd, overlayRetryMs, overlayWindow, strategyTheoryKey, strategyTwapWindows, withTheoryMode } from './lib/navComparison'
 import { ExecVizPage } from './pages/ExecVizPage'
 import { theoreticalExecutionLabel } from './lib/theoreticalExecution'
 import { accountFeeSummary } from './format'
@@ -291,6 +291,7 @@ function NavPage() {
   const [activeRange, setActiveRange] = useState<QuickRange | null>(DEFAULT_QUICK_RANGE)
   const [retainedRangeAdjusted, setRetainedRangeAdjusted] = useState(false)
   const [loading, setLoading] = useState(true)
+  const [pairPreviewUs, setPairPreviewUs] = useState<number | null>(null)
   const [queueNotice, setQueueNotice] = useState<string | null>(null)
   const [timelineLoading, setTimelineLoading] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
@@ -365,7 +366,8 @@ function NavPage() {
     initialized.current = true
     const nextMode = defaultPnlMode(dashboard, scope)
     setPnlMode(nextMode)
-    const nextEnd = recentDayEndMs(dashboard, scope, nextMode) ?? serverClock.now()
+    const nextEnd = recentDayEndMs(dashboard, scope, nextMode)
+      ?? dayQueryEndMs(serverClock.now(), dashboard.accounts?.find(row => row.source_id === scope)?.strategy_twap_enabled === true)
     const nextStart = Math.max(
       scopeStartMs(dashboard, scope, nextEnd, nextMode),
       nextEnd - DAY_MS,
@@ -419,6 +421,7 @@ function NavPage() {
   useEffect(() => {
     if (!scopeReady || startMs === null || endMs === null) return
     setQueueNotice(null)
+    setPairPreviewUs(null)
     if (selectedSymbols?.length === 0) {
       setTimelineLoading(false)
       setTimelineError(null)
@@ -442,6 +445,9 @@ function NavPage() {
       startMs, endMs, sourceIds: [scope], symbols: selectedSymbols ?? undefined,
       maxPoints: 3_500, view: timelineView, signal: controller.signal, recentDay: cachedDay,
     }
+    const aggregateDay = activeRange === '1D' && theoryMode === true && selectedSymbols === null
+    let pairThrough: number | null = null
+    let previewRequested = false
     let factual: TimelineSnapshot | null = null
     let overlay: TimelineOverlay | null = null
     let overlayStarted = false
@@ -453,6 +459,15 @@ function NavPage() {
     let fundingRetry: number | undefined
     const publish = () => {
       if (!factual || controller.signal.aborted) return
+      if (aggregateDay) {
+        const references = overlay?.theoretical ?? factual.theoretical
+        if (pairThrough != null && (overlayFailure?.loading ?? references.some(row => row.loading))) {
+          setPairPreviewUs(pairThrough)
+          return
+        }
+        pairThrough = overlayFailure ? null : pairedDayThrough(references, factual.report.end_ts_us)
+        setPairPreviewUs(null)
+      }
       if (overlayFailure) {
         const { loading } = overlayFailure
         setTimeline({
@@ -502,6 +517,21 @@ function NavPage() {
     const load = async () => {
       try {
         if (!factual && !overlayStarted && !cachedDay && theoryMode === true && activeRange === '1D' && selectedSymbols === null) {
+          // A stale cache can still paint both lines while the selected
+          // window refreshes. Keep it out of the new report and overlay.
+          if (!previewRequested && cacheEnd != null && cacheEnd < endMs) {
+            previewRequested = true
+            const cached = await loadTimeline({ ...request, recentDay: true, includeTheoretical: true }).catch(() => null)
+            if (controller.signal.aborted) return
+            if (cached && cached.report.end_ts_us <= endMs * 1000) {
+              pairThrough = pairedDayThrough(cached.theoretical, cached.report.end_ts_us)
+              if (pairThrough != null) {
+                setTimeline(cached)
+                setPairPreviewUs(pairThrough)
+                setTimelineLoading(false)
+              }
+            }
+          }
           const status = await getKlineCacheStatus(controller.signal).catch(() => null)
           if (controller.signal.aborted) return
           const progress = initialTargetProgress(status?.target_history)
@@ -542,6 +572,11 @@ function NavPage() {
         else if (native && awaitingMinutePrices(next.report)) fundingRetry = window.setTimeout(() => void load(), 60_000)
       } catch (reason) {
         if (controller.signal.aborted) return
+        if (aggregateDay && reason instanceof ApiError && (reason.status === 401 || reason.status === 403)) {
+          pairThrough = null
+          setPairPreviewUs(null)
+          setTimeline(null)
+        }
         if (theoryMode === true && reason instanceof ApiError && retryNavGateway(reason.status, gatewayRetries)) {
           gatewayRetries++
           setQueueNotice('网关暂未返回净值，10 秒后自动重试')
@@ -733,7 +768,8 @@ function NavPage() {
     const aggregateDay = key === '1D' && selectedSymbols === null
       && dashboard.accounts?.find(row => row.source_id === nextScope)?.strategy_twap_enabled === true
     const nextEnd = (key === '1D' && selectedSymbols === null ? recentDayEndMs(dashboard, nextScope, mode) : undefined)
-      ?? endOverride ?? (aggregateDay || !Number.isFinite(parsedEnd) ? serverClock.now() : parsedEnd)
+      ?? (aggregateDay ? dayQueryEndMs(endOverride ?? serverClock.now(), true)
+        : endOverride ?? (Number.isFinite(parsedEnd) ? parsedEnd : serverClock.now()))
     const earliest = scopeStartMs(dashboard, nextScope, nextEnd, mode)
     const days = rangeOptions.find((option) => option.key === key)?.days ?? null
     const requestedStart =
@@ -1136,6 +1172,11 @@ function NavPage() {
           )}
           {timeline?.report.valuation === 'quantity_fifo_window_delta' && (
             <p className="chart-notice">当前区间使用本地成交历史重建：已实现盈亏、数量和手续费按真实成交计算；浮盈及总净值按各合约最近成交价估值，不代表分钟市价。超出 K 线保留范围时，理论净值与滑点不可用。</p>
+          )}
+          {pairPreviewUs != null && timeline && (
+            <div className="chart-notice" role="status">
+              {timelineError ? '更新未完成' : '正在刷新'}，当前显示上次缓存的实际与理论净值，对比截至 {timestampUs(chartComparisonEndUs ?? pairPreviewUs)}。
+            </div>
           )}
           {strategyReference && chartMode === 'portfolio' && !noSymbolsSelected && (
             <div className="strategy-twap-summary">

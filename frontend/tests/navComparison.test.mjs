@@ -112,3 +112,24 @@ test('a late aggregate cache cannot rewind the requested day or replace it with 
   assert.equal(splitDayQuery(false, true, true, false), false)
   assert.equal(splitDayQuery(true, false, true, false), false)
 })
+
+test('a day preview requires one priced aggregate pair and cannot advance beyond the factual window', async () => {
+  const { pairedDayThrough } = await import('../src/lib/navComparison.ts')
+  const row = { execution_model: 'strategy_twap', loading: false, latest_point_ts_us: 90, points: [{ ts_us: 90 }] }
+  assert.equal(pairedDayThrough([row], 100), 90)
+  assert.equal(pairedDayThrough([row], 89), null)
+  assert.equal(pairedDayThrough([{ ...row, loading: true }], 100), null)
+  assert.equal(pairedDayThrough([{ ...row, points: [] }], 100), null)
+  assert.equal(pairedDayThrough([{ ...row, execution_model: 'twap_5m' }], 100), null)
+  assert.equal(pairedDayThrough([row, row], 100), null)
+  assert.equal(pairedDayThrough([], 100), null)
+})
+
+test('automatic aggregate 1D windows share a cutoff within a minute', async () => {
+  const { dayQueryEndMs } = await import('../src/lib/navComparison.ts')
+  const minute = 1797594600000
+  assert.equal(dayQueryEndMs(minute + 1, true), minute)
+  assert.equal(dayQueryEndMs(minute + 59999, true), minute)
+  assert.equal(dayQueryEndMs(minute + 60000, true), minute + 60000)
+  assert.equal(dayQueryEndMs(minute + 59999, false), minute + 59999)
+})

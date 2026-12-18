@@ -94,3 +94,23 @@ export function usableDayEnd(end: number | null | undefined, aggregate: boolean,
 export function splitDayQuery(aggregate: boolean, day: boolean, allSymbols: boolean, fromCache: boolean) {
   return aggregate && day && allSymbols && !fromCache
 }
+
+// A previous pair is for display only. Never splice an older theoretical
+// series onto a newer factual report, even if their sampling grids match.
+export function pairedDayThrough(references: readonly {
+  execution_model?: string | null
+  loading: boolean
+  latest_point_ts_us?: number | null
+  points: readonly Timed[]
+}[], endUs: number) {
+  const [row] = references
+  if (references.length !== 1 || row.execution_model !== 'strategy_twap' || row.loading || !row.points.length) return null
+  const through = row.latest_point_ts_us
+  return through != null && through > 0 && through <= endUs ? through : null
+}
+
+// Keep an automatic day request stable across tabs and account switches
+// between minute closes. Explicit custom ranges never use this helper.
+export function dayQueryEndMs(nowMs: number, aggregate: boolean) {
+  return aggregate ? Math.floor(nowMs / 60_000) * 60_000 : nowMs
+}

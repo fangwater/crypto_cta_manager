@@ -32,15 +32,22 @@ impl std::fmt::Display for FullHistoryRequired {
 }
 impl std::error::Error for FullHistoryRequired {}
 
-// Historical replays, cold source builds and theoretical NAV share one memory
-// budget. The guard stays in the blocking worker after HTTP cancellation.
+// Historical replays, cold builds and large theoretical queries share one
+// memory budget. A blocking worker retains its permit after HTTP cancellation.
 static REPLAY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+// At most one bounded 1D strategy projection or small target increment.
+// No full index build, retention work or historical FIFO scan can use it.
+static DAY_THEORY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 pub(crate) struct ReplayGuard {
+    pub(crate) day_theory: bool,
     _permit: tokio::sync::SemaphorePermit<'static>,
 }
 
 impl Drop for ReplayGuard {
     fn drop(&mut self) {
+        if self.day_theory {
+            return;
+        }
         // Long replays free many small allocations across glibc arenas. Return
         // those already-free pages before another replay takes the memory budget.
         // Live recent history and open FIFO lots remain allocated and untouched.
@@ -58,8 +65,19 @@ pub(crate) fn replay_lock() -> ReplayGuard {
     futures_executor::block_on(replay_lock_async())
 }
 
+pub(crate) async fn day_theory_lock_async() -> ReplayGuard {
+    ReplayGuard {
+        day_theory: true,
+        _permit: DAY_THEORY
+            .acquire()
+            .await
+            .expect("day theory semaphore is never closed"),
+    }
+}
+
 pub(crate) async fn replay_lock_async() -> ReplayGuard {
     ReplayGuard {
+        day_theory: false,
         _permit: REPLAY
             .acquire()
             .await
