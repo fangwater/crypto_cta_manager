@@ -83,3 +83,16 @@ test('theory switch invalidates only the selected account or parent and preserve
   assert.equal(updated.accounts[0].execution_sources[1].strategy_twap_enabled, true)
   assert.equal(updated.accounts[0].execution_sources[0], row)
 })
+
+test('only cold target indexing uses the prioritized 1D cache while waiting', async () => {
+  const { initialTargetProgress, retryNavGateway } = await import('../src/lib/navComparison.ts')
+  const cold = { ready: false, loading: true, processed_messages: 1324567 }
+  assert.match(initialTargetProgress(cold), /1,324,567/)
+  assert.equal(initialTargetProgress({ ...cold, ready: true }), null)
+  assert.equal(initialTargetProgress({ ...cold, loading: false }), null)
+  assert.equal(initialTargetProgress(), null)
+  assert.equal(retryNavGateway(504, 0), true)
+  assert.equal(retryNavGateway(502, 2), true)
+  assert.equal(retryNavGateway(502, 3), false)
+  assert.equal(retryNavGateway(403, 0), false)
+})

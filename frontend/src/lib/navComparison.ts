@@ -70,3 +70,16 @@ export function withTheoryMode(snapshot: DashboardSnapshot | null, id: string, e
       : update(account),
   ) }
 }
+
+// During cold indexing a new full replay can sit behind millions of signals.
+// A recentDay lookup prioritizes this account without starting another replay.
+export function initialTargetProgress(status?: { ready: boolean; loading: boolean; processed_messages: number }) {
+  if (!status?.loading || status.ready) return null
+  return Number.isSafeInteger(status.processed_messages) && status.processed_messages >= 0
+    ? `正在读取目标历史，已处理 ${status.processed_messages.toLocaleString('zh-CN')} 条，完成后自动加载`
+    : '正在读取目标历史，完成后自动加载'
+}
+
+export function retryNavGateway(status: number, retries: number) {
+  return (status === 502 || status === 504) && retries < 3
+}

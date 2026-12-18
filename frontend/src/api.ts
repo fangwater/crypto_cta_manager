@@ -339,6 +339,7 @@ export function getAcquisitionCost(query: AcquisitionCostQuery) {
 }
 
 export interface KlineCacheStatus {
+  target_history?: { ready: boolean; loading: boolean; processed_messages: number }
   enabled: boolean
   active_backfills: number
   requests: number

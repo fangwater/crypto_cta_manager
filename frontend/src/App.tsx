@@ -1,5 +1,5 @@
 import { TheoryMode } from './components/TheoryMode'
-import { overlayRetryMs, overlayWindow, strategyTheoryKey, strategyTwapWindows, withTheoryMode } from './lib/navComparison'
+import { initialTargetProgress, retryNavGateway, overlayRetryMs, overlayWindow, strategyTheoryKey, strategyTwapWindows, withTheoryMode } from './lib/navComparison'
 import { ExecVizPage } from './pages/ExecVizPage'
 import { theoreticalExecutionLabel } from './lib/theoreticalExecution'
 import { accountFeeSummary } from './format'
@@ -20,7 +20,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import './nav-dashboard.css'
 import type { TimelineQuery } from './api'
-import { ApiError, getAccountTimeline, getDashboard, getHealth, getTimeline, getTimelineOverlay } from './api'
+import { ApiError, getAccountTimeline, getDashboard, getHealth, getKlineCacheStatus, getTimeline, getTimelineOverlay } from './api'
 import { AppShell } from './components/AppShell'
 import { AnalysisMetric } from './components/AnalysisMetric'
 import { NavMonitorPage } from './pages/NavMonitorPage'
@@ -289,6 +289,7 @@ function NavPage() {
   const [activeRange, setActiveRange] = useState<QuickRange | null>(DEFAULT_QUICK_RANGE)
   const [retainedRangeAdjusted, setRetainedRangeAdjusted] = useState(false)
   const [loading, setLoading] = useState(true)
+  const [queueNotice, setQueueNotice] = useState<string | null>(null)
   const [timelineLoading, setTimelineLoading] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -414,6 +415,7 @@ function NavPage() {
 
   useEffect(() => {
     if (!scopeReady || startMs === null || endMs === null) return
+    setQueueNotice(null)
     if (selectedSymbols?.length === 0) {
       setTimelineLoading(false)
       setTimelineError(null)
@@ -440,6 +442,9 @@ function NavPage() {
     let factual: TimelineSnapshot | null = null
     let overlay: TimelineOverlay | null = null
     let overlayStarted = false
+    let usedDayCache = cachedDay
+    let gatewayRetries = 0
+    let overlayRetries = 0
     const pairedWindow = (selectedSymbols === null || native) && endMs - startMs <= (native ? 31 : 30) * DAY_MS
     let fundingRetry: number | undefined
     const publish = () => {
@@ -461,15 +466,18 @@ function NavPage() {
     }
     const loadOverlay = async () => {
       try {
-        const next = await getTimelineOverlay({ ...request, ...overlayWindow(cachedDay, factual?.report) }, pnlMode === 'account')
+        const next = await getTimelineOverlay({ ...request, ...overlayWindow(usedDayCache, factual?.report) }, pnlMode === 'account')
         if (controller.signal.aborted || adjustRange(next.theoretical)) return
+        overlayRetries = 0
         overlay = next
         publish()
         const delay = overlayRetryMs(next.theoretical)
         if (delay !== null) retryTimer = window.setTimeout(() => void loadOverlay(), delay)
       } catch (reason) {
         if (controller.signal.aborted) return
-        const loading = reason instanceof ApiError && (reason.historyLoading || reason.navPricing?.loading === true)
+        const gateway = theoryMode === true && reason instanceof ApiError && retryNavGateway(reason.status, overlayRetries)
+        if (gateway) overlayRetries++
+        const loading = gateway || (reason instanceof ApiError && (reason.historyLoading || reason.navPricing?.loading === true))
         if (factual) {
           overlay = {
             generated_at_us: factual.generated_at_us, generation_duration_ms: 0,
@@ -486,8 +494,17 @@ function NavPage() {
     const load = async () => {
       try {
         const paired = pairedWindow && (!factual || native)
-        const next = await loadTimeline({ ...request, includeTheoretical: paired })
+        if (!factual && !cachedDay && theoryMode === true && activeRange === '1D' && selectedSymbols === null) {
+          const status = await getKlineCacheStatus(controller.signal).catch(() => null)
+          if (controller.signal.aborted) return
+          const progress = initialTargetProgress(status?.target_history)
+          setQueueNotice(progress ?? '正在加载账户净值，完成后自动显示')
+          usedDayCache = progress !== null
+        }
+        const next = await loadTimeline({ ...request, recentDay: usedDayCache, includeTheoretical: paired })
         if (controller.signal.aborted || adjustRange(next.theoretical)) return
+        setQueueNotice(null)
+        gatewayRetries = 0
         factual = next
         if (paired) {
           overlay = {
@@ -507,16 +524,23 @@ function NavPage() {
           if (paired) retryTimer = window.setTimeout(() => void loadOverlay(), delay)
           else void loadOverlay()
         }
-        if (!cachedDay && next.estimated_funding?.loading) fundingRetry = window.setTimeout(() => void load(), 10_000)
+        if (!usedDayCache && next.estimated_funding?.loading) fundingRetry = window.setTimeout(() => void load(), 10_000)
         else if (native && awaitingMinutePrices(next.report)) fundingRetry = window.setTimeout(() => void load(), 60_000)
       } catch (reason) {
         if (controller.signal.aborted) return
+        if (theoryMode === true && reason instanceof ApiError && retryNavGateway(reason.status, gatewayRetries)) {
+          gatewayRetries++
+          setQueueNotice('网关暂未返回净值，10 秒后自动重试')
+          fundingRetry = window.setTimeout(() => void load(), 10_000)
+          return
+        }
         if (reason instanceof ApiError && reason.historyLoading) {
           setNavHistoryLoading(true)
           setTimelineError(null)
           fundingRetry = window.setTimeout(() => void load(), 10_000)
           return
         }
+        setQueueNotice(null)
         if (reason instanceof ApiError && reason.navPricing) {
           setNavPricingLoading(reason.navPricing.loading)
           const nextStart = native && reason.navPricing.loading ? startMs : retainedQuickRangeStartMs(activeRange, startMs, endMs,
@@ -1165,13 +1189,13 @@ function NavPage() {
                 noStrategiesSelected && (
                   <div className="chart-empty">当前未选择策略</div>
                 )}
-              {!timeline && !timelineLoading && !navPricingLoading && !navHistoryLoading && (!cachedDay || timelineError) && (
+              {!timeline && !timelineLoading && !queueNotice && !navPricingLoading && !navHistoryLoading && (!cachedDay || timelineError) && (
                 <div className="chart-empty">暂无净值时间线</div>
               )}
-              {(timelineLoading || ((navPricingLoading || navHistoryLoading || (cachedDay && !timelineError)) && !timeline)) && (
+              {(timelineLoading || ((queueNotice || navPricingLoading || navHistoryLoading || (cachedDay && !timelineError)) && !timeline)) && (
                 <div className="chart-loading">
                   <LoaderCircle size={20} />
-                  <span>{cachedDay ? '加载 1D 缓存' : navHistoryLoading ? '加载净值历史' : navPricingLoading ? '补齐分钟估值价' : '计算中'}</span>
+                  <span role="status">{queueNotice ?? (cachedDay ? '加载 1D 缓存' : navHistoryLoading ? '加载净值历史' : navPricingLoading ? '补齐分钟估值价' : '计算中')}</span>
                 </div>
               )}
             </div>
@@ -1348,11 +1372,11 @@ function NavPage() {
                 />
               )}
               {noSymbolsSelected && <div className="chart-empty">当前未选择合约</div>}
-              {!timeline && !timelineLoading && <div className="chart-empty">暂无仓位时间线</div>}
-              {timelineLoading && (
+              {!timeline && !timelineLoading && !queueNotice && <div className="chart-empty">暂无仓位时间线</div>}
+              {(timelineLoading || (queueNotice && !timeline)) && (
                 <div className="chart-loading">
                   <LoaderCircle size={20} />
-                  <span>计算中</span>
+                  <span>{queueNotice ?? '计算中'}</span>
                 </div>
               )}
             </div>
