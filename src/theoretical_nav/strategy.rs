@@ -422,7 +422,7 @@ mod tests {
                 100,
                 plan,
                 start + as_of * MINUTE_US,
-                true,
+                TimelineWait::Initial,
             )
         };
         let full = query(60, 0, 60, 120).await.unwrap();

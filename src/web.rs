@@ -2430,6 +2430,10 @@ async fn rebuild_timeline_snapshot_projected(
             Some(Ok(models)) => {
                 let mut references = Vec::with_capacity(models.len());
                 for comparison in models {
+                    let policy = crate::theoretical_nav::TimelineWait::browser(
+                        overlay_projection || query.recent_day,
+                        &comparison.models,
+                    );
                     references.push(
                         crate::theoretical_nav::load_timeline_with_models(
                             theoretical_fees.as_ref().clone(),
@@ -2441,7 +2445,7 @@ async fn rebuild_timeline_snapshot_projected(
                             theory_max_points,
                             comparison,
                             as_of,
-                            false,
+                            policy,
                         )
                         .await
                         .unwrap_or_else(theoretical_timeline_error),

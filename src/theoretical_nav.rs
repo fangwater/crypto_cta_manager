@@ -15,6 +15,36 @@ use std::sync::{Arc, Mutex};
 
 const ZERO_EPSILON: f64 = 1e-12;
 
+#[derive(Clone, Copy)]
+pub(crate) enum TimelineWait {
+    Initial,
+    Browser,
+    // A separate theory request or the single 1D worker can keep its queue
+    // position without delaying a browser's combined factual response.
+    QueuedUntil(tokio::time::Instant),
+}
+
+impl TimelineWait {
+    pub(crate) fn browser(separate_theory: bool, models: &ExecutionModels) -> Self {
+        if separate_theory
+            && models
+                .values()
+                .any(|m| matches!(m, ExecutionModel::StrategyTwap(_)))
+        {
+            Self::QueuedUntil(tokio::time::Instant::now() + std::time::Duration::from_secs(60))
+        } else {
+            Self::Browser
+        }
+    }
+
+    fn deadline(self) -> tokio::time::Instant {
+        match self {
+            Self::QueuedUntil(deadline) => deadline,
+            _ => tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+        }
+    }
+}
+
 mod close_marks;
 mod inventory;
 mod minute_sweep;
@@ -599,9 +629,9 @@ impl TheoreticalTargetCache {
             .map(|inputs| inputs.deltas))
     }
 
-    async fn ready_for_query(self: &Arc<Self>, wait_for_initial: bool) -> Result<bool> {
+    async fn ready_for_query(self: &Arc<Self>, policy: TimelineWait) -> Result<bool> {
         self.refresh();
-        if !wait_for_initial && !self.ready.load(Ordering::Acquire) {
+        if !matches!(policy, TimelineWait::Initial) && !self.ready.load(Ordering::Acquire) {
             // A browser timeline can publish its factual curve during the initial rebuild.
             if let Some(error) = self.error.lock().unwrap().clone() {
                 bail!("target history cache: {error}");
@@ -623,7 +653,7 @@ impl TheoreticalTargetCache {
                 changed.await;
             }
         };
-        match tokio::time::timeout(std::time::Duration::from_secs(10), wait).await {
+        match tokio::time::timeout_at(policy.deadline(), wait).await {
             Ok(result) => result?,
             Err(_) => return Ok(false),
         }
@@ -642,7 +672,7 @@ impl TheoreticalTargetCache {
         received_start: Option<i64>,
         plan: impl Into<NavPlan>,
     ) -> Result<Option<TargetQueryInputs>> {
-        if !self.ready_for_query(true).await? {
+        if !self.ready_for_query(TimelineWait::Initial).await? {
             return Ok(None);
         }
         self.ready_inputs(
@@ -653,6 +683,7 @@ impl TheoreticalTargetCache {
             nav_start,
             received_start,
             plan.into(),
+            TimelineWait::Initial,
         )
         .await
     }
@@ -668,15 +699,14 @@ impl TheoreticalTargetCache {
         nav_start: Option<i64>,
         received_start: Option<i64>,
         plan: NavPlan,
+        policy: TimelineWait,
     ) -> Result<Option<TargetQueryInputs>> {
         // Wait for target refresh before acquiring the budget that it also
         // needs. Hold it from cloning deltas through pricing and replay.
         let replay = if nav_start.is_some() {
-            let Ok(permit) = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                crate::nav::daily::replay_lock_async(),
-            )
-            .await
+            let Ok(permit) =
+                tokio::time::timeout_at(policy.deadline(), crate::nav::daily::replay_lock_async())
+                    .await
             else {
                 return Ok(None);
             };
@@ -993,7 +1023,7 @@ pub async fn load_timeline(
         max_points,
         models,
         now_us(),
-        true,
+        TimelineWait::Initial,
     )
     .await
 }
@@ -1024,7 +1054,7 @@ pub(crate) async fn load_timeline_with_models(
     max_points: usize,
     plan: impl Into<NavPlan>,
     as_of: i64,
-    wait_for_initial: bool,
+    policy: TimelineWait,
 ) -> Result<TheoreticalNavTimeline> {
     let plan = plan.into();
     let models = &plan.models;
@@ -1157,7 +1187,7 @@ pub(crate) async fn load_timeline_with_models(
         }),
         ..output.clone()
     };
-    if !targets.ready_for_query(wait_for_initial).await? {
+    if !targets.ready_for_query(policy).await? {
         return Ok(history_loading());
     }
     let cache_curve = end.saturating_sub(start) <= crate::nav::daily::MEMORY_WINDOW_US;
@@ -1198,6 +1228,7 @@ pub(crate) async fn load_timeline_with_models(
             Some(start),
             None,
             plan.clone(),
+            policy,
         )
         .await?
     else {
@@ -1291,7 +1322,8 @@ pub(crate) async fn load_timeline_with_models(
         None
     };
     let compute_targets = targets.clone();
-    let allow_prefix = strategy_twap && cache_curve && !wait_for_initial && warm.pending;
+    let allow_prefix =
+        strategy_twap && cache_curve && !matches!(policy, TimelineWait::Initial) && warm.pending;
     output = tokio::task::spawn_blocking(move || {
         let _replay = replay;
         let compute = || {
@@ -2206,14 +2238,40 @@ mod tests {
 
         let replay = crate::nav::daily::replay_lock_async().await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), cache.ready_for_query(true))
-                .await
-                .is_err()
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                cache.ready_for_query(TimelineWait::Initial)
+            )
+            .await
+            .is_err()
         );
         assert!(cache.status().loading);
         assert!(!cache.status().ready);
+        let models = ExecutionModels::from([("one".to_owned(), ExecutionModel::StrategyTwap(60))]);
+        assert!(matches!(
+            TimelineWait::browser(false, &models),
+            TimelineWait::Browser
+        ));
+        assert!(matches!(
+            TimelineWait::browser(
+                true,
+                &ExecutionModels::from([("one".to_owned(), ExecutionModel::Twap5m)])
+            ),
+            TimelineWait::Browser
+        ));
+        let queued = TimelineWait::browser(true, &models);
+        let deadline = queued.deadline();
+        assert!(deadline > tokio::time::Instant::now() + Duration::from_secs(50));
+        // No long wait during the initial index rebuild, even for a standalone overlay.
+        assert!(
+            !tokio::time::timeout(Duration::from_millis(100), cache.ready_for_query(queued))
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        assert_eq!(queued.deadline(), deadline);
         drop(replay);
-        assert!(cache.ready_for_query(true).await.unwrap());
+        assert!(cache.ready_for_query(TimelineWait::Initial).await.unwrap());
 
         let end = now_us();
         let query = || {
@@ -2232,6 +2290,24 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(50), query())
                 .await
                 .is_err()
+        );
+        // Time spent on the index comes out of the same queue deadline.
+        let expired = TimelineWait::QueuedUntil(tokio::time::Instant::now());
+        assert!(
+            cache
+                .ready_inputs(
+                    BTreeMap::new(),
+                    end,
+                    &[],
+                    None,
+                    Some(end - MINUTE_US),
+                    None,
+                    BTreeMap::new().into(),
+                    expired
+                )
+                .await
+                .unwrap()
+                .is_none()
         );
         drop(replay);
         assert!(query().await.unwrap().is_some());
@@ -2849,7 +2925,7 @@ mod tests {
                 100,
                 models,
                 now_us(),
-                false,
+                TimelineWait::Browser,
             ),
         )
         .await
@@ -2908,7 +2984,7 @@ mod tests {
                 200,
                 models.clone(),
                 now_us(),
-                true,
+                TimelineWait::Initial,
             )
             .await
             .unwrap();
