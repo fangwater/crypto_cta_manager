@@ -35,3 +35,9 @@ lock. A different source, a newer generation or an already completed correction
 cannot trigger another same-day write. Check the daily reconstruction log,
 the refreshed anchor time and the FIFO handoff against Exec. Immutable
 observations and opening snapshots stay intact.
+
+A confirmed shortfall remains under observation in that monitor process
+until the matching cumulative fill is present or the configured unmatched
+report horizon expires. Rolling past the newest-N boundary alone cannot
+clear it. A database read failure preserves the prior alert. The monitor
+does not persist its watch list across restarts.

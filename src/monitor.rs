@@ -389,6 +389,15 @@ pub async fn run(
     let senders = (!dry_run)
         .then(|| DingTalkSenders::from_config(&config.monitor.dingtalk, &config.monitor.host_tag))
         .transpose()?;
+    let fill_watches = enabled_sources
+        .iter()
+        .map(|s| {
+            (
+                s.id.clone(),
+                Arc::new(std::sync::Mutex::new(FillWatch::default())),
+            )
+        })
+        .collect();
     let mut tracker = AlertTracker::default();
     let mut not_ready = NotReadyTracker::default();
     let mut ledger_drift = ledger_drift::LedgerDriftTracker::default();
@@ -409,6 +418,7 @@ pub async fn run(
             &readers,
             &config,
             &enabled_sources,
+            &fill_watches,
             &market,
             &viz,
             &redis,
@@ -513,6 +523,7 @@ async fn check_once(
     readers: &Arc<ReaderPool>,
     config: &AppConfig,
     sources: &[SourceConfig],
+    fill_watches: &HashMap<String, Arc<std::sync::Mutex<FillWatch>>>,
     market: &MarketFeed,
     viz: &VizSnapshotClient,
     redis: &RedisRuntime,
@@ -532,8 +543,9 @@ async fn check_once(
         let viz = viz.clone();
         let redis = redis.clone();
         let readers = readers.clone();
+        let watch = fill_watches[&source.id].clone();
         tasks.spawn(async move {
-            check_source(readers, source, monitor, viz, redis, check_position).await
+            check_source(readers, source, monitor, viz, redis, check_position, watch).await
         });
     }
     while let Some(result) = tasks.join_next().await {
@@ -715,6 +727,7 @@ async fn check_source(
     viz: VizSnapshotClient,
     redis: RedisRuntime,
     check_execution_position: bool,
+    watch: Arc<std::sync::Mutex<FillWatch>>,
 ) -> SourceCheckResult {
     let mut issues = Vec::new();
     let mut position_snapshot = None;
@@ -723,6 +736,7 @@ async fn check_source(
     let order_source = source.clone();
     let order_monitor = monitor.clone();
     let scan_pool = readers.clone();
+    let scan_watch = watch.clone();
     match tokio::task::spawn_blocking(move || {
         let families = RECENT_COLUMN_FAMILIES
             .into_iter()
@@ -752,6 +766,7 @@ async fn check_source(
                 &records,
                 unix_time_us(),
                 Some(db),
+                &mut scan_watch.lock().unwrap_or_else(|e| e.into_inner()),
             ))
         })
     })
@@ -779,6 +794,14 @@ async fn check_source(
         }
     }
 
+    // Missing CFs, a failed catch-up or a failed verification are not
+    // evidence that a previously reported execution reached FIFO.
+    if !issues
+        .iter()
+        .any(|issue| issue.key.starts_with("orders:unmatched-fill:"))
+    {
+        issues.extend(watch.lock().unwrap_or_else(|e| e.into_inner()).last.clone());
+    }
     match redis.load_exec_leverage_guard(&source).await {
         Ok(Some(status)) => issues.extend(check_observed_leverage_guard(&source, &status)),
         Ok(None) => {} // Other Exec deployments have not enabled this worker.
@@ -1073,7 +1096,15 @@ fn check_orders(
     now_us: i64,
     repair_db: Option<&rocksdb::DB>,
 ) -> Vec<MonitorIssue> {
-    scan_orders(source, monitor, records, now_us, repair_db).0
+    scan_orders(
+        source,
+        monitor,
+        records,
+        now_us,
+        repair_db,
+        &mut FillWatch::default(),
+    )
+    .0
 }
 
 fn scan_orders(
@@ -1082,6 +1113,7 @@ fn scan_orders(
     records: &BTreeMap<String, Vec<RawRocksRecord>>,
     now_us: i64,
     repair_db: Option<&rocksdb::DB>,
+    watch: &mut FillWatch,
 ) -> (Vec<MonitorIssue>, HashMap<String, UniformOrderEvent>) {
     let mut stale_limits = HashMap::new();
     let mut issues = Vec::new();
@@ -1162,7 +1194,7 @@ fn scan_orders(
         ));
     }
     issues.extend(verify_unmatched_fills(
-        source, monitor, records, now_us, repair_db,
+        source, monitor, records, now_us, repair_db, watch,
     ));
 
     for (event, record) in latest_orders.values() {
@@ -1246,7 +1278,14 @@ fn check_unmatched_fills(
     records: &BTreeMap<String, Vec<RawRocksRecord>>,
     now_us: i64,
 ) -> Option<MonitorIssue> {
-    verify_unmatched_fills(source, monitor, records, now_us, None)
+    verify_unmatched_fills(
+        source,
+        monitor,
+        records,
+        now_us,
+        None,
+        &mut FillWatch::default(),
+    )
 }
 
 #[derive(Default)]
@@ -1289,12 +1328,22 @@ impl FillCoverage {
     }
 }
 
+// Per-source, process-local evidence. A rolling read window can lose both
+// sides of a known gap before a later repair arrives. Retain only confirmed
+// shortfalls, bounded by the configured alert horizon.
+#[derive(Default)]
+struct FillWatch {
+    pending: Vec<crate::model::TradeUpdateEvent>,
+    last: Option<MonitorIssue>,
+}
+
 fn verify_unmatched_fills(
     source: &SourceConfig,
     monitor: &MonitorConfig,
     records: &BTreeMap<String, Vec<RawRocksRecord>>,
     now_us: i64,
     db: Option<&rocksdb::DB>,
+    watch: &mut FillWatch,
 ) -> Option<MonitorIssue> {
     let uniform = records
         .get("uniform_orders")
@@ -1318,7 +1367,16 @@ fn verify_unmatched_fills(
     }
     let window_start = now_us.saturating_sub(seconds_to_us(monitor.unmatched_fill_window_secs));
     let settled_before = now_us.saturating_sub(seconds_to_us(monitor.unmatched_fill_grace_secs));
-    let mut uncovered = Vec::new();
+    let mut uncovered = watch
+        .pending
+        .iter()
+        .filter(|event| event.record_ts_us >= window_start && !coverage.covers(event))
+        .cloned()
+        .collect::<Vec<_>>();
+    let known = uncovered
+        .iter()
+        .map(|event| event.record_key.clone())
+        .collect::<HashSet<_>>();
     for record in records
         .get(TRADE_UPDATES_UNMATCHED_CF)
         .into_iter()
@@ -1333,7 +1391,7 @@ fn verify_unmatched_fills(
         {
             continue;
         }
-        if !coverage.covers(&event) {
+        if !known.contains(&event.record_key) && !coverage.covers(&event) {
             uncovered.push(event);
         }
     }
@@ -1373,6 +1431,9 @@ fn verify_unmatched_fills(
         }
         uncovered.retain(|e| !coverage.covers(e));
     }
+    watch.pending = uncovered;
+    let uncovered = &watch.pending;
+    watch.last = None;
     let latest = uncovered.iter().map(|event| event.record_ts_us).max()?;
     let orders = uncovered
         .iter()
@@ -1387,7 +1448,7 @@ fn verify_unmatched_fills(
     let latest_text = DateTime::<Utc>::from_timestamp_micros(latest)
         .map(|time| time.format("%Y-%m-%d %H:%M:%S UTC").to_string())
         .unwrap_or_else(|| latest.to_string());
-    Some(issue(
+    watch.last = Some(issue(
         "orders",
         "unmatched-fill",
         source,
@@ -1398,7 +1459,8 @@ fn verify_unmatched_fills(
             orders.len(),
             summarize_symbols(&symbols),
         ),
-    ))
+    ));
+    watch.last.clone()
 }
 
 fn position_snapshot_fresh(
@@ -3094,11 +3156,61 @@ mod tests {
                 TRADE_UPDATES_UNMATCHED_CF.into(),
                 vec![unmatched_trade_record(at + 544, id, 70, qty)],
             );
-            verify_unmatched_fills(&source, &monitor, &records, now, Some(&db))
+            verify_unmatched_fills(
+                &source,
+                &monitor,
+                &records,
+                now,
+                Some(&db),
+                &mut FillWatch::default(),
+            )
         };
         assert!(check(7, 48.).is_none());
         assert!(check(7, 49.).is_some());
         assert!(check(8, 48.).is_some());
+    }
+
+    #[test]
+    fn confirmed_gap_survives_rotation_until_positive_coverage_or_expiry() {
+        let now = 10_000_000_000i64;
+        let at = now - 120_000_000;
+        let source = test_source("okex-futures");
+        let monitor = MonitorConfig {
+            recent_order_records: 1,
+            ..Default::default()
+        };
+        let mut rows = BTreeMap::from([(
+            TRADE_UPDATES_UNMATCHED_CF.to_owned(),
+            vec![unmatched_trade_record(at, 7, 70, 2.)],
+        )]);
+        let mut watch = FillWatch::default();
+        let check = |rows: &_, watch: &mut FillWatch, time| {
+            verify_unmatched_fills(&source, &monitor, rows, time, None, watch)
+        };
+        assert!(check(&rows, &mut watch, now).is_some());
+        assert!(check(&rows, &mut watch, now).is_some());
+        assert_eq!(watch.pending.len(), 1);
+        rows.clear();
+        rows.insert("uniform_orders".into(), vec![uniform_record(now, 9, 2., 3)]);
+        assert!(check(&rows, &mut watch, now).is_some());
+        let mut expired = FillWatch {
+            pending: watch.pending.clone(),
+            last: watch.last.clone(),
+        };
+        assert!(
+            check(
+                &rows,
+                &mut expired,
+                now + seconds_to_us(monitor.unmatched_fill_window_secs)
+            )
+            .is_none()
+        );
+        assert!(expired.pending.is_empty() && expired.last.is_none());
+        rows.insert("uniform_orders".into(), vec![uniform_record(now, 7, 1., 2)]);
+        assert!(check(&rows, &mut watch, now).is_some());
+        rows.insert("uniform_orders".into(), vec![uniform_record(now, 7, 2., 3)]);
+        assert!(check(&rows, &mut watch, now).is_none());
+        assert!(watch.pending.is_empty() && watch.last.is_none());
     }
 
     #[test]
