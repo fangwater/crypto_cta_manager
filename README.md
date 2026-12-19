@@ -298,6 +298,14 @@ webhook requests with exponential backoff. Notifications are sent on state
 transitions, repeated at `repeat_alert_secs`, and followed by a recovery notice;
 the monitor does not send every poll.
 
+To limit only the monitor's swap on a cgroup v2 host, put an unsigned
+integer in `config/cta-monitor.swap-max-mib` beside the deployed configuration.
+For example, `128` sets a 128 MiB limit. The start script verifies the kernel
+limit in a temporary user scope before stopping the old monitor. pmdaemon
+then runs the new monitor in its own scope with the same limit. Removing the
+file restores ordinary pmdaemon startup on the next restart. The limit does
+not apply to RAM, Manager Web or trading processes.
+
 For monitored OKX futures sources, the market channel also checks
 `dat_pbs/okex-futures/derivatives` independently of BBO. A valid positive
 mark with a recent exchange timestamp keeps the channel live. Funding,

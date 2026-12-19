@@ -139,6 +139,9 @@ impl Cache {
             self.prioritize(id, allocation);
             return Err(super::AnalysisUnavailable { loading: true }.into());
         };
+        if entry.pending {
+            self.prioritize(id, allocation);
+        }
         let index = match query.view.unwrap_or_default() {
             timeline_proto::View::Portfolio => 0,
             timeline_proto::View::Symbols => 1,
@@ -240,7 +243,9 @@ async fn warm_account(state: &WebState, id: &str, visible: &BTreeSet<String>, fi
         return;
     };
     super::managed_accounts::project(&state.config, &mut dashboard, visible);
-    for allocation in [first, !first] {
+    let as_of = super::unix_now_us();
+    let mut views = VecDeque::from([(first, false), (!first, false)]);
+    while let Some((allocation, retry)) = views.pop_front() {
         let key = (id.to_owned(), allocation);
         let windows = state
             .strategy_windows(&sources)
@@ -256,7 +261,8 @@ async fn warm_account(state: &WebState, id: &str, visible: &BTreeSet<String>, fi
             .await
             .get(&key)
             .is_some_and(|entry| {
-                entry.generated_at_us == dashboard.generated_at_us
+                !entry.pending
+                    && entry.generated_at_us == dashboard.generated_at_us
                     && entry.end_ms == end_ms
                     && entry.funding_enabled == funding_enabled
                     && entry.windows == windows
@@ -271,6 +277,7 @@ async fn warm_account(state: &WebState, id: &str, visible: &BTreeSet<String>, fi
             max_points: Some(MAX_POINTS),
             include_theoretical: Some(true),
             recent_day: true,
+            warm_as_of_us: Some(as_of),
             ..Default::default()
         };
         match rebuild_timeline_snapshot_projected(
@@ -293,6 +300,13 @@ async fn warm_account(state: &WebState, id: &str, visible: &BTreeSet<String>, fi
                 });
                 let pending = aggregate.is_some_and(|row| row.loading);
                 let paired = aggregate.is_some_and(|row| !row.loading && !row.points.is_empty());
+                // The other view often finishes the same missing minutes.
+                // Keep the partial response available during a single retry.
+                // Never spin while the archive index is still loading.
+                if !retry && aggregate.is_some_and(|row| row.loading && row.missing_price_count > 0)
+                {
+                    views.push_back((allocation, true));
+                }
                 let encoded = tokio::task::spawn_blocking(move || {
                     use timeline_proto::View::*;
                     let encode = |view| timeline_proto::encode(&snapshot, view).map(Bytes::from);
@@ -345,6 +359,14 @@ async fn warm_account(state: &WebState, id: &str, visible: &BTreeSet<String>, fi
             }
             Ok(Err(_)) => {}
             Err(error) => {
+                if !retry
+                    && error
+                        .0
+                        .downcast_ref::<crate::nav::minute_marks::PricingUnavailable>()
+                        .is_some_and(|e| e.loading)
+                {
+                    views.push_back((allocation, true));
+                }
                 tracing::debug!(source_id = id, allocation, error = %error.0, "1D NAV warmup pending")
             }
         }

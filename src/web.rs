@@ -328,6 +328,9 @@ struct TimelineQuery {
     view: Option<timeline_proto::View>,
     #[serde(default)]
     recent_day: bool,
+    // The warm worker freezes one clock for both views and its bounded retry.
+    #[serde(skip)]
+    warm_as_of_us: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -537,7 +540,16 @@ pub async fn serve(config: AppConfig, bind: SocketAddr, refresh_interval_secs: u
     let database_url = config.database_url()?;
     let pool = postgres::connect(&database_url, config.database.max_connections).await?;
     postgres::register_sources(&pool, &config.sources).await?;
-    let account_modes = Arc::new(account_mode::AccountModes::initialize(&config.sources).await?);
+    crate::kline::validate_host_configs(&config)?;
+    // These do not depend on one another. Keep both behind the admission
+    // barrier, before starting workers or listening for publisher requests.
+    let path = config.kline.rocksdb_path.clone();
+    let (modes, opened) = tokio::join!(
+        account_mode::AccountModes::initialize(&config.sources),
+        tokio::task::spawn_blocking(move || ManagerDb::open(&path)),
+    );
+    let account_modes = Arc::new(modes?);
+    let manager_db = opened.context("Manager storage startup failed")??;
     let exec_config = ExecConfigClient::new(config.order_config.request_timeout_secs)?;
     let redis_runtime = RedisRuntime::connect(config.redis.clone())?;
     redis_runtime.spawn_keepalive();
@@ -565,8 +577,6 @@ pub async fn serve(config: AppConfig, bind: SocketAddr, refresh_interval_secs: u
     crate::analysis::initialize(config.dashboard.compute_threads)?;
     let live_equity = LiveEquityHub::spawn(&config);
     let viz_snapshot = VizSnapshotClient::new(config.order_config.request_timeout_secs)?;
-    crate::kline::validate_host_configs(&config)?;
-    let manager_db = ManagerDb::open(&config.kline.rocksdb_path)?;
     let account_overview = crate::account_overview::AccountOverview::open(manager_db.clone())?;
     let mut external_overviews = vec![];
     for settings in std::iter::once(&config.dashboard.nav_overview)
@@ -939,6 +949,11 @@ pub async fn serve(config: AppConfig, bind: SocketAddr, refresh_interval_secs: u
     .with_graceful_shutdown(async move {
         shutdown_signal().await;
         shutdown_persistence.close();
+        let (archives, mirrors, failed) = shutdown_persistence.persistence_status();
+        info!(
+            archives,
+            mirrors, failed, "target admission closed for shutdown"
+        );
     })
     .await
     .context("CTA web API stopped unexpectedly");
@@ -951,6 +966,8 @@ pub async fn serve(config: AppConfig, bind: SocketAddr, refresh_interval_secs: u
             "shutdown archive drain timed out; unpersisted targets may be lost"
         );
     }
+    let (archives, mirrors, failed) = persistence.persistence_status();
+    info!(archives, mirrors, failed, "CTA HTTP shutdown complete");
     result
 }
 
@@ -2371,7 +2388,7 @@ async fn rebuild_timeline_snapshot_projected(
     let overlay_projection = protobuf && overlay_only && request.selected_symbols.is_empty();
     let include_theory =
         request.selected_symbols.is_empty() && query.include_theoretical.unwrap_or(true);
-    let as_of = unix_now_us();
+    let as_of = query.warm_as_of_us.unwrap_or_else(unix_now_us);
     let mut windows = crate::theoretical_nav::StrategyWindows::default();
     let models = include_theory.then(|| {
         let models = crate::theoretical_execution::resolve_models(&state.config, &sources)?;

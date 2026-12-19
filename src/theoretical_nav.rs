@@ -1472,7 +1472,13 @@ pub(crate) async fn load_timeline_with_models(
                 &mut ranges,
                 &crate::market_data::market_key(&delta.venue, &delta.symbol)?,
                 baseline_open.min(delta.open_ts_us(0)),
-                end.max(delta.pricing_end_ts_us()),
+                // A warm job may cross a minute boundary. Never fetch beyond
+                // the last closed minute actually used by this replay.
+                end.max(
+                    delta
+                        .pricing_end_ts_us()
+                        .min(closed_through.unwrap_or(i64::MAX)),
+                ),
             );
         }
     }

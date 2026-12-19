@@ -316,6 +316,31 @@ impl WeightGate {
         unreachable!("expiring the current reservations must release enough weight")
     }
 }
+// OKX history-candles has an IP burst limit in addition to the shared
+// rolling minute budget. Leave headroom for other requests and network jitter.
+const OKX_BURST: usize = 8;
+const OKX_WINDOW: Duration = Duration::from_millis(2100);
+
+#[derive(Default)]
+struct OkxGate {
+    starts: VecDeque<tokio::time::Instant>,
+    blocked_until: Option<tokio::time::Instant>,
+}
+
+impl OkxGate {
+    fn delayed_until(&mut self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        while self
+            .starts
+            .front()
+            .is_some_and(|at| *at + OKX_WINDOW <= now)
+        {
+            self.starts.pop_front();
+        }
+        let burst = (self.starts.len() >= OKX_BURST).then(|| self.starts[0] + OKX_WINDOW);
+        burst.max(self.blocked_until.filter(|until| *until > now))
+    }
+}
+
 struct Inner {
     db: ManagerDb,
     config: KlineConfig,
@@ -327,7 +352,8 @@ struct Inner {
     candle_revision: AtomicU64,
     candle_changes: Mutex<CandleChanges>,
     permits: Semaphore,
-    request_queue: Mutex<BTreeMap<(std::cmp::Reverse<i64>, u64), ()>>,
+    request_queue: Mutex<BTreeMap<(std::cmp::Reverse<i64>, u64), bool>>,
+    okx: Mutex<OkxGate>,
     request_sequence: AtomicU64,
     request_ready: Notify,
     weight: AsyncMutex<WeightGate>,
@@ -499,6 +525,7 @@ impl KlineStore {
                 db,
                 permits: Semaphore::new(config.concurrency),
                 request_queue: Mutex::new(BTreeMap::new()),
+                okx: Mutex::default(),
                 request_sequence: AtomicU64::new(0),
                 request_ready: Notify::new(),
                 config,
@@ -969,36 +996,47 @@ impl KlineStore {
     /// Reserve HTTP capacity and weight together. Historical requests must not
     /// occupy all HTTP permits while waiting for the next budget window: a new
     /// live minute takes priority by its candle end, with FIFO ties.
-    async fn request_permit(&self, weight: u32, end: i64) -> RequestPermit<'_> {
+    async fn request_permit(&self, weight: u32, end: i64, okx: bool) -> RequestPermit<'_> {
         let key = (
             std::cmp::Reverse(end),
             self.inner.request_sequence.fetch_add(1, Ordering::Relaxed),
         );
-        self.inner.request_queue.lock().unwrap().insert(key, ());
+        self.inner.request_queue.lock().unwrap().insert(key, okx);
         let _queued = RequestQueueGuard { store: self, key };
         loop {
             let notified = self.inner.request_ready.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let first = self
-                .inner
-                .request_queue
-                .lock()
-                .unwrap()
-                .first_key_value()
-                .is_some_and(|(next, _)| *next == key);
+            // Select the newest *eligible* request. Do not hold a permit
+            // or spend weight while waiting for an OKX burst to expire.
             let mut wake_at = None;
-            if first && let Ok(permit) = self.inner.permits.try_acquire() {
-                wake_at = self.inner.weight.lock().await.reserve(
-                    tokio::time::Instant::now(),
-                    weight,
-                    self.inner.config.weight_per_minute,
-                );
-                if wake_at.is_none() {
-                    return RequestPermit {
-                        permit: Some(permit),
-                        ready: &self.inner.request_ready,
-                    };
+            {
+                let mut gate = self.inner.weight.lock().await;
+                let mut burst = self.inner.okx.lock().unwrap();
+                let now = tokio::time::Instant::now();
+                let delayed = burst.delayed_until(now);
+                if okx {
+                    wake_at = delayed;
+                }
+                let first = self
+                    .inner
+                    .request_queue
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(_, is_okx)| !**is_okx || delayed.is_none())
+                    .is_some_and(|(next, _)| *next == key);
+                if first && let Ok(permit) = self.inner.permits.try_acquire() {
+                    wake_at = gate.reserve(now, weight, self.inner.config.weight_per_minute);
+                    if wake_at.is_none() {
+                        if okx {
+                            burst.starts.push_back(now);
+                        }
+                        return RequestPermit {
+                            permit: Some(permit),
+                            ready: &self.inner.request_ready,
+                        };
+                    }
                 }
             }
             if let Some(wake_at) = wake_at {
@@ -1145,7 +1183,7 @@ impl KlineStore {
             symbol.to_string()
         };
         let weight = if spot || count >= 100 { 2 } else { 1 };
-        let _permit = self.request_permit(weight, end).await;
+        let _permit = self.request_permit(weight, end, false).await;
         self.inner.status.lock().unwrap().requests += 1;
         let response = client
             .get(if spot {
@@ -1213,9 +1251,10 @@ impl KlineStore {
         let mut candles = Vec::new();
         let mut confirmation_pending = false;
         let mut cursor = end;
+        let mut retried = false;
         while cursor > start {
             let block = (cursor - 300 * MINUTE_US).max(start);
-            let _permit = self.request_permit(2, cursor).await;
+            let _permit = self.request_permit(2, cursor, true).await;
             self.inner.status.lock().unwrap().requests += 1;
             let response = client
                 .get(&self.inner.okex_api_url)
@@ -1228,16 +1267,36 @@ impl KlineStore {
                 ])
                 .send()
                 .await?;
-            if response.status() == StatusCode::TOO_MANY_REQUESTS {
-                self.inner.weight.lock().await.blocked_until =
-                    tokio::time::Instant::now() + Duration::from_secs(60);
-                bail!("OKX Kline rate limited");
+            let retry_after = response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u32>().ok());
+            let status = response.status();
+            let body: serde_json::Value = if status == StatusCode::TOO_MANY_REQUESTS {
+                serde_json::Value::Null
+            } else {
+                response.error_for_status()?.json().await?
+            };
+            if status == StatusCode::TOO_MANY_REQUESTS || body["code"].as_str() == Some("50011") {
+                let seconds = retry_after.unwrap_or(60).max(1);
+                let until = tokio::time::Instant::now() + Duration::from_secs(seconds.into());
+                if retry_after.is_some() {
+                    // Explicit exchange Retry-After applies to the whole egress.
+                    let mut gate = self.inner.weight.lock().await;
+                    gate.blocked_until = gate.blocked_until.max(until);
+                } else {
+                    let mut gate = self.inner.okx.lock().unwrap();
+                    gate.blocked_until = gate.blocked_until.max(Some(until));
+                }
+                warn!(%status, seconds, retried, "OKX candle history rate limited");
+                // Retry only this missing, read-only page. Dropping the permit
+                // before waiting lets other markets fill their current minutes.
+                ensure!(!retried, "OKX Kline rate limited");
+                retried = true;
+                continue;
             }
-            let body: serde_json::Value = response.error_for_status()?.json().await?;
-            if body["code"].as_str() == Some("50011") {
-                self.inner.weight.lock().await.blocked_until =
-                    tokio::time::Instant::now() + Duration::from_secs(60);
-            }
+            retried = false;
             ensure!(
                 body["code"].as_str() == Some("0"),
                 "OKX Kline error: {}",
@@ -1638,6 +1697,7 @@ mod tests {
         symbols: Arc<Mutex<Vec<String>>>,
         omit: Option<i64>,
         okex_unconfirmed: Arc<Mutex<Option<i64>>>,
+        okx_throttle_once: Arc<std::sync::atomic::AtomicBool>,
         stall_before: Arc<Mutex<Option<i64>>>,
         stalled: Arc<Notify>,
         release: Arc<Notify>,
@@ -1688,6 +1748,9 @@ mod tests {
         State(state): State<MockState>,
         Query(query): Query<BTreeMap<String, String>>,
     ) -> Json<serde_json::Value> {
+        if state.okx_throttle_once.swap(false, Ordering::Relaxed) {
+            return Json(serde_json::json!({"code":"50011","data":[]}));
+        }
         assert_eq!(query["instId"], "BTC-USDT-SWAP");
         assert_eq!(query["bar"], "1m");
         let end = query["after"].parse::<i64>().unwrap() * 1000;
@@ -1755,6 +1818,89 @@ mod tests {
         inner.okex_api_url = format!("http://{address}/okex-klines");
         inner.ip_check_url = format!("http://{address}/ip");
         (dir, store, state, server)
+    }
+
+    #[test]
+    fn okx_burst_window_is_rolling() {
+        let mut gate = OkxGate::default();
+        let t = tokio::time::Instant::now();
+        for i in 0..OKX_BURST {
+            let now = t + Duration::from_millis(i as u64);
+            assert!(gate.delayed_until(now).is_none());
+            gate.starts.push_back(now);
+        }
+        assert_eq!(
+            gate.delayed_until(t + OKX_WINDOW - Duration::from_nanos(1)),
+            Some(t + OKX_WINDOW)
+        );
+        assert!(gate.delayed_until(t + OKX_WINDOW).is_none());
+        gate.starts.push_back(t + OKX_WINDOW);
+        assert_eq!(
+            gate.delayed_until(t + OKX_WINDOW),
+            Some(t + OKX_WINDOW + Duration::from_millis(1))
+        );
+    }
+
+    #[tokio::test]
+    async fn okx_cooldown_does_not_reserve_capacity_or_block_other_candles() {
+        let (_dir, mut store, _state, server) = fixture(None).await;
+        Arc::get_mut(&mut store.inner).unwrap().permits = Semaphore::new(1);
+        store.inner.okx.lock().unwrap().blocked_until =
+            Some(tokio::time::Instant::now() + Duration::from_secs(60));
+        let queued = store.clone();
+        let job = tokio::spawn(async move {
+            let _permit = queued.request_permit(2, 20, true).await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while store.inner.request_queue.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let _permit = store.request_permit(1, 10, false).await;
+        })
+        .await
+        .unwrap();
+        assert_eq!(store.inner.weight.lock().await.used, 1);
+        assert!(!job.is_finished());
+        job.abort();
+        let _ = job.await;
+        assert!(store.inner.request_queue.lock().unwrap().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn okx_throttle_retries_only_the_missing_page_and_allows_binance() {
+        let (_dir, store, state, server) = fixture(None).await;
+        state.okx_throttle_once.store(true, Ordering::Relaxed);
+        let end = now_us().div_euclid(MINUTE_US) * MINUTE_US;
+        let start = end - MINUTE_US;
+        let later = store.clone();
+        let fetch =
+            tokio::spawn(async move { later.fetch_page("okex-futures:BTCUSDT", start, end).await });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while store.inner.okx.lock().unwrap().blocked_until.is_none() {
+                tokio::task::yield_now().await;
+            }
+            assert!(!fetch.is_finished());
+            assert_eq!(
+                store
+                    .fetch_page("BTCUSDT", start, end)
+                    .await
+                    .unwrap()
+                    .candles
+                    .len(),
+                1
+            );
+            assert_eq!(store.status().requests, 2);
+            store.inner.okx.lock().unwrap().blocked_until = None;
+            store.inner.request_ready.notify_waiters();
+            let page = fetch.await.unwrap().unwrap();
+            assert_eq!(page.candles.len(), 1);
+            assert_eq!(store.status().requests, 3);
+            assert_eq!(store.inner.weight.lock().await.used, 5);
+        })
+        .await
+        .unwrap();
+        server.abort();
     }
 
     #[tokio::test]
@@ -2550,7 +2696,7 @@ mod tests {
             let store = store.clone();
             let sender = sender.clone();
             jobs.spawn(async move {
-                let _permit = store.request_permit(1, end).await;
+                let _permit = store.request_permit(1, end, false).await;
                 sender.send(end).unwrap();
             });
         }
