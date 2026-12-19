@@ -1,6 +1,7 @@
 pub mod account_ipc;
 pub mod account_overview;
 pub mod acquisition_cost;
+mod agg_trade;
 pub mod analysis;
 pub mod auth;
 pub mod bbo;

@@ -3,7 +3,7 @@ use super::*;
 
 /// Neumaier accumulation also supports removals. An empty FIFO resets both sums
 /// so a closed book cannot carry numerical residue into its next position.
-#[derive(Default, Clone, Copy, PartialEq)]
+#[derive(Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct Sum {
     value: f64,
     correction: f64,
@@ -25,7 +25,7 @@ impl Sum {
     }
 }
 
-#[derive(Default, Clone, Copy, PartialEq)]
+#[derive(Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(super) struct Inventory {
     quantity: Sum,
     // Store costs relative to the opening price. Subtracting two large quote

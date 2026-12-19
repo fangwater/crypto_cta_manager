@@ -206,6 +206,10 @@ impl PositionArchive {
         blocked();
     }
 
+    pub(crate) fn manager_db(&self) -> &ManagerDb {
+        &self.db
+    }
+
     pub fn open(db: ManagerDb) -> Result<Self> {
         Self::open_with_cold(db, None)
     }

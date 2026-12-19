@@ -215,6 +215,8 @@ pub struct DashboardConfig {
     pub source_viewers: BTreeMap<String, Vec<String>>,
     /// Live sources eligible for the Web switch, defaulting to per-binding TWAP.
     pub strategy_twap_sources: BTreeSet<String>,
+    /// Persist disposable minute aggregates for these explicit Manager sources.
+    pub agg_trade_sources: BTreeSet<String>,
     /// Exact non-Paced order template names, e.g. rbf = 5.
     pub strategy_twap_minutes: BTreeMap<String, u32>,
     /// Sources that require an explicit database grant even for administrators.
@@ -458,6 +460,7 @@ impl Default for DashboardConfig {
         Self {
             source_viewers: BTreeMap::new(),
             strategy_twap_sources: BTreeSet::new(),
+            agg_trade_sources: BTreeSet::new(),
             strategy_twap_minutes: BTreeMap::from([("rbf".into(), 5)]),
             grant_only_sources: BTreeSet::new(),
             order_strategy_allowlists: BTreeMap::new(),
@@ -687,6 +690,12 @@ impl AppConfig {
             anyhow::ensure!(
                 !name.trim().is_empty() && *minutes > 0,
                 "dashboard.strategy_twap_minutes requires template names and positive minutes"
+            );
+        }
+        for id in &self.dashboard.agg_trade_sources {
+            anyhow::ensure!(
+                self.sources.iter().any(|s| &s.id == id && !s.is_paper()),
+                "dashboard.agg_trade_sources requires configured live source IDs: {id}"
             );
         }
         for id in &self.dashboard.strategy_twap_sources {

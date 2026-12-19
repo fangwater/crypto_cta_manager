@@ -9,6 +9,9 @@ max_connections = 8
 # Exact source IDs only. Reprice historical native NAV using current per-strategy
 # Paced TWAP minutes. Empty preserves the existing references for all accounts.
 strategy_twap_sources = []
+# Optional on-demand minute execution cache for exact Manager source IDs.
+# See docs/nav_agg_trade.md for eligible windows and storage limits.
+agg_trade_sources = []
 # Non-Paced order template names without an unambiguous 5min / 12m / 1h token.
 # Explicit names win over inferred durations. Paced always uses twap_minutes.
 strategy_twap_minutes = { rbf = 5 }

@@ -19,6 +19,7 @@ use crate::model::{
 use crate::rocks_source;
 use crate::snapshot::{PositionSnapshot, StrategyPositionSnapshot};
 
+mod aggregate;
 pub mod allocation;
 pub mod daily;
 mod funding_estimate;
@@ -653,6 +654,8 @@ struct TimelineSourceEvents<'a> {
     id: &'a str,
     snapshot: Option<i64>,
     fills: im::Vector<PreparedFill>,
+    aggregate: Option<&'a crate::manager_db::ManagerDb>,
+    window: std::ops::Range<i64>,
 }
 
 impl TimelineSourceEvents<'_> {
@@ -663,18 +666,53 @@ impl TimelineSourceEvents<'_> {
             source_id: self.id,
             ts_us,
         });
-        snapshot
-            .into_iter()
-            .chain(self.fills.iter().map(move |fill| TimelineEvent::Fill {
+        let mut fills = self.fills.iter().peekable();
+        snapshot.into_iter().chain(std::iter::from_fn(move || {
+            let fill = fills.next()?;
+            if let Some(db) = self.aggregate {
+                let minute = fill.fill_ts_us().div_euclid(crate::kline::MINUTE_US);
+                // Exact tick-boundary fills must remain before the tick. Batches
+                // never straddle a price sample or an alignment endpoint.
+                let open = minute * crate::kline::MINUTE_US;
+                if self.window.contains(&open)
+                    && open.saturating_add(crate::kline::MINUTE_US) <= self.window.end
+                    && fill.fill_ts_us().rem_euclid(crate::kline::MINUTE_US) != 0
+                    && fills.peek().is_some_and(|next| {
+                        next.fill_ts_us().div_euclid(crate::kline::MINUTE_US) == minute
+                    })
+                {
+                    let mut batch = vec![fill];
+                    while batch.len() < 4096
+                        && let Some(next) = fills.next_if(|next| {
+                            next.fill_ts_us().div_euclid(crate::kline::MINUTE_US) == minute
+                        })
+                    {
+                        batch.push(next);
+                    }
+                    return Some(TimelineEvent::Minute {
+                        source_index,
+                        source_id: self.id,
+                        batch,
+                        db,
+                    });
+                }
+            }
+            Some(TimelineEvent::Fill {
                 source_index,
                 source_id: self.id,
                 fill,
-            }))
+            })
+        }))
     }
 }
 
-#[derive(Clone, Debug)]
 enum TimelineEvent<'a> {
+    Minute {
+        source_index: usize,
+        source_id: &'a str,
+        batch: Vec<&'a PreparedFill>,
+        db: &'a crate::manager_db::ManagerDb,
+    },
     Snapshot {
         source_index: usize,
         source_id: &'a str,
@@ -690,6 +728,7 @@ enum TimelineEvent<'a> {
 impl TimelineEvent<'_> {
     fn ts_us(&self) -> i64 {
         match self {
+            Self::Minute { batch, .. } => batch[0].fill_ts_us(),
             Self::Snapshot { ts_us, .. } => *ts_us,
             Self::Fill { fill, .. } => fill.fill_ts_us(),
         }
@@ -697,25 +736,30 @@ impl TimelineEvent<'_> {
 
     fn source_index(&self) -> usize {
         match self {
-            Self::Snapshot { source_index, .. } | Self::Fill { source_index, .. } => *source_index,
+            Self::Minute { source_index, .. }
+            | Self::Snapshot { source_index, .. }
+            | Self::Fill { source_index, .. } => *source_index,
         }
     }
 
     fn source_id(&self) -> &str {
         match self {
-            Self::Snapshot { source_id, .. } | Self::Fill { source_id, .. } => source_id,
+            Self::Minute { source_id, .. }
+            | Self::Snapshot { source_id, .. }
+            | Self::Fill { source_id, .. } => source_id,
         }
     }
 
     fn rank(&self) -> u8 {
         match self {
             Self::Snapshot { .. } => 0,
-            Self::Fill { .. } => 1,
+            Self::Minute { .. } | Self::Fill { .. } => 1,
         }
     }
 
     fn record_tie_breaker(&self) -> (i64, &str) {
         match self {
+            Self::Minute { batch, .. } => (batch[0].event.event_ts_us, &batch[0].event.record_key),
             Self::Snapshot { .. } => (i64::MIN, ""),
             Self::Fill { fill, .. } => (fill.event.event_ts_us, &fill.event.record_key),
         }
@@ -1156,6 +1200,7 @@ pub struct NavTimelineCache {
     results: Arc<crate::analysis::QueryCache<TimelineCacheKey, NavTimelineReport>>,
     mark_plans: Arc<crate::analysis::QueryCache<TimelineCacheKey, minute_marks::MarkPlan>>,
     pending_priced: minute_marks::PendingPricedQueries,
+    aggregate_store: Option<Arc<daily::DailyFifoStore>>,
     daily: Option<Arc<daily::DailyFifoStore>>,
     funding_fingerprints: BTreeMap<String, Arc<BTreeMap<i64, String>>>,
     funding_prefixes: BTreeMap<String, Arc<funding_estimate::DailyPrefixes>>,
@@ -1341,6 +1386,7 @@ impl NavTimelineCache {
             results,
             mark_plans,
             pending_priced: Default::default(),
+            aggregate_store: None,
             daily: None,
             funding_fingerprints: BTreeMap::new(),
             funding_prefixes: BTreeMap::new(),
@@ -3197,7 +3243,18 @@ fn rebuild_nav_timeline_with_cache(
                 }
             }
         }
+        let aligned = |ts: i64| ts.rem_euclid(crate::kline::MINUTE_US) == 0;
+        let aggregate = cached
+            .and_then(|(cache, _)| cache.aggregate_store.as_ref())
+            .filter(|_| {
+                config.dashboard.agg_trade_sources.contains(&source.id)
+                    && aligned(request.tick_interval_us.unwrap_or(NAV_TICK_INTERVAL_US))
+                    && alignment.is_none_or(|a| a.ends.iter().copied().all(aligned))
+            })
+            .map(|store| &store.0);
         source_events.push(TimelineSourceEvents {
+            aggregate,
+            window: 0..request.end_ts_us,
             id: &source.id,
             snapshot: snapshot_ts_us,
             fills,
@@ -3222,6 +3279,9 @@ fn rebuild_nav_timeline_with_cache(
         select_timeline_symbols(&available_symbols, request.selected_symbols.into_iter())?;
     let selected_symbol_set = selected_symbols.iter().cloned().collect::<BTreeSet<_>>();
 
+    for source in &mut source_events {
+        source.window.start = start_ts_us;
+    }
     let streams = source_events
         .iter()
         .enumerate()
@@ -3945,6 +4005,7 @@ fn apply_timeline_event(
             runtime.activate_snapshot_at(*ts_us);
             Ok(())
         }
+        TimelineEvent::Minute { batch, db, .. } => runtime.apply_minute(batch, db),
         TimelineEvent::Fill { fill, .. } => runtime.apply_fill(fill),
     }
 }

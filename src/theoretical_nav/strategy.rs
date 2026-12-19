@@ -780,6 +780,128 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "release performance probe"]
+    fn agg_trade_theoretical_benchmark() {
+        let (_dir, store, start) = fixture();
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::manager_db::ManagerDb::open(root.path()).unwrap();
+        for n in [16, 256, 1024] {
+            let rows = (0..n)
+                .map(|i| VirtualDelta {
+                    execution_model: ExecutionModel::StrategyTwap(60),
+                    source_id: "a".into(),
+                    binding_name: "a".into(),
+                    strategy_name: "a".into(),
+                    symbol: "BTCUSDT".into(),
+                    venue: "binance-futures".into(),
+                    received_at_us: start + (i * 60 / n) * MINUTE_US,
+                    seq: i as u32,
+                    delta_qty: if i % 2 == 0 { 60. } else { -60. },
+                    fee_rate: 0.0002,
+                    archived_taker_fee_rate: None,
+                    legacy_fee: false,
+                    target_signal: 0,
+                })
+                .collect::<Vec<_>>();
+            let run = |disk| {
+                let cache = if disk {
+                    contributions::Cache::new(BTreeSet::from(["a".into()]), db.clone())
+                } else {
+                    Default::default()
+                };
+                let mut curve = TheoreticalNavTimeline::default();
+                let timer = std::time::Instant::now();
+                replay_timeline(
+                    &rows,
+                    Default::default(),
+                    None,
+                    &store,
+                    start,
+                    start + 120 * MINUTE_US,
+                    200,
+                    start + 120 * MINUTE_US,
+                    false,
+                    Some(&cache),
+                    &mut curve,
+                )
+                .unwrap();
+                (
+                    curve,
+                    timer.elapsed(),
+                    cache.disk_hits.load(Ordering::Relaxed),
+                )
+            };
+            run(false);
+            let (raw, a, _) = run(false);
+            let (first, b, _) = run(true);
+            let (again, c, hits) = run(true);
+            assert_eq!(raw, first);
+            assert_eq!(raw, again);
+            eprintln!(
+                "{n} overlapping TWAP signals raw={a:?} populate={b:?} cached={c:?} hits={hits}"
+            );
+        }
+    }
+
+    #[test]
+    fn agg_trade_persists_exact_theory_and_rejects_changed_inputs() {
+        let (_dir, store, start) = fixture();
+        let root = tempfile::tempdir().unwrap();
+        let mut rows = (0..64)
+            .map(|i| VirtualDelta {
+                execution_model: ExecutionModel::StrategyTwap(60),
+                source_id: "one".into(),
+                binding_name: "one-a".into(),
+                strategy_name: "a".into(),
+                symbol: "BTCUSDT".into(),
+                venue: "binance-futures".into(),
+                received_at_us: start + i * MINUTE_US / 4,
+                seq: 0,
+                delta_qty: if i % 2 == 0 { 60. } else { -45. },
+                fee_rate: 0.0002,
+                archived_taker_fee_rate: None,
+                legacy_fee: false,
+                target_signal: 0,
+            })
+            .collect::<Vec<_>>();
+        let check = |deltas: &[VirtualDelta]| {
+            let db = crate::manager_db::ManagerDb::open(root.path()).unwrap();
+            let cache = contributions::Cache::new(BTreeSet::from(["one".into()]), db);
+            let run = |memo| {
+                let mut curve = TheoreticalNavTimeline::default();
+                replay_timeline(
+                    deltas,
+                    Default::default(),
+                    None,
+                    &store,
+                    start,
+                    start + 80 * MINUTE_US,
+                    100,
+                    start + 80 * MINUTE_US,
+                    false,
+                    memo,
+                    &mut curve,
+                )
+                .unwrap();
+                assert!(!curve.points.is_empty());
+                curve
+            };
+            assert_eq!(run(Some(&cache)), run(None));
+            cache.disk_hits.load(Ordering::Relaxed)
+        };
+        assert_eq!(check(&rows), 0);
+        assert!(check(&rows) > 0);
+        rows[0].fee_rate = -0.0001;
+        assert_eq!(check(&rows), 0);
+        rows[0].execution_model = ExecutionModel::StrategyTwap(5);
+        assert_eq!(check(&rows), 0);
+        for row in &mut rows {
+            row.source_id = "other".into();
+        }
+        assert_eq!(check(&rows), 0);
+    }
+
+    #[test]
     fn shared_blocks_match_full_fifo_across_accounts_rolls_and_revisions() {
         let (_dir, store, start) = fixture();
         let cache = contributions::Cache::default();

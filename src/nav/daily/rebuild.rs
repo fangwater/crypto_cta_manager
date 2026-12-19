@@ -619,6 +619,7 @@ fn build_from(
         results: Arc::new(crate::analysis::QueryCache::new(0)),
         mark_plans: Arc::new(crate::analysis::QueryCache::new(0)),
         pending_priced: Default::default(),
+        aggregate_store: None,
         daily: Some(daily.clone()),
         funding_fingerprints: BTreeMap::new(),
         funding_prefixes: BTreeMap::new(),

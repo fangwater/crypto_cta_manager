@@ -86,7 +86,7 @@ pub(crate) async fn replay_lock_async() -> ReplayGuard {
 }
 
 #[derive(Clone)]
-pub struct DailyFifoStore(ManagerDb);
+pub struct DailyFifoStore(pub(super) ManagerDb);
 impl std::fmt::Debug for DailyFifoStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("DailyFifoStore")
@@ -880,6 +880,7 @@ impl NavTimelineCache {
             results: Arc::new(crate::analysis::QueryCache::new(4)),
             mark_plans: Arc::new(crate::analysis::QueryCache::new(4)),
             pending_priced: Default::default(),
+            aggregate_store: Some(daily.clone()),
             daily: Some(daily),
             funding_fingerprints,
             funding_prefixes,
@@ -1039,6 +1040,7 @@ impl NavTimelineCache {
             results: Arc::new(crate::analysis::QueryCache::new(0)),
             mark_plans: Arc::new(crate::analysis::QueryCache::new(0)),
             pending_priced: Default::default(),
+            aggregate_store: self.aggregate_store.clone(),
             daily: None,
             funding_fingerprints: BTreeMap::new(),
             funding_prefixes: BTreeMap::new(),

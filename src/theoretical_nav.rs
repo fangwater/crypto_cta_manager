@@ -465,6 +465,10 @@ pub struct TheoreticalTargetCache {
 impl TheoreticalTargetCache {
     pub fn new(config: Arc<AppConfig>, archive: Arc<PositionArchive>) -> Arc<Self> {
         Arc::new(Self {
+            contributions: contributions::Cache::new(
+                config.dashboard.agg_trade_sources.clone(),
+                archive.manager_db().clone(),
+            ),
             archive,
             config,
             state: Mutex::new(TargetCacheState::default()),
@@ -473,7 +477,6 @@ impl TheoreticalTargetCache {
             processed_messages: AtomicU64::new(0),
             error: Mutex::new(None),
             changed: tokio::sync::Notify::new(),
-            contributions: Default::default(),
             curves: crate::analysis::QueryCache::new(16),
         })
     }
@@ -2039,14 +2042,14 @@ fn replay_timeline(
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 struct FifoLot {
     seq: i64,
     quantity: f64,
     entry_price: f64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct SymbolState {
     net_quantity: f64,
     realized_pnl_before_fee_quote: f64,

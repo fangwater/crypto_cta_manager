@@ -3,6 +3,9 @@
 //! Immutable price windows act as generation tokens, including for provisional
 //! weights. Marks are always evaluated on the requesting account's own axis.
 use super::*;
+use crate::agg_trade::{AggTrade, Slot};
+use crate::manager_db::ManagerDb;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Weak;
 
@@ -20,6 +23,9 @@ type Key = (i64, usize, u32, u64);
 #[derive(Default)]
 pub(super) struct Cache {
     entries: Mutex<Entries>,
+    disk: Option<(BTreeSet<String>, ManagerDb)>,
+    #[cfg(test)]
+    pub disk_hits: AtomicU64,
     #[cfg(test)]
     pub hits: AtomicU64,
 }
@@ -32,6 +38,13 @@ struct Entries {
 }
 
 impl Cache {
+    pub(super) fn new(sources: BTreeSet<String>, db: ManagerDb) -> Self {
+        Self {
+            disk: (!sources.is_empty()).then_some((sources, db)),
+            ..Default::default()
+        }
+    }
+
     fn insert(&self, key: Key, block: Arc<Block>) {
         let mut entries = self.entries.lock().unwrap();
         if let Some(old) = entries.by_key.insert(key, block.clone()) {
@@ -47,7 +60,7 @@ impl Cache {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct Point {
     inventory: Inventory,
     open: bool,
@@ -106,7 +119,7 @@ impl Input {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct Book(SymbolState, VecDeque<FifoLot>, Inventory);
 
 fn scaled(mut s: SymbolState, k: f64) -> SymbolState {
@@ -206,6 +219,18 @@ pub(super) struct Replay<'a> {
     pub misses: usize,
 }
 
+// Minutes of a single binding/market, packed together to avoid per-minute
+// disk IO. Never persist or compare process-local pointers.
+#[derive(Serialize, Deserialize)]
+struct Hour {
+    market: MarketKey,
+    first_ts_us: i64,
+    sides: Vec<[AggTrade; 2]>,
+    points: Vec<Point>,
+    after: Book,
+    scalable: bool,
+}
+
 impl<'a> Replay<'a> {
     pub fn new(
         cache: &'a Cache,
@@ -240,6 +265,45 @@ impl<'a> Replay<'a> {
             hits: 0,
             misses: 0,
         }
+    }
+
+    fn disk_slot(
+        &self,
+        jobs: &[usize],
+        inputs: &[Input],
+        start: i64,
+        len: usize,
+        before: &Book,
+    ) -> Option<Slot<'a>> {
+        let (enabled, db) = self.cache.disk.as_ref()?;
+        let d = &self.deltas[jobs[0]];
+        // Sparse blocks cost more to read than to replay. They still use
+        // the existing in-memory contribution cache.
+        if jobs.len() < 24 || !enabled.contains(&d.source_id) {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"theoretical-minute-v1");
+        hash.update(rmp_serde::to_vec(&(d.inventory_key(), start, len, before)).ok()?);
+        for (&i, input) in jobs.iter().zip(inputs) {
+            let p = self.schedules[i].as_ref()?;
+            hash.update(
+                rmp_serde::to_vec(&(
+                    &input.strategy,
+                    input.received,
+                    input.seq,
+                    input.minutes,
+                    input.quantity,
+                    input.fee,
+                    p.minutes(),
+                ))
+                .ok()?,
+            );
+            for slice in 0..p.minutes() {
+                hash.update(p.price(slice).unwrap_or(0.).to_be_bytes());
+            }
+        }
+        Some(Slot::new(db, hash))
     }
 
     pub fn advance(&mut self, ts: i64, markets: &mut [Market], count: &mut usize) -> Result<()> {
@@ -291,57 +355,100 @@ impl<'a> Replay<'a> {
                 self.cache.hits.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            self.misses += 1;
             let before = if retain {
                 Book::capture(m)
             } else {
                 Book::default()
             };
-            let mut scalable = true;
-            let mut points = Vec::with_capacity(len);
-            for j in 0..len {
-                let t = start + j as i64 * MINUTE_US;
-                for (&i, input) in jobs.iter().zip(&inputs) {
-                    let slice = (t - self.deltas[i].slice_ts_us(0)).div_euclid(MINUTE_US);
-                    if slice < 0 {
-                        break;
-                    }
-                    let p = self.schedules[i].as_ref().unwrap();
-                    if slice as usize >= p.minutes() {
-                        continue;
-                    }
-                    if let Some(price) = p.price(slice as usize) {
-                        *count += 1;
-                        m.0 = apply_checked(
-                            m.0,
-                            &mut m.1,
-                            &mut m.3,
-                            input.quantity,
-                            price,
-                            input.fee,
-                            |x| {
-                                // A dust decision must be invariant over all admitted scales.
-                                if scalable
-                                    && x != 0.0
-                                    && ((ZERO_EPSILON / 16.0..=ZERO_EPSILON * 16.0)
-                                        .contains(&x.abs())
-                                        || !(1e-200..=1e200).contains(&x.abs()))
-                                {
-                                    scalable = false;
-                                }
-                                clean_zero(x)
-                            },
-                        )?;
-                    }
-                }
-                points.push(Point::new(m));
-            }
-            let retain = retain && m.1.len() <= 1024;
-            let after = if retain {
-                Book::capture(m)
+            let slot = if retain {
+                self.disk_slot(jobs, &inputs, start, len, &before)
             } else {
-                Book::default()
+                None
             };
+            let (points, after, scalable) = if let Some(block) =
+                slot.as_ref().and_then(Slot::read::<Hour>)
+                && block.market == self.deltas[jobs[0]].inventory_key()
+                && block.first_ts_us == start
+                && block.points.len() == len
+                && block.sides.len() == len
+            {
+                block.after.restore(m, 1.);
+                self.hits += 1;
+                #[cfg(test)]
+                self.cache.disk_hits.fetch_add(1, Ordering::Relaxed);
+                (block.points, block.after, block.scalable)
+            } else {
+                self.misses += 1;
+                let mut sides = slot.as_ref().map(|_| vec![[AggTrade::default(); 2]; len]);
+                let mut scalable = true;
+                let mut points = Vec::with_capacity(len);
+                for j in 0..len {
+                    let t = start + j as i64 * MINUTE_US;
+                    for (&i, input) in jobs.iter().zip(&inputs) {
+                        let slice = (t - self.deltas[i].slice_ts_us(0)).div_euclid(MINUTE_US);
+                        if slice < 0 {
+                            break;
+                        }
+                        let p = self.schedules[i].as_ref().unwrap();
+                        if slice as usize >= p.minutes() {
+                            continue;
+                        }
+                        if let Some(price) = p.price(slice as usize) {
+                            *count += 1;
+                            if let Some(sides) = &mut sides {
+                                sides[j][usize::from(input.quantity < 0.)].add(
+                                    input.quantity.abs(),
+                                    price,
+                                    input.fee,
+                                );
+                            }
+                            m.0 = apply_checked(
+                                m.0,
+                                &mut m.1,
+                                &mut m.3,
+                                input.quantity,
+                                price,
+                                input.fee,
+                                |x| {
+                                    // A dust decision must be invariant over all admitted scales.
+                                    if scalable
+                                        && x != 0.0
+                                        && ((ZERO_EPSILON / 16.0..=ZERO_EPSILON * 16.0)
+                                            .contains(&x.abs())
+                                            || !(1e-200..=1e200).contains(&x.abs()))
+                                    {
+                                        scalable = false;
+                                    }
+                                    clean_zero(x)
+                                },
+                            )?;
+                        }
+                    }
+                    points.push(Point::new(m));
+                }
+                let retain = retain && m.1.len() <= 1024;
+                let after = if retain {
+                    Book::capture(m)
+                } else {
+                    Book::default()
+                };
+
+                if retain && let (Some(slot), Some(sides)) = (slot, sides) {
+                    let hour = Hour {
+                        market: self.deltas[jobs[0]].inventory_key(),
+                        first_ts_us: start,
+                        sides,
+                        points,
+                        after,
+                        scalable,
+                    };
+                    slot.save(&hour);
+                    (hour.points, hour.after, hour.scalable)
+                } else {
+                    (points, after, scalable)
+                }
+            };
+            let retain = retain && m.1.len() <= 1024;
             let bytes = 512
                 + (before.1.capacity() + after.1.capacity()) * size_of::<FifoLot>()
                 + points.capacity() * size_of::<Point>()
