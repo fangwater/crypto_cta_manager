@@ -1211,8 +1211,8 @@ async fn daily_equity_is_atomic_source_scoped_and_runs_once_per_shanghai_day() -
         .unwrap()
     };
     let rows = build(start + 2 * day, 120.0);
-    assert!(daily::save(&database.pool, &rows).await?);
-    assert!(!daily::save(&database.pool, &build(start + 2 * day, 999.0)).await?);
+    assert!(daily::save(&database.pool, &rows, None).await?);
+    assert!(!daily::save(&database.pool, &build(start + 2 * day, 999.0), None).await?);
     assert_eq!(daily::load(&database.pool, "test-source").await?, rows);
     assert!(
         daily::load(&database.pool, "hidden-source")
@@ -1222,11 +1222,11 @@ async fn daily_equity_is_atomic_source_scoped_and_runs_once_per_shanghai_day() -
     let next = build(start + 3 * day, 130.0);
     let mut invalid = next.clone();
     invalid.last_mut().unwrap().boundary_ts_ms += 1;
-    assert!(daily::save(&database.pool, &invalid).await.is_err());
+    assert!(daily::save(&database.pool, &invalid, None).await.is_err());
     assert_eq!(daily::load(&database.pool, "test-source").await?, rows);
     let (a, b) = tokio::join!(
-        daily::save(&database.pool, &next),
-        daily::save(&database.pool, &next)
+        daily::save(&database.pool, &next, None),
+        daily::save(&database.pool, &next, None)
     );
     assert_ne!(a?, b?);
     assert_eq!(daily::load(&database.pool, "test-source").await?, next);
