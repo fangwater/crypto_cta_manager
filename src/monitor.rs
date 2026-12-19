@@ -375,7 +375,7 @@ pub async fn run(
         .join("run/monitor-readers");
     let mut protected = vec![config.kline.rocksdb_path.as_path()];
     protected.extend(config.sources.iter().map(|s| s.rocksdb_path.as_path()));
-    let readers = Arc::new(ReaderPool::new(&root, &protected)?);
+    let readers = Arc::new(ReaderPool::monitor(&root, &protected)?);
     let market = MarketFeed::spawn(venues);
     let viz = VizSnapshotClient::new(config.order_config.request_timeout_secs)?;
     let redis = RedisRuntime::connect(config.redis.clone())?;
@@ -416,6 +416,7 @@ pub async fn run(
         ),
     ];
     let poll_interval = Duration::from_secs(config.monitor.poll_interval_secs);
+    let mut memory_sample = Instant::now();
 
     loop {
         let issues = check_once(
@@ -509,6 +510,23 @@ pub async fn run(
             }
         }
 
+        if Instant::now() >= memory_sample {
+            let readers = readers.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                readers.log_memory();
+                // After a complete poll, return idle glibc pages from decoding
+                // order reports and Viz snapshots. No reader is closed.
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                unsafe {
+                    libc::malloc_trim(0);
+                }
+            })
+            .await
+            {
+                warn!(%error, "failed to sample CTA monitor memory");
+            }
+            memory_sample = Instant::now() + Duration::from_secs(300);
+        }
         if once {
             return Ok(());
         }
@@ -724,6 +742,10 @@ struct SourceCheckResult {
     checked_at_us: i64,
 }
 
+// Limit transient order buffers and blocking worker arenas, independently of
+// the async per-source Viz and Redis checks. Hold through worker cancellation.
+static ORDER_SCANS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
+
 async fn check_source(
     readers: Arc<ReaderPool>,
     source: SourceConfig,
@@ -741,7 +763,9 @@ async fn check_source(
     let order_monitor = monitor.clone();
     let scan_pool = readers.clone();
     let scan_watch = watch.clone();
+    let permit = ORDER_SCANS.acquire().await.expect("order scan semaphore");
     match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let families = RECENT_COLUMN_FAMILIES
             .into_iter()
             .chain([NATIVE_FILL_REPAIRS_CF])
@@ -892,7 +916,9 @@ async fn check_source(
     if issues.iter().any(|i| i.key.starts_with("orders:stale:")) {
         let path = source.rocksdb_path.clone();
         let limit = monitor.recent_order_records;
+        let permit = ORDER_SCANS.acquire().await.expect("order scan semaphore");
         match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             readers.read(&path, &RECENT_COLUMN_FAMILIES.map(str::to_owned), |db| {
                 let rows = latest_column_families(db, &RECENT_COLUMN_FAMILIES, limit)?;
                 Ok(terminal_confirmations(&rows))

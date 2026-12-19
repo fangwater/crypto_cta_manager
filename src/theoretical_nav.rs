@@ -48,7 +48,7 @@ impl TimelineWait {
 mod close_marks;
 mod contributions;
 mod delta_rows;
-use delta_rows::{DeltaRows, offset};
+use delta_rows::{DeltaRows, Flags, offset};
 mod inventory;
 mod minute_sweep;
 mod strategy;
@@ -263,14 +263,13 @@ struct DeltaTerms {
 struct IndexedDelta {
     terms: Arc<DeltaTerms>,
     received_at_us: i64,
-    seq: u32,
-    target_signal: i32,
     delta_qty: f64,
 }
 
 impl IndexedDelta {
     fn for_query(
         &self,
+        flags: Flags,
         model: ExecutionModel,
         rates: &BTreeMap<String, TheoreticalFeeRates>,
     ) -> Result<VirtualDelta> {
@@ -302,11 +301,11 @@ impl IndexedDelta {
             strategy_name: terms.target.strategy_name.clone(),
             archived_taker_fee_rate,
             received_at_us: self.received_at_us,
-            seq: self.seq,
+            seq: flags.seq,
             delta_qty: self.delta_qty,
             fee_rate,
             legacy_fee: archived_fee.is_none(),
-            target_signal: self.target_signal,
+            target_signal: flags.target_signal,
         })
     }
 }
@@ -352,18 +351,16 @@ struct TargetCacheState {
 impl TargetCacheState {
     fn delta_storage(&self) -> (usize, usize) {
         let count = self.deltas.len() + self.tail_deltas.len();
-        let slots = self.deltas.capacity() + self.tail_deltas.capacity();
-        (count, slots * std::mem::size_of::<IndexedDelta>())
+        (
+            count,
+            self.deltas.buffer_bytes() + self.tail_deltas.buffer_bytes(),
+        )
     }
 
     /// Retention is a physical prefix removal, not new target content. Keep the
     /// exact cumulative values and retire each old delta once, without replay.
     fn retire_before(&mut self, floor: (i64, u32)) -> Result<()> {
-        while self
-            .deltas
-            .front()
-            .is_some_and(|d| (d.received_at_us, d.seq) < floor)
-        {
+        while self.deltas.front_key().is_some_and(|key| key < floor) {
             let delta = self.deltas.pop_front().unwrap();
             let index = self
                 .markets
@@ -907,10 +904,10 @@ impl TheoreticalTargetCache {
             selected.sort_unstable();
             let mut deltas = Vec::new();
             for (tail, position) in selected {
-                let delta = if tail {
-                    &state.tail_deltas[position]
+                let (delta, flags) = if tail {
+                    state.tail_deltas.row(position)
                 } else {
-                    &state.deltas[position]
+                    state.deltas.row(position)
                 };
                 if strategy
                     .as_deref()
@@ -939,7 +936,7 @@ impl TheoreticalTargetCache {
                     {
                         overlapping.insert(&delta.terms.market);
                     }
-                    deltas.push(delta.for_query(model, &fee_rates)?);
+                    deltas.push(delta.for_query(flags, model, &fee_rates)?);
                 }
             }
             let mut opening_windows = OpeningWindows::new();
@@ -1087,13 +1084,17 @@ fn ingest_target(
                         .clears
                         .push_back(index.retired_count + index.positions.len());
                 }
-                state.deltas.push_back(IndexedDelta {
-                    terms,
-                    received_at_us: next.received_at_us,
-                    seq: next.update_seq,
-                    delta_qty: quantity,
-                    target_signal,
-                });
+                state.deltas.push_back(
+                    IndexedDelta {
+                        terms,
+                        received_at_us: next.received_at_us,
+                        delta_qty: quantity,
+                    },
+                    Flags {
+                        seq: next.update_seq,
+                        target_signal,
+                    },
+                );
                 index.positions.push_back(position as u32);
                 index.cumulative_quantity.push_back(
                     index
@@ -2651,21 +2652,21 @@ mod tests {
         let original_deltas: Vec<_> = state
             .deltas
             .iter()
-            .filter(|d| d.terms.market.0 == original_id)
+            .filter(|(d, _)| d.terms.market.0 == original_id)
             .collect();
         assert_eq!(original_deltas.len(), 2);
-        assert_eq!(original_deltas[0].terms.market.1, "1000PEPEUSDT");
-        assert_eq!(original_deltas[0].delta_qty, 6.0);
+        assert_eq!(original_deltas[0].0.terms.market.1, "1000PEPEUSDT");
+        assert_eq!(original_deltas[0].0.delta_qty, 6.0);
         let bybit_deltas: Vec<_> = state
             .deltas
             .iter()
-            .filter(|d| d.terms.market.0 == "proxy_bybit")
+            .filter(|(d, _)| d.terms.market.0 == "proxy_bybit")
             .collect();
         assert_eq!(bybit_deltas.len(), 1);
-        assert_eq!(bybit_deltas[0].terms.market.1, "PEPEUSDT");
-        assert_eq!(bybit_deltas[0].terms.market.2, "bybit-futures");
-        assert_eq!(bybit_deltas[0].delta_qty, 8000.0); // shares are already frozen
-        assert_eq!(bybit_deltas[0].target_signal, -1);
+        assert_eq!(bybit_deltas[0].0.terms.market.1, "PEPEUSDT");
+        assert_eq!(bybit_deltas[0].0.terms.market.2, "bybit-futures");
+        assert_eq!(bybit_deltas[0].0.delta_qty, 8000.0); // shares are already frozen
+        assert_eq!(bybit_deltas[0].1.target_signal, -1);
         projected
             .target_projection
             .as_mut()
@@ -2677,7 +2678,7 @@ mod tests {
             .unwrap();
         ingest_target(&config, &mut state, &archive.latest().unwrap().unwrap()).unwrap();
         assert_eq!(state.deltas.len(), 4);
-        assert_eq!(state.deltas.back().unwrap().delta_qty, -8000.0);
+        assert_eq!(state.deltas[3].delta_qty, -8000.0);
     }
 
     #[test]
@@ -2714,8 +2715,10 @@ mod tests {
         }
         assert_eq!(state.delta_terms.len(), 3);
         assert!(Arc::ptr_eq(&state.deltas[0].terms, &state.deltas[2].terms));
-        for (delta, fee) in state.deltas.iter().zip(archived) {
-            let projected = delta.for_query(ExecutionModel::Twap5m, &rates).unwrap();
+        for ((delta, flags), fee) in state.deltas.iter().zip(archived) {
+            let projected = delta
+                .for_query(flags, ExecutionModel::Twap5m, &rates)
+                .unwrap();
             assert_eq!(projected.fee_rate.to_bits(), fee.unwrap_or(0.001).to_bits());
             assert_eq!(projected.legacy_fee, fee.is_none());
             assert_eq!(projected.delta_qty, 1.0);
@@ -2723,7 +2726,7 @@ mod tests {
         let deltas = state
             .deltas
             .iter()
-            .map(|row| row.for_query(ExecutionModel::InstantTaker, &rates))
+            .map(|(row, flags)| row.for_query(flags, ExecutionModel::InstantTaker, &rates))
             .collect::<Result<Vec<_>>>()
             .unwrap();
         let fills = deltas

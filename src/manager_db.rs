@@ -2,7 +2,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use rocksdb::{DBCompressionType, DBWithThreadMode, MultiThreaded, Options};
+use rocksdb::{
+    BlockBasedOptions, Cache, DBCompressionType, DBWithThreadMode, MultiThreaded, Options,
+};
+
+const MANAGER_CACHE_BYTES: usize = 96 * 1024 * 1024;
 
 pub type ManagerRocksDb = DBWithThreadMode<MultiThreaded>;
 
@@ -16,6 +20,7 @@ const MANAGER_WAL_FLUSH_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 #[derive(Clone)]
 pub struct ManagerDb {
     db: Arc<ManagerRocksDb>,
+    cache: Cache,
     path: PathBuf,
 }
 
@@ -40,14 +45,16 @@ impl ManagerDb {
         if !existing.iter().any(|name| name == POSITION_UPDATES_CF) {
             existing.push(POSITION_UPDATES_CF.to_string());
         }
+        let cache = Cache::new_lru_cache(MANAGER_CACHE_BYTES);
         let cf_opts = existing
             .iter()
-            .map(|name| (name.as_str(), cf_options()))
+            .map(|name| (name.as_str(), cached_options(cf_options(), &cache)))
             .collect::<Vec<_>>();
         let db = ManagerRocksDb::open_cf_with_opts(&db_opts, path, cf_opts)
             .with_context(|| format!("failed to open Manager RocksDB {}", path.display()))?;
         Ok(Self {
             db: Arc::new(db),
+            cache,
             path: path.to_path_buf(),
         })
     }
@@ -65,9 +72,25 @@ impl ManagerDb {
             return Ok(());
         }
         self.db
-            .create_cf(name, &cf_options())
+            .create_cf(name, &cached_options(cf_options(), &self.cache))
             .with_context(|| format!("failed to create Manager column family {name}"))?;
         Ok(())
+    }
+
+    pub(crate) fn log_memory(&self) {
+        let Ok(mut usage) = rocksdb::perf::MemoryUsageBuilder::new() else {
+            return;
+        };
+        usage.add_db(self.db());
+        if let Ok(stats) = usage.build() {
+            tracing::info!(
+                block_cache_bytes = self.cache.get_usage(),
+                pinned_cache_bytes = self.cache.get_pinned_usage(),
+                memtable_bytes = stats.approximate_mem_table_total(),
+                table_reader_bytes = stats.approximate_mem_table_readers_total(),
+                "Manager RocksDB memory estimate"
+            );
+        }
     }
 
     pub fn column_families(&self) -> Result<Vec<String>> {
@@ -116,6 +139,19 @@ pub fn db_options() -> Options {
     opts
 }
 
+// Block cache includes evictable index/filter blocks. SST handle lifetime,
+// WAL recovery and the amount of data in a memtable are separate concerns.
+pub(crate) fn cached_options(mut opts: Options, cache: &Cache) -> Options {
+    let mut table = BlockBasedOptions::default();
+    table.set_block_cache(cache);
+    table.set_cache_index_and_filter_blocks(true);
+    table.set_pin_top_level_index_and_filter(false);
+    opts.set_block_based_table_factory(&table);
+    // Many quiet symbol CFs and WAL generations never fill a 1 MiB arena.
+    opts.set_arena_block_size(256 * 1024);
+    opts
+}
+
 pub fn cf_options() -> Options {
     let mut opts = Options::default();
     opts.set_max_open_files(4096);
@@ -160,6 +196,29 @@ mod tests {
         assert!(first.as_slice() < second.as_slice());
         assert!(second.as_slice() < later.as_slice());
         assert_eq!(decode_seq_key(&second), Some((1_700_000_000_000_001, 1)));
+    }
+
+    #[test]
+    fn dynamic_and_reopened_families_charge_one_cache() {
+        let dir = TempDir::new().unwrap();
+        for phase in 0..2 {
+            let db = ManagerDb::open(dir.path()).unwrap();
+            for name in ["one", "two"] {
+                db.ensure_column_family(name).unwrap();
+                let cf = db.db().cf_handle(name).unwrap();
+                if phase == 0 {
+                    db.db().put_cf(&cf, b"key", name.as_bytes()).unwrap();
+                    db.db().flush_cf(&cf).unwrap();
+                }
+                let before = db.cache.get_usage();
+                assert_eq!(
+                    db.db().get_cf(&cf, b"key").unwrap().unwrap(),
+                    name.as_bytes()
+                );
+                assert!(db.cache.get_usage() > before);
+            }
+            db.log_memory();
+        }
     }
 
     #[test]

@@ -39,7 +39,7 @@ fn fingerprint_seed(prepared: &PreparedSourceEvents) -> Result<Sha256> {
 
 fn fingerprint_fill(hash: &mut Sha256, fill: &PreparedFill) {
     let e = &fill.event;
-    for text in [&e.record_key, &e.symbol, &e.from_key_text] {
+    for text in [e.record_key.as_str(), e.symbol.as_str(), &e.from_key_text] {
         hash.update((text.len() as u64).to_be_bytes());
         hash.update(text.as_bytes());
     }
@@ -260,7 +260,7 @@ impl NavTimelineCache {
             .filter_map(|i| {
                 let fill = &fills[i];
                 let e = &fill.event;
-                (matches!(e.venue_code, 1 | 3) && e.symbol == symbol).then(|| serde_json::json!({
+                (matches!(e.venue_code, 1 | 3) && e.symbol.as_str() == symbol).then(|| serde_json::json!({
                     "fill_ts_us": fill.fill_ts_us(),
                     "receive_ts_us": e.event_ts_us,
                     "signed_qty": if fill.side == Side::Buy { e.amount_update } else { -e.amount_update },
@@ -543,7 +543,7 @@ impl NavTimelineCache {
                     .filter(|i| {
                         let event = &fills[*i].event;
                         event.venue_code == venue
-                            && event.symbol == rate.symbol
+                            && event.symbol.as_str() == rate.symbol
                             && event.order_type_code != INTERNAL_CROSS_ORDER_TYPE_CODE
                     })
                     .count();

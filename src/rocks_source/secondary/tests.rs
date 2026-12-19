@@ -419,3 +419,71 @@ fn refuses_scratch_inside_source_before_creating_it() {
     assert!(pool.read(&path, &["fills".into()], |_| Ok(())).is_err());
     assert!(!root.exists());
 }
+
+#[test]
+fn shared_cache_does_not_mix_identical_keys_across_sources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = ReaderPool::monitor(&tmp.path().join("readers"), &[]).unwrap();
+    let paths = ["one", "two"].map(|name| tmp.path().join(name));
+    for (i, path) in paths.iter().enumerate() {
+        let db = primary(path, &["fills"]);
+        let cf = db.cf_handle("fills").unwrap();
+        db.put_cf(cf, b"key", [i as u8; 4096]).unwrap();
+        db.flush_cf(cf).unwrap();
+        let before = pool.cache.get_usage();
+        assert_eq!(
+            rows(&pool, path, "fills")[b"key".as_slice()],
+            [i as u8; 4096]
+        );
+        assert!(pool.cache.get_usage() > before);
+    }
+    pool.log_memory();
+    for (i, path) in paths.iter().enumerate() {
+        assert_eq!(
+            rows(&pool, path, "fills")[b"key".as_slice()],
+            [i as u8; 4096]
+        );
+    }
+}
+
+#[test]
+#[ignore = "27 synthetic accounts; run alone with --nocapture"]
+fn resident_secondary_cache_benchmark() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = (0..27).map(|i| tmp.path().join(i.to_string())).collect();
+    for (i, path) in paths.iter().enumerate() {
+        let db = primary(path, &["fills"]);
+        let cf = db.cf_handle("fills").unwrap();
+        let mut batch = rocksdb::WriteBatch::default();
+        for key in 0_u32..2048 {
+            batch.put_cf(cf, key.to_be_bytes(), [i as u8; 4096]);
+        }
+        db.write(batch).unwrap();
+        db.flush_cf(cf).unwrap();
+    }
+    let pool = ReaderPool::monitor(&tmp.path().join("readers"), &[]).unwrap();
+    let before = crate::analysis::test_anon_kib();
+    for limit in [2048, 100, 100] {
+        let start = Instant::now();
+        for (i, path) in paths.iter().enumerate() {
+            pool.read(path, &["fills".into()], |db| {
+                let cf = db.cf_handle("fills").unwrap();
+                let mut seen = 0;
+                for row in db.iterator_cf(cf, rocksdb::IteratorMode::End).take(limit) {
+                    assert_eq!(row?.1.as_ref(), &[i as u8; 4096]);
+                    seen += 1;
+                }
+                assert_eq!(seen, limit);
+                Ok(())
+            })
+            .unwrap();
+        }
+        println!(
+            "sources=27 rows_per_source={limit} elapsed_ms={} cache_kib={} anon_growth_kib={}",
+            start.elapsed().as_millis(),
+            pool.cache.get_usage() / 1024,
+            crate::analysis::test_anon_kib() as i64 - before as i64
+        );
+        assert!(pool.cache.get_usage() <= MONITOR_CACHE_BYTES);
+    }
+}

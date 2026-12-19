@@ -121,7 +121,7 @@ impl TimelineSourceState {
             for s in [
                 e.symbol.as_str(),
                 e.venue.as_str(),
-                e.from_key_text.as_str(),
+                e.from_key_text.as_ref(),
             ] {
                 hash.update((s.len() as u64).to_be_bytes());
                 hash.update(s.as_bytes());

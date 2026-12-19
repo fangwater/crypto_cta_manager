@@ -8,8 +8,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use rocksdb::{BlockBasedOptions, Cache, ColumnFamilyDescriptor, DB, Options};
+use rocksdb::{Cache, ColumnFamilyDescriptor, DB, Options};
 
+const WEB_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MONITOR_CACHE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_READERS: usize = 32;
 const IDLE_RETENTION: Duration = Duration::from_secs(300);
 
@@ -98,11 +100,22 @@ struct Registry {
     closed: bool,
 }
 
-#[derive(Default)]
 pub(crate) struct ReaderPool {
+    cache: Cache,
     registry: Mutex<Registry>,
     #[cfg(test)]
     opens: std::sync::atomic::AtomicUsize,
+}
+
+impl Default for ReaderPool {
+    fn default() -> Self {
+        Self {
+            cache: Cache::new_lru_cache(WEB_CACHE_BYTES),
+            registry: Mutex::default(),
+            #[cfg(test)]
+            opens: Default::default(),
+        }
+    }
 }
 
 static READERS: OnceLock<ReaderPool> = OnceLock::new();
@@ -157,6 +170,49 @@ impl ReaderPool {
         pool.registry.lock().unwrap_or_else(|e| e.into_inner()).root = Some(root);
         Ok(pool)
     }
+    pub(crate) fn monitor(root: &Path, protected: &[&Path]) -> Result<Self> {
+        let mut pool = Self::new(root, protected)?;
+        pool.cache = Cache::new_lru_cache(MONITOR_CACHE_BYTES);
+        Ok(pool)
+    }
+
+    pub(crate) fn log_memory(&self) {
+        // Don't wait for a long replay, pin an idle entry across other scans,
+        // or keep the registry locked while querying RocksDB.
+        let slots: Vec<_> = self
+            .registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .values()
+            .map(|entry| Arc::downgrade(&entry.reader))
+            .collect();
+        let mut sampled = 0;
+        let mut memtable_bytes = 0;
+        let mut table_reader_bytes = 0;
+        for slot in &slots {
+            let Some(slot) = slot.upgrade() else { continue };
+            let Ok(guard) = slot.try_lock() else { continue };
+            let Some(reader) = guard.as_ref() else {
+                continue;
+            };
+            if let Ok(stats) = rocksdb::perf::get_memory_usage_stats(Some(&[&reader.db]), None) {
+                sampled += 1;
+                memtable_bytes += stats.mem_table_total;
+                table_reader_bytes += stats.mem_table_readers_total;
+            }
+        }
+        tracing::info!(
+            sampled,
+            slots = slots.len(),
+            memtable_bytes,
+            table_reader_bytes,
+            block_cache_bytes = self.cache.get_usage(),
+            pinned_cache_bytes = self.cache.get_pinned_usage(),
+            "Exec secondary RocksDB memory estimate"
+        );
+    }
+
     fn acquire(&self, primary: &Path) -> Result<(ReaderSlot, PathBuf)> {
         let now = Instant::now();
         let mut retired = Vec::new();
@@ -233,12 +289,8 @@ impl ReaderPool {
         options.set_max_file_opening_threads(1);
         options.set_max_log_file_size(1024 * 1024);
         options.set_keep_log_file_num(2);
-        let cache = Cache::new_lru_cache(8 * 1024 * 1024);
         let descriptors = families.iter().map(|name| {
-            let mut cf = Options::default();
-            let mut table = BlockBasedOptions::default();
-            table.set_block_cache(&cache);
-            cf.set_block_based_table_factory(&table);
+            let cf = crate::manager_db::cached_options(Options::default(), &self.cache);
             ColumnFamilyDescriptor::new(name, cf)
         });
         let started = Instant::now();
@@ -340,6 +392,10 @@ impl ReaderPool {
         ensure!(unchanged, "source changed during secondary scan");
         result
     }
+}
+
+pub(crate) fn log_reader_memory() {
+    readers().log_memory();
 }
 
 pub(super) fn read<T>(

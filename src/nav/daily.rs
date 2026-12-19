@@ -593,59 +593,52 @@ fn load_history_window_from(
 
 impl NavSourceHistory {
     pub(crate) fn symbol_index_events(&self) -> impl Iterator<Item = &NavEvent> {
+        // A retained history already observed every order, including non-fills.
         self.symbol_index_events
             .iter()
-            .chain(self.events.iter())
+            .chain(
+                self.retained_from_us
+                    .is_none()
+                    .then_some(&self.events)
+                    .into_iter()
+                    .flatten(),
+            )
             .map(AsRef::as_ref)
     }
+
     fn retain_since(&mut self, boundary: i64) {
-        self.funding_starts = self.funding_symbols();
-        let mut representatives: BTreeMap<(String, i16), [Option<Arc<NavEvent>>; 3]> =
-            BTreeMap::new();
-        for e in self.symbol_index_events.iter().chain(self.events.iter()) {
-            let slots = representatives
-                .entry((e.symbol.as_str().to_owned(), e.venue_code))
-                .or_default();
-            if slots[0]
-                .as_ref()
-                .is_none_or(|old| e.event_ts_us < old.event_ts_us)
-            {
-                slots[0] = Some(e.clone());
-            }
-            if e.amount_update > 0.0 {
-                if slots[1]
-                    .as_ref()
-                    .is_none_or(|old| fifo_ts_us(e) < fifo_ts_us(old))
-                {
-                    slots[1] = Some(e.clone());
-                }
-                if slots[2]
-                    .as_ref()
-                    .is_none_or(|old| fifo_ts_us(e) > fifo_ts_us(old))
-                {
-                    slots[2] = Some(e.clone());
-                }
-            }
+        // Both full and incremental reads attach HistoryMetadata before trimming.
+        // On a normal poll the existing vector already meets the same Shanghai
+        // boundary. Keep its persistent chunks shared with the previous generation.
+        let changed = self.change.take();
+        if self.retained_from_us != Some(boundary)
+            || changed.as_ref().is_some_and(|c| {
+                c.events
+                    .iter()
+                    .any(|e| fifo_ts_us(e) < boundary && e.event_ts_us < boundary)
+            })
+        {
+            self.events = self
+                .events
+                .iter()
+                .filter(|e| fifo_ts_us(e) >= boundary || e.event_ts_us >= boundary)
+                .cloned()
+                .collect();
         }
-        self.symbol_index_events = representatives.into_values().flatten().flatten().collect();
-        self.events = self
-            .events
-            .iter()
-            .filter(|e| fifo_ts_us(e) >= boundary || e.event_ts_us >= boundary)
-            .cloned()
-            .collect();
-        let keys = self
-            .events
-            .iter()
-            .map(|e| e.liquidity_key())
-            .collect::<BTreeSet<_>>();
-        self.liquidity_by_order = self
-            .liquidity_by_order
-            .iter()
-            .filter(|(k, _)| keys.contains(*k))
-            .map(|(k, v)| (k.clone(), *v))
-            .collect();
-        self.change = None;
+        // Live readers join roles onto the fills, leaving this map empty.
+        if !self.liquidity_by_order.is_empty() {
+            let keys = self
+                .events
+                .iter()
+                .map(|e| e.liquidity_key())
+                .collect::<BTreeSet<_>>();
+            self.liquidity_by_order = self
+                .liquidity_by_order
+                .iter()
+                .filter(|(k, _)| keys.contains(*k))
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+        }
         self.retained_from_us = Some(boundary);
     }
 }
@@ -852,13 +845,22 @@ impl NavTimelineCache {
             funding_prefixes.insert(source.id.clone(), Arc::new(prefixes));
             daily.persist(&built, &source.id, now)?;
             built.retain_recent_fifo(&source.id, boundary, now)?;
+            let prune_legacy = state.history.retained_from_us != Some(boundary)
+                || state.history.change.as_ref().is_some_and(|change| {
+                    change
+                        .events
+                        .iter()
+                        .any(|e| e.fill_liquidity.is_none() && fifo_ts_us(e) < boundary)
+                });
             state.history.retain_since(boundary);
-            state.legacy_fill_times = state
-                .legacy_fill_times
-                .iter()
-                .filter(|(_, ts)| **ts >= boundary)
-                .map(|(k, v)| (k.clone(), *v))
-                .collect();
+            if prune_legacy {
+                state.legacy_fill_times = state
+                    .legacy_fill_times
+                    .iter()
+                    .filter(|(_, ts)| **ts >= boundary)
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect();
+            }
             let mut compact = state.history.clone();
             compact.allocations = allocations.get(&source.id).cloned().unwrap_or_default();
             info!(source_id=%source.id, retained_from_us=boundary, cached_events=compact.events.len(),
@@ -869,6 +871,8 @@ impl NavTimelineCache {
             sources.extend(built.sources);
             inputs.extend(built.inputs);
         }
+        daily.0.log_memory();
+        rocks_source::log_reader_memory();
         store.sources = staged;
         Ok(Self {
             config,
@@ -1168,6 +1172,55 @@ impl NavSourceHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn same_day_keeps_shared_events_and_trims_both_clocks_on_rollover() {
+        let fill = |received, executed, qty| {
+            Arc::<NavEvent>::from(crate::nav::tests::event_at(
+                received, executed, "BTCUSDT", 1, 1, 100., qty,
+            ))
+        };
+        let mut history = NavSourceHistory::default();
+        let mut metadata = HistoryMetadata::default();
+        let mut zero = fill(10, 10, 0.);
+        Arc::make_mut(&mut zero).create_ts_us = 5;
+        metadata.observe(&zero);
+        for i in 100..300 {
+            let event = fill(i, i, 1.);
+            metadata.observe(&event);
+            history.events.push_back(event);
+        }
+        metadata.attach(&mut history);
+        history.retain_since(100);
+        let previous = history.clone();
+        history.retain_since(100);
+        assert!(history.events.ptr_eq(&previous.events));
+        let mut metadata = HistoryMetadata::from_history(&history);
+        let events = vec![fill(90, 80, 1.), fill(99, 310, 1.), fill(320, 95, 1.)];
+        for e in &events {
+            metadata.observe(e);
+            history.events.push_back(e.clone());
+        }
+        metadata.attach(&mut history);
+        history.change = Some(Arc::new(HistoryChange {
+            previous_revision: 0,
+            events,
+            earliest_liquidity_fill_ts_us: None,
+            liquidity_changes: BTreeMap::new(),
+        }));
+        history.retain_since(100);
+        assert_eq!(history.events.len(), 202);
+        assert!(history.change.is_none());
+        history.retain_since(300);
+        assert_eq!(history.events.len(), 2);
+        assert_eq!(previous.events.len(), 200);
+        assert_eq!(history.funding_symbols()["BTCUSDT"], 5);
+        let reps = history.symbol_index_events().collect::<Vec<_>>();
+        assert_eq!(reps.len(), 3);
+        assert_eq!(reps[0].event_ts_us, 10);
+        assert_eq!(fifo_ts_us(reps[1]), 80);
+        assert_eq!(fifo_ts_us(reps[2]), 310);
+    }
+
     #[test]
     fn daily_keys_are_source_scoped_ordered_and_shanghai_aligned() {
         let day = day_start(1_790_000_000_000_000);

@@ -22,6 +22,7 @@ use crate::snapshot::{PositionSnapshot, StrategyPositionSnapshot};
 mod aggregate;
 pub mod allocation;
 pub mod daily;
+mod event_text;
 mod funding_estimate;
 pub mod minute_marks;
 pub mod paced;
@@ -42,17 +43,18 @@ pub(crate) struct NavEvent {
     pub create_ts_us: i64,
     pub update_ts_us: i64,
     pub signal_ts_us: i64,
-    pub symbol: CompactString,
+    pub symbol: event_text::Label,
     pub client_order_id: i64,
     pub venue_code: i16,
-    pub venue: CompactString,
+    pub venue: event_text::Label,
     pub order_type_code: i16,
     pub side_code: i16,
     #[serde(with = "event_float_bits")]
     pub price: f64,
     #[serde(with = "event_float_bits")]
     pub amount_update: f64,
-    pub from_key_text: CompactString,
+    #[serde(deserialize_with = "event_text::deserialize_owner")]
+    pub from_key_text: Arc<str>,
     pub fill_liquidity: Option<crate::model::FillLiquidity>,
     /// Joined role for a legacy fill; the complete exchange report is discarded.
     pub report_liquidity: Option<crate::model::FillLiquidity>,
@@ -71,7 +73,11 @@ mod event_float_bits {
 
 impl NavEvent {
     fn liquidity_key(&self) -> LiquidityOrderKey {
-        (self.symbol.clone(), self.venue_code, self.client_order_id)
+        (
+            self.symbol.as_str().into(),
+            self.venue_code,
+            self.client_order_id,
+        )
     }
 }
 
@@ -91,7 +97,7 @@ impl From<UniformOrderEvent> for NavEvent {
             side_code: event.side_code,
             price: event.price,
             amount_update: event.amount_update,
-            from_key_text: event.from_key_text.into(),
+            from_key_text: event_text::owner(&event.from_key_text),
             fill_liquidity: event.fill_liquidity,
             report_liquidity: None,
         }
@@ -220,6 +226,10 @@ impl NavSourceHistory {
 
     pub(crate) fn funding_symbols(&self) -> BTreeMap<String, i64> {
         let mut symbols = self.funding_starts.clone();
+        if self.retained_from_us.is_some() {
+            // HistoryMetadata observed even the zero-fill orders before trimming.
+            return symbols;
+        }
         for event in &self.events {
             // Order decoding names venue 1 `BinanceFutures`; the source's
             // `binance-futures` configuration label is a different namespace.
@@ -1871,7 +1881,7 @@ impl VenueState {
         liquidity: LiquidityRole,
         fill_ts_us: i64,
     ) -> Result<()> {
-        if self.venue != event.venue {
+        if self.venue != event.venue.as_str() {
             bail!(
                 "venue code {} changed name from {:?} to {:?}",
                 self.venue_code,
@@ -2609,26 +2619,25 @@ impl IncrementalSourceHistory {
         let mut metadata = HistoryMetadata::from_history(&self.history);
         let mut roles = self.history.liquidity_by_order.clone();
 
-        for e in &self.history.events {
-            if e.fill_liquidity.is_none()
-                && let Some(role) = e.report_liquidity
-            {
-                roles.insert(
-                    e.liquidity_key(),
-                    match role {
-                        crate::model::FillLiquidity::Maker => LiquidityRole::Maker,
-                        crate::model::FillLiquidity::Taker => LiquidityRole::Taker,
-                        crate::model::FillLiquidity::Unknown => LiquidityRole::Unknown,
-                    },
-                );
+        if self.has_legacy_fills {
+            for e in &self.history.events {
+                if e.fill_liquidity.is_none()
+                    && let Some(role) = e.report_liquidity
+                {
+                    roles.insert(
+                        e.liquidity_key(),
+                        match role {
+                            crate::model::FillLiquidity::Maker => LiquidityRole::Maker,
+                            crate::model::FillLiquidity::Taker => LiquidityRole::Taker,
+                            crate::model::FillLiquidity::Unknown => LiquidityRole::Unknown,
+                        },
+                    );
+                }
             }
         }
-
-        let mut wanted = self
-            .legacy_fill_times
-            .keys()
-            .cloned()
-            .collect::<BTreeSet<_>>();
+        // The retained map already indexes legacy clients. Only new clients
+        // need a temporary set during this scan.
+        let mut wanted = BTreeSet::new();
         let mut changed_roles = BTreeSet::new();
         let mut scanned_record_count = 0usize;
         let mut scanned = BTreeMap::<String, (BTreeSet<Vec<u8>>, Option<i64>)>::new();
@@ -2681,11 +2690,13 @@ impl IncrementalSourceHistory {
                         .history
                         .retained_from_us
                         .is_some_and(|bound| event.trade_ts_us <= 0 || event.trade_ts_us < bound);
-                    let relevant = wanted.contains(&(
+                    let client = (
                         crate::exec_routing::target_symbol(&event.symbol, event.venue_code).into(),
                         event.venue_code,
                         event.client_order_id,
-                    ));
+                    );
+                    let relevant =
+                        self.legacy_fill_times.contains_key(&client) || wanted.contains(&client);
                     unretained_role |= old_report
                         && !relevant
                         && event.cumulative_filled_quantity > 0.0
@@ -5525,12 +5536,9 @@ mod tests {
             ],
         );
         let history = load_source_history(&source).unwrap();
-        assert!(
-            history
-                .events
-                .iter()
-                .any(|event| { event.symbol == "BTCUSDT" && event.venue == "BinanceFutures" })
-        );
+        assert!(history.events.iter().any(|event| {
+            event.symbol.as_str() == "BTCUSDT" && event.venue.as_str() == "BinanceFutures"
+        }));
         assert_eq!(
             history.funding_symbols(),
             BTreeMap::from([("BTCUSDT".into(), 12), ("ETHUSDC".into(), 30)])
