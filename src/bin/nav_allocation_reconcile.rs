@@ -485,6 +485,7 @@ async fn main() -> Result<()> {
     // Hold just one projection at a time. Both use exactly the same frozen
     // fills, anchors, fees and prior corrections, even on a live source.
     drop(cache);
+    let prior_allocations = existing.get(&args.source).cloned();
     let mut revised = existing;
     let list = revised.entry(args.source.clone()).or_default();
     Arc::make_mut(list).push(candidate.clone());
@@ -542,6 +543,10 @@ async fn main() -> Result<()> {
         Ok(())
     })?;
     if args.apply {
+        ensure!(
+            nav::allocation::load(&pool).await?.get(&args.source) == prior_allocations.as_ref(),
+            "allocation history changed during verification; capture a fresh candidate"
+        );
         nav::allocation::insert(
             &pool,
             &candidate,
