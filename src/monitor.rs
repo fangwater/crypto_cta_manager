@@ -857,8 +857,8 @@ async fn check_source(
                             .map(|row| ((row.strategy_name.as_str(), row.symbol.as_str()), row))
                             .collect::<HashMap<_, _>>();
                         issues.retain(|issue| {
-                            !stale_limits.get(&issue.key).is_some_and(|order| {
-                                working_paced_limit(order, &live, &monitor, now)
+                            !stale_limits.get(&issue.key).is_some_and(|(order, filled)| {
+                                working_paced_limit(order, *filled, &live, &monitor, now)
                             })
                         });
                     }
@@ -1107,6 +1107,41 @@ fn check_orders(
     .0
 }
 
+// Only a complete, independently confirmed partial fill may reduce the
+// quantity that the current Paced owners must still be working.
+#[derive(Default)]
+struct PartialProgress {
+    new_count: usize,
+    uniform: f64,
+    reported: Option<(i64, f64)>,
+    conflict: bool,
+}
+
+impl PartialProgress {
+    fn report(&mut self, order_id: i64, cumulative: f64) {
+        if order_id <= 0 || !cumulative.is_finite() || cumulative <= 0. {
+            self.conflict = true;
+            return;
+        }
+        let (id, amount) = self.reported.get_or_insert((order_id, cumulative));
+        self.conflict |= *id != order_id;
+        *amount = amount.max(cumulative);
+    }
+
+    fn verified(&self, event: &UniformOrderEvent) -> Option<f64> {
+        let (_, cumulative) = self.reported?;
+        (!self.conflict
+            && self.new_count == 1
+            && event.status == "PARTIALLY_FILLED"
+            && event.amount_update > 0.
+            && event.amount_update <= self.uniform
+            && cumulative < event.amount_initial
+            && self.uniform < event.amount_initial
+            && (self.uniform - cumulative).abs() <= 1e-9 * cumulative)
+            .then_some(cumulative)
+    }
+}
+
 fn scan_orders(
     source: &SourceConfig,
     monitor: &MonitorConfig,
@@ -1114,11 +1149,12 @@ fn scan_orders(
     now_us: i64,
     repair_db: Option<&rocksdb::DB>,
     watch: &mut FillWatch,
-) -> (Vec<MonitorIssue>, HashMap<String, UniformOrderEvent>) {
+) -> (Vec<MonitorIssue>, HashMap<String, (UniformOrderEvent, f64)>) {
     let mut stale_limits = HashMap::new();
     let mut issues = Vec::new();
     let mut latest_orders = HashMap::<i64, (UniformOrderEvent, &RawRocksRecord)>::new();
     let mut order_activity = HashMap::<i64, i64>::new();
+    let mut partial = HashMap::<i64, PartialProgress>::new();
     let mut terminal_order_ids = HashSet::<i64>::new();
     let mut decode_failures = 0usize;
     for record in records.get("uniform_orders").into_iter().flatten() {
@@ -1132,6 +1168,23 @@ fn scan_orders(
                     .entry(event.client_order_id)
                     .and_modify(|value| *value = (*value).max(activity))
                     .or_insert(activity);
+                if event.order_type == "LIMIT"
+                    && matches!(event.status.as_str(), "NEW" | "PARTIALLY_FILLED")
+                {
+                    let progress = partial.entry(event.client_order_id).or_default();
+                    if let Some((other, _)) = latest_orders.get(&event.client_order_id) {
+                        progress.conflict |= other.symbol != event.symbol
+                            || other.side_code != event.side_code
+                            || other.venue_code != event.venue_code
+                            || other.amount_initial != event.amount_initial;
+                    }
+                    if event.status == "NEW" {
+                        progress.new_count += 1;
+                        progress.conflict |= event.amount_update != 0.;
+                    } else {
+                        progress.uniform += event.amount_update;
+                    }
+                }
                 latest_orders
                     .entry(event.client_order_id)
                     .and_modify(|(previous, previous_record)| {
@@ -1166,18 +1219,38 @@ fn scan_orders(
             Err(_) => decode_failures += 1,
         }
     }
-    for record in records.get(TRADE_UPDATES_CF).into_iter().flatten().chain(
-        records
-            .get(TRADE_UPDATES_UNMATCHED_CF)
-            .into_iter()
-            .flatten(),
-    ) {
+    for (matched, record) in records
+        .get(TRADE_UPDATES_CF)
+        .into_iter()
+        .flatten()
+        .map(|r| (true, r))
+        .chain(
+            records
+                .get(TRADE_UPDATES_UNMATCHED_CF)
+                .into_iter()
+                .flatten()
+                .map(|r| (false, r)),
+        )
+    {
         match decode_trade_update(&record.key, &record.value) {
             Ok(event) => {
                 order_activity
                     .entry(event.client_order_id)
                     .and_modify(|value| *value = (*value).max(event.event_ts_us))
                     .or_insert(event.event_ts_us);
+                if let Some(progress) = partial.get_mut(&event.client_order_id)
+                    && event.status_code == Some(1)
+                    && let Some((order, _)) = latest_orders.get(&event.client_order_id)
+                {
+                    progress.conflict |= order.symbol != event.symbol
+                        || order.side_code != event.side_code
+                        || order.venue_code != event.venue_code;
+                    if matched {
+                        progress.report(event.order_id, event.cumulative_filled_quantity);
+                    } else {
+                        progress.conflict = true;
+                    }
+                }
                 if event.status_code.is_some_and(is_terminal_raw_status_code) {
                     terminal_order_ids.insert(event.client_order_id);
                 }
@@ -1251,8 +1324,22 @@ fn scan_orders(
                     age_us / 1_000_000
                 ),
             );
-            if event.status == "NEW" && event.order_type == "LIMIT" {
-                stale_limits.insert(stale.key.clone(), event.clone());
+            if event.order_type == "LIMIT" {
+                let filled = if event.status == "NEW"
+                    && event.amount_update == 0.
+                    && partial
+                        .get(&event.client_order_id)
+                        .is_some_and(|p| !p.conflict && p.uniform == 0. && p.reported.is_none())
+                {
+                    Some(0.)
+                } else {
+                    partial
+                        .get(&event.client_order_id)
+                        .and_then(|p| p.verified(event))
+                };
+                if let Some(filled) = filled {
+                    stale_limits.insert(stale.key.clone(), (event.clone(), filled));
+                }
             }
             issues.push(stale);
         }
@@ -1501,16 +1588,25 @@ fn row_matches_paced_plan(
 }
 
 // A resting NEW maker can be quiet for the whole Paced window. Never extend
-// partial fills, unknown statuses, old generations or an unconfirmed owner.
+// unverified fills, unknown statuses, old generations or an unconfirmed owner.
 fn working_paced_limit(
     order: &UniformOrderEvent,
+    filled: f64,
     live: &HashMap<(&str, &str), &crate::viz_snapshot::ExecStateRowSnapshot>,
     monitor: &MonitorConfig,
     now_us: i64,
 ) -> bool {
-    if order.status != "NEW"
+    let valid_progress = match order.status.as_str() {
+        "NEW" => filled == 0. && order.amount_update == 0.,
+        "PARTIALLY_FILLED" => {
+            order.amount_update > 0.
+                && filled >= order.amount_update
+                && filled < order.amount_initial
+        }
+        _ => false,
+    };
+    if !valid_progress
         || order.order_type != "LIMIT"
-        || order.amount_update != 0.
         || !order.amount_initial.is_finite()
         || order.amount_initial <= 0.
     {
@@ -1552,7 +1648,7 @@ fn working_paced_limit(
     } else {
         quantity(&order.from_key_text, None)
     };
-    available.is_some_and(|q| q + monitor.position_tolerance >= order.amount_initial)
+    available.is_some_and(|q| q + monitor.position_tolerance >= order.amount_initial - filled)
 }
 
 fn check_position(
@@ -3368,6 +3464,63 @@ mod tests {
     }
 
     #[test]
+    fn partial_limit_needs_new_and_matching_cumulative_trade_before_extending() {
+        let start = 1_800_000_000_000;
+        let t = start * 1000 + 1_000_000;
+        let now = t + 300_000_000;
+        let monitor = MonitorConfig::default();
+        let source = test_source("binance-futures");
+        let scan = |include_new: bool, cf: &str, reported: f64| {
+            let mut rows = vec![
+                uniform_record(t + 2, 42, 0.25, 2),
+                uniform_record(t + 1, 42, 0.25, 2),
+            ];
+            if include_new {
+                rows.push(uniform_record(t, 42, 0., 1));
+            }
+            let mut trade = unmatched_trade_record(t + 2, 42, 123, reported);
+            *trade.value.last_mut().unwrap() = 1;
+            let records = BTreeMap::from([
+                ("uniform_orders".to_owned(), rows),
+                (cf.to_owned(), vec![trade]),
+            ]);
+            let (issues, limits) = scan_orders(
+                &source,
+                &monitor,
+                &records,
+                now,
+                None,
+                &mut FillWatch::default(),
+            );
+            assert!(issues.iter().any(|i| i.key.starts_with("orders:stale:")));
+            limits.into_values().next()
+        };
+        assert!(scan(false, TRADE_UPDATES_CF, 0.5).is_none());
+        assert!(scan(true, TRADE_UPDATES_UNMATCHED_CF, 0.5).is_none());
+        assert!(scan(true, TRADE_UPDATES_CF, 0.25).is_none());
+        assert!(scan(true, TRADE_UPDATES_CF, 0.75).is_none());
+        let (mut event, filled) = scan(true, TRADE_UPDATES_CF, 0.5).unwrap();
+        assert_eq!(filled, 0.5);
+        event.from_key_text = "batch_exec:slow".into();
+        for (live_qty, expected) in [(0.5, true), (0.49, false), (-0.5, false)] {
+            let mut row = position_row("slow", "BTCUSDT", 0., 5., 4., live_qty, Some(0.), start);
+            row.estimated_completion_ts_ms = start + 3_600_000;
+            let live = HashMap::from([(("slow", "BTCUSDT"), &row)]);
+            assert_eq!(
+                working_paced_limit(&event, filled, &live, &monitor, now),
+                expected
+            );
+            assert!(!working_paced_limit(
+                &event,
+                filled,
+                &live,
+                &monitor,
+                now + 3_600_000_000
+            ));
+        }
+    }
+
+    #[test]
     fn quiet_limit_requires_matching_live_owner_within_deadline() {
         let start = 1_800_000_000_000;
         let now = (start + 600_000) * 1000;
@@ -3378,31 +3531,32 @@ mod tests {
         let mut row = position_row("slow", "BTCUSDT", 0., 5., 4., 1., Some(0.), start);
         row.estimated_completion_ts_ms = start + 3_600_000;
         let live = HashMap::from([(("slow", "BTCUSDT"), &row)]);
-        assert!(working_paced_limit(&event, &live, &monitor, now));
+        assert!(working_paced_limit(&event, 0., &live, &monitor, now));
         assert!(!working_paced_limit(
             &event,
+            0.,
             &live,
             &monitor,
             now + 3_600_000_000
         ));
         event.side = "SELL".into();
-        assert!(!working_paced_limit(&event, &live, &monitor, now));
+        assert!(!working_paced_limit(&event, 0., &live, &monitor, now));
         event.side = "BUY".into();
         event.signal_ts_us = start * 1000 - 1000;
-        assert!(!working_paced_limit(&event, &live, &monitor, now));
+        assert!(!working_paced_limit(&event, 0., &live, &monitor, now));
         event.signal_ts_us = start * 1000 + 1000;
         event.status = "PARTIALLY_FILLED".into();
-        assert!(!working_paced_limit(&event, &live, &monitor, now));
+        assert!(!working_paced_limit(&event, 0., &live, &monitor, now));
         event.status = "NEW".into();
         event.amount_initial = 2.;
-        assert!(!working_paced_limit(&event, &live, &monitor, now));
+        assert!(!working_paced_limit(&event, 0., &live, &monitor, now));
         event.from_key_text = r#"paced_exec:[["batch_exec:slow",1800000000000000,1,0],["batch_exec:other",1800000000000000,1,0]]"#.into();
-        assert!(!working_paced_limit(&event, &live, &monitor, now));
+        assert!(!working_paced_limit(&event, 0., &live, &monitor, now));
         let mut other = row.clone();
         other.strategy_name = "other".into();
         let mut live = live;
         live.insert(("other", "BTCUSDT"), &other);
-        assert!(working_paced_limit(&event, &live, &monitor, now));
+        assert!(working_paced_limit(&event, 0., &live, &monitor, now));
     }
 
     #[test]
