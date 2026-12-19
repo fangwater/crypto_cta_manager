@@ -21,6 +21,20 @@ that the last affected member cleared. The independent filesystem watchdog
 has its own process. The Manager FIFO handoff file is
 `run/manager-ledger.json`. The ledger comparison requires a fresh scan after
 the Exec positions settle and a discrepancy over 200 USDT for 900 seconds.
+For ledger incidents the repeat interval is a minimum. The monitor keeps
+unresolved items during active execution, missing coverage and delayed scans.
+Repeat delivery requires a fresh comparable discrepancy from a different
+Manager scan. A held item shows its last comparison time. Delivery failures
+remain retryable. Ledger freshness, filesystem escalation and order alerts
+have separate checks.
+
+After a monitor restart the previous in-memory incident state is unavailable.
+Verify repaired markets by replaying through the exact saved Viz timestamp,
+then check the next successful dashboard refresh and the new monitor logs.
+A single dry run cannot verify a condition with a 900-second grace period.
+If one source changes during a scan, Manager retains the previous dashboard.
+The incremental cursors for the entire refresh advance together on success,
+so retrying includes the unpublished fills of earlier sources.
 
 ## One-time daily equity correction
 

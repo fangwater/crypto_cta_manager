@@ -685,11 +685,18 @@ impl NavTimelineCache {
         let mut histories = BTreeMap::new();
         let mut funding_fingerprints = BTreeMap::new();
         let mut funding_prefixes = BTreeMap::new();
+        // Publish incremental cursors with their corresponding timeline generation.
+        // A later source can fail during catch-up. Advancing earlier cursors would
+        // skip their pending delta on retry and force unrelated full replays.
+        // The event and legacy-fill collections share their immutable nodes.
+        let mut staged = BTreeMap::new();
         for source in config.sources.iter().filter(|s| s.enabled) {
             let mut scoped = config.clone();
             scoped.sources.retain(|s| s.id == source.id);
             // Refresh only this source without removing other incremental readers.
-            let state = store.sources.entry(source.id.clone()).or_default();
+            let state = staged
+                .entry(source.id.clone())
+                .or_insert_with(|| store.sources.get(&source.id).cloned().unwrap_or_default());
             let present = source.rocksdb_path.join("CURRENT").is_file();
             let cold = present && (state.db_identity.is_none() || state.full_rebuild_required);
             if !source.rocksdb_path.join("CURRENT").is_file() {
@@ -862,9 +869,7 @@ impl NavTimelineCache {
             sources.extend(built.sources);
             inputs.extend(built.inputs);
         }
-        store
-            .sources
-            .retain(|id, _| config.sources.iter().any(|s| s.enabled && &s.id == id));
+        store.sources = staged;
         Ok(Self {
             config,
             snapshots,

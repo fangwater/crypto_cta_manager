@@ -2440,7 +2440,7 @@ impl ColumnFamilyCheckpoint {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct IncrementalSourceHistory {
     /// Contents of the RocksDB IDENTITY file this history was built from; a
     /// changed identity means the database was recreated and must be rescanned.
@@ -9186,6 +9186,65 @@ mod tests {
                 assert_eq!(actual, expected);
             }
         }
+    }
+
+    #[test]
+    fn failed_daily_refresh_does_not_advance_another_sources_cursor() {
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        let db = crate::manager_db::ManagerDb::open(&temp.path().join("manager")).unwrap();
+        let daily = Arc::new(daily::DailyFifoStore::open(db).unwrap());
+        let config = app_config(vec![source_at("a", &a, 0.0), source_at("b", &b, 0.0)]);
+        let now = 1_790_000_000_000_000;
+        let fill = |t| strategy_event_at(t, t, "BTCUSDT", 1, 1, 100.0, 1.0, "alpha");
+        for path in [&a, &b] {
+            write_events(path, &[fill(now - 100)]);
+        }
+        let refresh = |store: &mut NavHistoryStore, previous: Option<&NavTimelineCache>| {
+            NavTimelineCache::refresh_daily(
+                config.clone(),
+                Arc::default(),
+                Arc::default(),
+                &BTreeMap::new(),
+                store,
+                previous,
+                daily.clone(),
+                now,
+            )
+        };
+        let mut store = NavHistoryStore::default();
+        let first = refresh(&mut store, None).unwrap();
+        let revision = first.histories["a"].revision;
+        write_events(&a, &[fill(now - 50)]);
+        {
+            let db = open_uniform_orders_db(&b);
+            db.put_cf(
+                db.cf_handle(UNIFORM_ORDERS_CF).unwrap(),
+                fill(now - 50).record_key.as_bytes(),
+                b"truncated",
+            )
+            .unwrap();
+        }
+        assert!(refresh(&mut store, Some(&first)).is_err());
+        assert_eq!(store.sources["a"].history.revision, revision);
+        write_events(&b, &[fill(now - 50)]);
+        write_events(&a, &[fill(now - 10)]);
+        let retry = refresh(&mut store, Some(&first)).unwrap();
+        assert_eq!(
+            retry.histories["a"].checkpoint_epoch,
+            first.histories["a"].checkpoint_epoch
+        );
+        assert_eq!(retry.histories["a"].events.len(), 3);
+        assert_eq!(retry.histories["b"].events.len(), 2);
+        let full = NavTimelineCache::build(
+            config.clone(),
+            Arc::default(),
+            Arc::default(),
+            Arc::new(load_nav_source_histories(&config, &[]).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(retry.dashboard_report(), full.dashboard_report());
     }
 
     #[test]
