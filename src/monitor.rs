@@ -23,7 +23,7 @@ use crate::model::{
     UniformOrderEvent, decode_order_update, decode_trade_update, decode_uniform_order,
 };
 use crate::redis_runtime::{ExecTargetSnapshot, RedisRuntime};
-use crate::rocks_source::{RawRocksRecord, latest_column_families, with_read_only_source};
+use crate::rocks_source::{RawRocksRecord, ReaderPool, latest_column_families};
 use crate::viz_snapshot::{ExecStateSnapshot, VizSnapshotClient};
 
 pub mod disk;
@@ -363,6 +363,15 @@ pub async fn run(
             vec![source.venue.clone()]
         }))
         .collect::<Vec<_>>();
+    let root = config
+        .kline
+        .rocksdb_path
+        .parent()
+        .context("missing Manager storage parent")?
+        .join("run/monitor-readers");
+    let mut protected = vec![config.kline.rocksdb_path.as_path()];
+    protected.extend(config.sources.iter().map(|s| s.rocksdb_path.as_path()));
+    let readers = Arc::new(ReaderPool::new(&root, &protected)?);
     let market = MarketFeed::spawn(venues);
     let viz = VizSnapshotClient::new(config.order_config.request_timeout_secs)?;
     let redis = RedisRuntime::connect(config.redis.clone())?;
@@ -397,6 +406,7 @@ pub async fn run(
 
     loop {
         let issues = check_once(
+            &readers,
             &config,
             &enabled_sources,
             &market,
@@ -500,6 +510,7 @@ pub async fn run(
 }
 
 async fn check_once(
+    readers: &Arc<ReaderPool>,
     config: &AppConfig,
     sources: &[SourceConfig],
     market: &MarketFeed,
@@ -520,7 +531,10 @@ async fn check_once(
         let monitor = config.monitor.clone();
         let viz = viz.clone();
         let redis = redis.clone();
-        tasks.spawn(async move { check_source(source, monitor, viz, redis, check_position).await });
+        let readers = readers.clone();
+        tasks.spawn(async move {
+            check_source(readers, source, monitor, viz, redis, check_position).await
+        });
     }
     while let Some(result) = tasks.join_next().await {
         match result {
@@ -552,8 +566,49 @@ async fn check_once(
             )),
         }
     }
-    issues.sort_by(|left, right| left.key.cmp(&right.key));
-    issues
+    group_incidents(issues)
+}
+
+// Keep one repeat/recovery clock per account and cause, even if individual
+// strategies or client order IDs rotate during an ongoing incident.
+fn group_incidents(mut issues: Vec<MonitorIssue>) -> Vec<MonitorIssue> {
+    issues.sort_by(|a, b| a.key.cmp(&b.key));
+    let mut grouped = BTreeMap::<String, Vec<MonitorIssue>>::new();
+    let mut result = vec![];
+    for item in issues {
+        if let Some(prefix) = [
+            "position:paced-overdue:",
+            "orders:stale:",
+            "position:account:",
+        ]
+        .into_iter()
+        .find(|prefix| item.key.starts_with(prefix))
+        .filter(|_| !item.informational && item.initial_delay_secs == 0)
+        {
+            grouped
+                .entry(format!("{prefix}{}", item.source_id))
+                .or_default()
+                .push(item);
+        } else {
+            result.push(item);
+        }
+    }
+    for (key, items) in grouped {
+        let mut incident = items[0].clone();
+        incident.key = key;
+        if items.len() > 1 {
+            let examples = items
+                .iter()
+                .take(3)
+                .map(|v| v.message.as_str())
+                .collect::<Vec<_>>()
+                .join("；");
+            incident.message = format!("同账户同类异常共 {} 项，{}", items.len(), examples);
+        }
+        result.push(incident);
+    }
+    result.sort_by(|a, b| a.key.cmp(&b.key));
+    result
 }
 
 fn check_market(config: &AppConfig, market: &MarketFeed, now_us: i64) -> Vec<MonitorIssue> {
@@ -654,6 +709,7 @@ struct SourceCheckResult {
 }
 
 async fn check_source(
+    readers: Arc<ReaderPool>,
     source: SourceConfig,
     monitor: MonitorConfig,
     viz: VizSnapshotClient,
@@ -666,8 +722,14 @@ async fn check_source(
     let mut stale_limits = HashMap::new();
     let order_source = source.clone();
     let order_monitor = monitor.clone();
+    let scan_pool = readers.clone();
     match tokio::task::spawn_blocking(move || {
-        with_read_only_source(&order_source.rocksdb_path, |db| {
+        let families = RECENT_COLUMN_FAMILIES
+            .into_iter()
+            .chain([NATIVE_FILL_REPAIRS_CF])
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        scan_pool.read(&order_source.rocksdb_path, &families, |db| {
             let records = latest_column_families(
                 db,
                 &RECENT_COLUMN_FAMILIES,
@@ -798,12 +860,69 @@ async fn check_source(
             }
         }
     }
+    // A cancellation can land between the initial scan and the Viz read,
+    // especially at a new target generation. Require positive terminal evidence.
+    if issues.iter().any(|i| i.key.starts_with("orders:stale:")) {
+        let path = source.rocksdb_path.clone();
+        let limit = monitor.recent_order_records;
+        match tokio::task::spawn_blocking(move || {
+            readers.read(&path, &RECENT_COLUMN_FAMILIES.map(str::to_owned), |db| {
+                let rows = latest_column_families(db, &RECENT_COLUMN_FAMILIES, limit)?;
+                Ok(terminal_confirmations(&rows))
+            })
+        })
+        .await
+        {
+            Ok(Ok(confirmed)) => issues.retain(|i| {
+                !i.key
+                    .strip_prefix("orders:stale:")
+                    .and_then(|s| s.split_once(':'))
+                    .and_then(|(id, _)| id.parse::<i64>().ok())
+                    .is_some_and(|id| confirmed.contains(&id))
+            }),
+            _ => {
+                warn!(source_id = %source.id,"cannot recheck stale orders, retaining initial alerts")
+            }
+        }
+    }
     SourceCheckResult {
         source,
         issues,
         snapshot: position_snapshot,
         checked_at_us: unix_time_us(),
     }
+}
+
+fn terminal_confirmations(rows: &BTreeMap<String, Vec<RawRocksRecord>>) -> HashSet<i64> {
+    let mut ids = HashSet::new();
+    for (name, records) in rows {
+        for r in records {
+            let id = match name.as_str() {
+                "uniform_orders" => decode_uniform_order(&r.key, &r.value)
+                    .ok()
+                    .filter(|e| is_terminal_order_status(&e.status))
+                    .map(|e| e.client_order_id),
+                ORDER_UPDATES_CF | ORDER_UPDATES_UNMATCHED_CF => {
+                    decode_order_update(&r.key, &r.value)
+                        .ok()
+                        .filter(|e| {
+                            is_terminal_raw_status_code(e.status_code)
+                                || is_terminal_order_status(&e.raw_status)
+                        })
+                        .map(|e| e.client_order_id)
+                }
+                TRADE_UPDATES_CF | TRADE_UPDATES_UNMATCHED_CF => {
+                    decode_trade_update(&r.key, &r.value)
+                        .ok()
+                        .filter(|e| e.status_code.is_some_and(is_terminal_raw_status_code))
+                        .map(|e| e.client_order_id)
+                }
+                _ => None,
+            };
+            ids.extend(id.filter(|id| *id != 0));
+        }
+    }
+    ids
 }
 
 #[derive(Deserialize)]
@@ -1042,7 +1161,9 @@ fn scan_orders(
             format!("订单事件最近窗口有 {decode_failures} 条无法解码记录"),
         ));
     }
-    issues.extend(check_unmatched_fills(source, monitor, records, now_us));
+    issues.extend(verify_unmatched_fills(
+        source, monitor, records, now_us, repair_db,
+    ));
 
     for (event, record) in latest_orders.values() {
         if is_terminal_order_status(&event.status)
@@ -1118,11 +1239,62 @@ fn record_key_ts_us(key: &[u8]) -> Option<i64> {
 /// is covered when recent `uniform_orders` rows of the same client order id,
 /// or an external forced-close row naming its exchange order id, already carry
 /// at least its cumulative quantity as positive `amount_update` increments.
+#[cfg(test)]
 fn check_unmatched_fills(
     source: &SourceConfig,
     monitor: &MonitorConfig,
     records: &BTreeMap<String, Vec<RawRocksRecord>>,
     now_us: i64,
+) -> Option<MonitorIssue> {
+    verify_unmatched_fills(source, monitor, records, now_us, None)
+}
+
+#[derive(Default)]
+struct FillCoverage {
+    by_client: HashMap<(i16, String, i16, i64), f64>,
+    by_exchange: HashMap<(i16, String, i16, i64), f64>,
+}
+
+impl FillCoverage {
+    fn add(&mut self, event: UniformOrderEvent) {
+        if !event.amount_update.is_finite() || event.amount_update <= 0. {
+            return;
+        }
+        let identity = |id| (event.venue_code, event.symbol.clone(), event.side_code, id);
+        if event.client_order_id != 0 {
+            *self
+                .by_client
+                .entry(identity(event.client_order_id))
+                .or_default() += event.amount_update;
+        }
+        if let Some(id) = event
+            .from_key_text
+            .split(':')
+            .find_map(|part| part.strip_prefix("order="))
+            .and_then(|id| id.parse::<i64>().ok())
+        {
+            *self.by_exchange.entry(identity(id)).or_default() += event.amount_update;
+        }
+    }
+    fn covers(&self, e: &crate::model::TradeUpdateEvent) -> bool {
+        let covered = |map: &HashMap<_, f64>, id| {
+            id != 0
+                && map
+                    .get(&(e.venue_code, e.symbol.clone(), e.side_code, id))
+                    .is_some_and(|qty| {
+                        *qty + e.cumulative_filled_quantity * 1e-9 >= e.cumulative_filled_quantity
+                    })
+        };
+        covered(&self.by_client, e.client_order_id) || covered(&self.by_exchange, e.order_id)
+    }
+}
+
+fn verify_unmatched_fills(
+    source: &SourceConfig,
+    monitor: &MonitorConfig,
+    records: &BTreeMap<String, Vec<RawRocksRecord>>,
+    now_us: i64,
+    db: Option<&rocksdb::DB>,
 ) -> Option<MonitorIssue> {
     let uniform = records
         .get("uniform_orders")
@@ -1138,25 +1310,10 @@ fn check_unmatched_fills(
     } else {
         i64::MIN
     };
-    let mut filled_by_client = HashMap::<i64, f64>::new();
-    let mut filled_by_exchange = HashMap::<i64, f64>::new();
+    let mut coverage = FillCoverage::default();
     for record in uniform {
-        let Ok(event) = decode_uniform_order(&record.key, &record.value) else {
-            continue;
-        };
-        if !(event.amount_update > 0.0) {
-            continue;
-        }
-        if event.client_order_id != 0 {
-            *filled_by_client.entry(event.client_order_id).or_default() += event.amount_update;
-        }
-        if let Some(order_id) = event
-            .from_key_text
-            .split(':')
-            .find_map(|part| part.strip_prefix("order="))
-            .and_then(|id| id.parse::<i64>().ok())
-        {
-            *filled_by_exchange.entry(order_id).or_default() += event.amount_update;
+        if let Ok(e) = decode_uniform_order(&record.key, &record.value) {
+            coverage.add(e);
         }
     }
     let window_start = now_us.saturating_sub(seconds_to_us(monitor.unmatched_fill_window_secs));
@@ -1176,18 +1333,45 @@ fn check_unmatched_fills(
         {
             continue;
         }
-        let tolerance = event.cumulative_filled_quantity * 1e-9;
-        let covered = |filled: &HashMap<i64, f64>, id: i64| {
-            id != 0
-                && filled
-                    .get(&id)
-                    .is_some_and(|qty| *qty + tolerance >= event.cumulative_filled_quantity)
-        };
-        if !covered(&filled_by_client, event.client_order_id)
-            && !covered(&filled_by_exchange, event.order_id)
-        {
+        if !coverage.covers(&event) {
             uncovered.push(event);
         }
+    }
+    // Unmatched reports can be newer than the corresponding matched fill.
+    // Only on a suspected gap, page backwards below the physical key boundary
+    // in this same frozen DB view. Never count a boundary record twice.
+    if !uncovered.is_empty()
+        && covered_from_us != i64::MIN
+        && let Some(db) = db
+        && let Some(cf) = db.cf_handle("uniform_orders")
+    {
+        let boundary = format!("{covered_from_us:020}");
+        let mut opts = rocksdb::ReadOptions::default();
+        opts.fill_cache(false);
+        opts.set_iterate_upper_bound(boundary.as_bytes().to_vec());
+        let oldest = window_start.saturating_sub(seconds_to_us(monitor.unmatched_fill_window_secs));
+        opts.set_iterate_lower_bound(format!("{:020}", oldest.max(0)).into_bytes());
+        for item in db
+            .iterator_cf_opt(cf, opts, rocksdb::IteratorMode::End)
+            .take(20_000)
+        {
+            let Ok((key, value)) = item else {
+                return Some(issue(
+                    "orders",
+                    "fill-verification",
+                    source,
+                    "无法读取历史成交，未完成订单核验",
+                ));
+            };
+            let Ok(event) = decode_uniform_order(&key, &value) else {
+                continue;
+            };
+            if event.amount_update <= 0. {
+                continue;
+            }
+            coverage.add(event);
+        }
+        uncovered.retain(|e| !coverage.covers(e));
     }
     let latest = uncovered.iter().map(|event| event.record_ts_us).max()?;
     let orders = uncovered
@@ -1208,7 +1392,7 @@ fn check_unmatched_fills(
         "unmatched-fill",
         source,
         format!(
-            "最近 {} 秒有 {} 条成交只写入 {TRADE_UPDATES_UNMATCHED_CF}（{} 个订单，{}），uniform_orders 无对应成交，Manager 仓位将缺失这些成交；最新记录 {latest_text}",
+            "最近 {} 秒有 {} 条成交只写入 {TRADE_UPDATES_UNMATCHED_CF}（{} 个订单，{}），在核验范围内未找到足额的 uniform_orders 成交，请核对 Manager 仓位；最新记录 {latest_text}",
             monitor.unmatched_fill_window_secs,
             uncovered.len(),
             orders.len(),
@@ -2882,6 +3066,91 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn unmatched_report_just_inside_window_rechecks_older_fill_exactly_once() {
+        let now = 10_000_000_000i64;
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = rocksdb::Options::default();
+        opts.create_if_missing(true);
+        opts.create_missing_column_families(true);
+        let db = rocksdb::DB::open_cf(&opts, dir.path(), ["uniform_orders"]).unwrap();
+        let cf = db.cf_handle("uniform_orders").unwrap();
+        let at = now - 1_600_000_000;
+        let older = uniform_record(at - 810_000, 7, 47., 2);
+        let edge = uniform_record(at, 7, 1., 2);
+        for r in [&older, &edge] {
+            db.put_cf(cf, &r.key, &r.value).unwrap();
+        }
+        let source = test_source("binance-futures");
+        let monitor = MonitorConfig {
+            recent_order_records: 1,
+            ..Default::default()
+        };
+        let check = |id, qty| {
+            let mut records = latest_column_families(&db, &["uniform_orders"], 1).unwrap();
+            records.insert(
+                TRADE_UPDATES_UNMATCHED_CF.into(),
+                vec![unmatched_trade_record(at + 544, id, 70, qty)],
+            );
+            verify_unmatched_fills(&source, &monitor, &records, now, Some(&db))
+        };
+        assert!(check(7, 48.).is_none());
+        assert!(check(7, 49.).is_some());
+        assert!(check(8, 48.).is_some());
+    }
+
+    #[test]
+    fn terminal_recheck_requires_the_same_order_and_a_final_status() {
+        let at = 1_000_000_000;
+        let rows = BTreeMap::from([
+            (
+                ORDER_UPDATES_UNMATCHED_CF.to_string(),
+                vec![order_update_record(at, 42, 2)],
+            ),
+            (
+                "uniform_orders".to_string(),
+                vec![uniform_record(at, 43, 0., 1), uniform_record(at, 44, 1., 3)],
+            ),
+        ]);
+        assert_eq!(terminal_confirmations(&rows), HashSet::from([42, 44]));
+    }
+
+    #[test]
+    fn overdue_strategies_share_one_reminder_until_the_whole_incident_recovers() {
+        let fault = |id: &str, name: &str| {
+            MonitorIssue::new("position", &format!("paced-overdue:{name}"), id, name)
+        };
+        let issues = group_incidents(vec![
+            fault("a", "one"),
+            fault("a", "two"),
+            fault("b", "three"),
+            MonitorIssue::new("orders", "stale:123", "a", "order"),
+        ]);
+        assert_eq!(issues.len(), 3);
+        let incident = issues
+            .iter()
+            .find(|i| i.key == "position:paced-overdue:a")
+            .unwrap();
+        assert!(incident.message.contains("one") && incident.message.contains("two"));
+        let mut tracker = AlertTracker::default();
+        let t = Instant::now();
+        let first = tracker.pending(std::slice::from_ref(incident), t, 600);
+        assert_eq!(first.len(), 1);
+        tracker.mark_sent(&first, t);
+        let next = group_incidents(vec![fault("a", "two")]);
+        assert!(
+            tracker
+                .pending(&next, t + Duration::from_secs(599), 600)
+                .is_empty()
+        );
+        let repeat = tracker.pending(&next, t + Duration::from_secs(600), 600);
+        assert_eq!(repeat.len(), 1);
+        tracker.mark_sent(&repeat, t + Duration::from_secs(600));
+        let recovery = tracker.pending(&[], t + Duration::from_secs(601), 600);
+        assert_eq!(recovery.len(), 1);
+        assert!(recovery[0].recovery);
     }
 
     #[test]

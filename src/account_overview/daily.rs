@@ -169,9 +169,20 @@ pub(crate) async fn load_range(
         .collect()
 }
 
-/// One complete account generation per Shanghai day. Failed transactions retain the old generation.
-/// A per-source transaction lock also prevents duplicate daily commits from overlapping workers.
-pub async fn save(pool: &PgPool, rows: &[DailyEquity]) -> Result<bool> {
+// Only an exact prior generation can be replaced on the same day.
+// Check it under the same transaction lock as the ordinary daily writer.
+fn may_save(last: Option<(i64, i64)>, day: i64, expected: Option<i64>) -> bool {
+    match last {
+        None => true,
+        Some((previous, computed)) => {
+            previous < day || (previous == day && computed > 0 && expected == Some(computed))
+        }
+    }
+}
+
+/// Write one complete generation per Shanghai day under a per-source lock.
+/// A failed transaction preserves the previous generation.
+pub async fn save(pool: &PgPool, rows: &[DailyEquity], expected: Option<i64>) -> Result<bool> {
     let first = rows.first().context("empty daily equity batch")?;
     ensure!(
         rows.iter()
@@ -183,13 +194,13 @@ pub async fn save(pool: &PgPool, rows: &[DailyEquity]) -> Result<bool> {
         .bind(&first.source_id)
         .execute(&mut *tx)
         .await?;
-    let last: Option<i64> = sqlx::query_scalar(
-        "SELECT max((anchor->>'day_ms')::bigint) FROM cta_account_equity_daily WHERE source_id=$1",
+    let last: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT (anchor->>'day_ms')::bigint, (anchor->>'computed_at_ms')::bigint FROM cta_account_equity_daily WHERE source_id=$1 ORDER BY 1 DESC, 2 DESC LIMIT 1",
     )
     .bind(&first.source_id)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
-    if last.is_some_and(|day| day >= first.anchor.day_ms) {
+    if !may_save(last, first.anchor.day_ms, expected) {
         return Ok(false);
     }
     for row in rows {
@@ -205,6 +216,16 @@ pub async fn save(pool: &PgPool, rows: &[DailyEquity]) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn same_day_repair_is_a_one_time_compare_and_swap() {
+        assert!(may_save(None, 100, None));
+        assert!(may_save(Some((90, 1)), 100, None));
+        assert!(!may_save(Some((100, 1)), 100, None));
+        assert!(may_save(Some((100, 1)), 100, Some(1)));
+        assert!(!may_save(Some((100, 2)), 100, Some(1)));
+        assert!(!may_save(Some((110, 1)), 100, Some(1)));
+    }
+
     fn anchor(ts: i64, equity: f64, start: i64) -> EquityAnchor {
         EquityAnchor {
             day_ms: day_start(ts),

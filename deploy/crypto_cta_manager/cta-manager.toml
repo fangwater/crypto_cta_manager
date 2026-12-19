@@ -45,7 +45,7 @@ weight_per_minute = 1200
 # The process is independently deployed by pmdaemon.
 enabled = false
 poll_interval_secs = 10
-repeat_alert_secs = 30
+repeat_alert_secs = 600
 market_stale_secs = 5
 order_stale_secs = 120
 position_stale_secs = 30
@@ -53,9 +53,8 @@ execution_grace_secs = 30
 recent_order_records = 2000
 position_tolerance = 0.00000001
 position_residual_usdt = 50
-# Enable after cta_web and cta_monitor both run a build with the ledger
-# drift check; cta_web writes this file and cta_monitor only reads it.
-# manager_ledger_path = "/home/el01/crypto_cta_manager/run/manager-ledger.json"
+# cta_web publishes the FIFO quantities atomically. cta_monitor only reads them.
+manager_ledger_path = "/home/el01/crypto_cta_manager/run/manager-ledger.json"
 ledger_drift_usdt = 200
 ledger_drift_grace_secs = 900
 unmatched_fill_grace_secs = 60

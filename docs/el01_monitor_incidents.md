@@ -1,0 +1,37 @@
+# el01 alert verification and historical corrections
+
+The trading monitor uses a process-local RocksDB secondary per active source.
+Its scratch directories are under the Manager root in
+`run/monitor-readers`. Only the monitor owns these readers. Each check catches
+up and reads the required families together. A stale-order candidate surviving
+the Viz comparison gets one more catch-up to check terminal reports.
+
+For a suspicious unmatched report inside the newest-N order window, the
+monitor also checks up to 20,000 earlier uniform rows, going back at most twice
+the configured unmatched window. The upper bound excludes the oldest row
+already counted. Quantity requires the same account, venue, symbol and side
+plus a matching client order or explicit external order ID. Unresolved
+shortfalls still alert. A bounded search cannot establish absence outside
+that range.
+
+On el01, overdue Paced strategies, stale orders and account position
+discrepancies each share one incident per source and cause. The first alert
+is immediate. Continuing incidents repeat after 600 seconds. Recovery means
+that the last affected member cleared. The independent filesystem watchdog
+has its own process. The Manager FIFO handoff file is
+`run/manager-ledger.json`. The ledger comparison requires a fresh scan after
+the Exec positions settle and a discrepancy over 200 USDT for 900 seconds.
+
+## One-time daily equity correction
+
+After an execution owner corrects historical fills, verify its content revision
+and account totals. Archive the affected Manager daily equity generation.
+For an explicitly authorized same-day correction set
+`CTA_EQUITY_REPAIR_ANCHOR` on the next Manager launch to
+`<source_id>@<computed_at_ms>` from the latest saved anchor, then remove
+the launch override. The worker waits for the normal equity, funding and
+pricing checks and compares the old generation under the daily transaction
+lock. A different source, a newer generation or an already completed correction
+cannot trigger another same-day write. Check the daily reconstruction log,
+the refreshed anchor time and the FIFO handoff against Exec. Immutable
+observations and opening snapshots stay intact.

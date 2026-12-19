@@ -93,6 +93,10 @@ pub(super) fn spawn(state: WebState) {
     tokio::spawn(async move {
         let mut loaded = BTreeSet::new();
         let mut retry_after = BTreeMap::new();
+        // A host operator may reprice exactly one saved daily generation
+        // after the execution owner has corrected its historical fills.
+        let repair = std::env::var("CTA_EQUITY_REPAIR_ANCHOR").ok();
+        let mut repair_pending = BTreeMap::new();
         let mut timer = tokio::time::interval(Duration::from_secs(30));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -117,17 +121,23 @@ pub(super) fn spawn(state: WebState) {
                 }
                 let result = async {
                     if !loaded.contains(&source.id) {
-                        state.account_overview.set_daily(&source.id, daily::load(&state.pool, &source.id).await?)?;
+                        let rows = daily::load(&state.pool, &source.id).await?;
+                        if let Some(expected) = repair_generation(repair.as_deref(), &source.id, &rows) {
+                            repair_pending.insert(source.id.clone(), expected);
+                        }
+                        state.account_overview.set_daily(&source.id, rows)?;
                         loaded.insert(source.id.clone());
                     }
                     let day = day_start(unix_now_ms());
-                    if state.account_overview.rebuilt_day(&source.id).is_some_and(|last| last >= day) { return Ok(()); }
+                    let expected = repair_pending.get(&source.id).copied();
+                    if expected.is_none() && state.account_overview.rebuilt_day(&source.id).is_some_and(|last| last >= day) { return Ok(()); }
                     let rows = rebuild(&state, source).await?;
-                    let saved = daily::save(&state.pool, &rows).await?;
+                    let saved = daily::save(&state.pool, &rows, expected).await?;
                     let rows = if saved { rows } else { daily::load(&state.pool, &source.id).await? };
                     let count = rows.len();
                     state.account_overview.set_daily(&source.id, rows)?;
-                    info!(source_id = %source.id, daily_points = count, "account equity daily reconstruction ready");
+                    repair_pending.remove(&source.id);
+                    info!(source_id = %source.id, daily_points = count, ?expected, saved, "account equity daily reconstruction ready");
                     anyhow::Ok(())
                 }.await;
                 if let Err(error) = result {
@@ -139,6 +149,17 @@ pub(super) fn spawn(state: WebState) {
             }
         }
     });
+}
+
+fn repair_generation(
+    request: Option<&str>,
+    source: &str,
+    rows: &[daily::DailyEquity],
+) -> Option<i64> {
+    let latest = rows.iter().max_by_key(|r| r.anchor.day_ms)?;
+    let computed = latest.anchor.computed_at_ms;
+    (computed > 0 && latest.source_id == source && request? == format!("{source}@{computed}"))
+        .then_some(computed)
 }
 
 async fn rebuild(state: &WebState, source: &SourceConfig) -> Result<Vec<daily::DailyEquity>> {
