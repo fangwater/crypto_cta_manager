@@ -572,6 +572,17 @@ impl NavTimelineCache {
         Ok(candidates)
     }
 
+    /// Single-use maintenance report. Keep the prepared FIFO checkpoints, but
+    /// release per-symbol and per-strategy curves as soon as a window is verified.
+    pub fn allocation_verification_report(
+        &self,
+        request: NavTimelineRequest,
+        strategy_allocation: bool,
+    ) -> Result<NavTimelineReport> {
+        anyhow::ensure!(self.daily.is_none(), "verification requires full history");
+        self.compute_timeline(request, strategy_allocation, None, false, None)
+    }
+
     /// Uses the exact recovered/deduplicated NAV projection, including RapidX.
     pub fn allocation_audit(&self, source_id: &str, ts_us: i64) -> Result<AllocationAudit> {
         let strategy_allocation = self.strategy_snapshots.contains_key(source_id);
@@ -819,6 +830,30 @@ mod tests {
             Arc::new(histories),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn one_shot_verification_matches_cached_projection() {
+        let (config, mut histories, correction) = fixture();
+        attach(
+            &mut histories,
+            &BTreeMap::from([("alignment".into(), Arc::new(vec![correction]))]),
+        );
+        let cache = build(&config, histories);
+        for start in [0, HOUR, HOUR + 1, 3 * HOUR] {
+            let request = NavTimelineRequest {
+                start_ts_us: Some(start),
+                end_ts_us: 4 * HOUR,
+                selected_source_ids: vec!["alignment".into()],
+                selected_symbols: vec![],
+                max_points: 1000,
+                tick_interval_us: None,
+            };
+            let report = cache
+                .allocation_verification_report(request, false)
+                .unwrap();
+            assert_eq!(report, *query(&cache, start, 4 * HOUR));
+        }
     }
 
     #[test]

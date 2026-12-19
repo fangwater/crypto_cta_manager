@@ -7,7 +7,8 @@ use nav::allocation::{AllocationPosition, AllocationSnapshot};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    io::{BufWriter, Write},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -454,22 +455,6 @@ async fn main() -> Result<()> {
             "candidate no longer matches recovered historical projection"
         );
     }
-    let mut revised = nav::allocation::load(&pool).await?;
-    let list = revised.entry(args.source.clone()).or_default();
-    Arc::make_mut(list).push(candidate.clone());
-    nav::allocation::attach(&mut histories, &revised);
-    let adjusted = nav::NavTimelineCache::build(
-        config,
-        Arc::new(snapshots),
-        Arc::new(strategy_snapshots),
-        Arc::new(histories),
-    )?;
-    let after = adjusted.allocation_audit(&args.source, candidate.snapshot_ts_us)?;
-    ensure!(
-        audit.account == after.account,
-        "allocation changed account FIFO quantities"
-    );
-    let mut verification = Vec::new();
     let after_start = candidate.snapshot_ts_us.saturating_add(1);
     let end = args.verify_end_ts_us.unwrap_or(after_start);
     ensure!(
@@ -479,6 +464,7 @@ async fn main() -> Result<()> {
     let earliest = cache
         .start_ts_us(&args.source, end, strategy_allocation)
         .context("source history is empty")?;
+    let mut windows = Vec::new();
     for (name, start) in [
         ("history", earliest),
         ("7d", earliest.max(end - 7 * 86_400_000_000)),
@@ -493,36 +479,68 @@ async fn main() -> Result<()> {
             max_points: 3500,
             tick_interval_us: None,
         };
-        let before_report = cache.rebuild(request.clone(), strategy_allocation)?;
-        let after_report = adjusted.rebuild(request, strategy_allocation)?;
-        ensure!(
-            before_report.summary == after_report.summary
-                && before_report.symbols == after_report.symbols
-                && before_report.points == after_report.points,
-            "allocation changes account report in {name}"
-        );
-        let strategy_sum: f64 = after_report
-            .strategy_points
-            .iter()
-            .map(|s| s.summary.nav_change_after_fee_quote)
-            .sum();
-        ensure!(
-            (strategy_sum - after_report.summary.nav_change_after_fee_quote).abs() < 1e-6,
-            "strategy/account additivity failed"
-        );
-        verification.push(
-            json!({"window":name,"account_unchanged":true,"report":after_report,
-            "strategy_sum":strategy_sum}),
-        );
+        let before = cache.allocation_verification_report(request.clone(), strategy_allocation)?;
+        windows.push((name, request, before.summary, before.symbols, before.points));
     }
-    if let Some(path) = &args.verification_json {
-        std::fs::write(
-            path,
-            serde_json::to_vec(
-                &json!({"verified_symbols":args.symbols,"before":audit,"after":after,"windows":verification}),
-            )?,
-        )?;
-    }
+    // Hold just one projection at a time. Both use exactly the same frozen
+    // fills, anchors, fees and prior corrections, even on a live source.
+    drop(cache);
+    let mut revised = existing;
+    let list = revised.entry(args.source.clone()).or_default();
+    Arc::make_mut(list).push(candidate.clone());
+    nav::allocation::attach(&mut histories, &revised);
+    let adjusted = nav::NavTimelineCache::build(
+        config,
+        Arc::new(snapshots),
+        Arc::new(strategy_snapshots),
+        Arc::new(histories),
+    )?;
+    let after = adjusted.allocation_audit(&args.source, candidate.snapshot_ts_us)?;
+    ensure!(
+        audit.account == after.account,
+        "allocation changed account FIFO quantities"
+    );
+    write_verification(args.verification_json.as_deref(), |mut out| {
+        out.write_all(br#"{"verified_symbols":"#)?;
+        serde_json::to_writer(&mut out, &args.symbols)?;
+        out.write_all(br#","before":"#)?;
+        serde_json::to_writer(&mut out, &audit)?;
+        out.write_all(br#","after":"#)?;
+        serde_json::to_writer(&mut out, &after)?;
+        out.write_all(br#","windows":["#)?;
+        for (index, (name, request, summary, symbols, points)) in windows.into_iter().enumerate() {
+            let report = adjusted.allocation_verification_report(request, strategy_allocation)?;
+            ensure!(
+                summary == report.summary && symbols == report.symbols && points == report.points,
+                "allocation changes account report in {name}"
+            );
+            let strategy_sum: f64 = report
+                .strategy_points
+                .iter()
+                .map(|s| s.summary.nav_change_after_fee_quote)
+                .sum();
+            ensure!(
+                (strategy_sum - report.summary.nav_change_after_fee_quote).abs() < 1e-6,
+                "strategy/account additivity failed in {name}"
+            );
+            if args.verification_json.is_some() {
+                if index > 0 {
+                    out.write_all(b",")?;
+                }
+                serde_json::to_writer(
+                    &mut out,
+                    &VerifiedWindow {
+                        window: name,
+                        account_unchanged: true,
+                        report: &report,
+                        strategy_sum,
+                    },
+                )?;
+            }
+        }
+        out.write_all(b"]}")?;
+        Ok(())
+    })?;
     if args.apply {
         nav::allocation::insert(
             &pool,
@@ -537,6 +555,33 @@ async fn main() -> Result<()> {
     } else {
         println!("{}", serde_json::to_string_pretty(&candidate)?);
     }
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct VerifiedWindow<'a> {
+    window: &'a str,
+    account_unchanged: bool,
+    report: &'a nav::NavTimelineReport,
+    strategy_sum: f64,
+}
+
+// A failed check or short write must never leave a partial success artifact.
+fn write_verification(
+    path: Option<&Path>,
+    verify: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<()> {
+    let Some(path) = path else {
+        return verify(&mut std::io::sink());
+    };
+    let mut file =
+        tempfile::NamedTempFile::new_in(path.parent().context("invalid verification path")?)?;
+    {
+        let mut out = BufWriter::new(&mut file);
+        verify(&mut out)?;
+        out.flush()?;
+    }
+    file.persist(path)?;
     Ok(())
 }
 
@@ -871,6 +916,26 @@ fn observed_allocations(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn verification_never_publishes_a_partial_report_or_skips_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("report.json");
+        std::fs::write(&file, "old").unwrap();
+        for destination in [Some(file.as_path()), None] {
+            assert!(
+                write_verification(destination, |w| {
+                    w.write_all(b"partial")?;
+                    anyhow::bail!("later window rejected")
+                })
+                .is_err()
+            );
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        write_verification(Some(&file), |w| Ok(w.write_all(b"complete")?)).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"complete");
+    }
+
     fn ledger_proof() -> Value {
         let batch = json!({"updated_at_us":1_000_000,"inverse_notionals":{},
             "positions":{"alpha":{"BTCUSDT":1.0,"OLDUSDT":0.0}}});
