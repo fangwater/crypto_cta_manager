@@ -18,11 +18,21 @@ import type { CatalogOrderStrategy } from '../../types'
 
 export function OrderStrategyPage() {
   const { user } = useAuth()
-  const { orders, loading, error, reloadCatalog } = useStrategyCatalog()
+  const { orders, loading, error, reloadCatalog, applySavedOrder } = useStrategyCatalog()
   const { saving, error: writeError, notice, withWrite } = useConfigWrite()
   const [orderDraft, setOrderDraft] = useState<CatalogOrderStrategy | null>(null)
   const [experimentalToken, setExperimentalToken] = useState('')
+  function selectOrder(order: CatalogOrderStrategy) {
+    const url = new URL(window.location.href)
+    if (order.strategy_name) url.searchParams.set('template', order.strategy_name)
+    else url.searchParams.delete('template')
+    window.history.replaceState(null, '', url)
+    setOrderDraft(order)
+    setExperimentalToken('')
+  }
+  const template = new URLSearchParams(window.location.search).get('template')
   const selectedOrder = orderDraft
+    ?? orders.find((entry) => entry.strategy_name === template)
     ?? orders.find((entry) => entry.strategy_name === DEFAULT_ORDER_STRATEGY_NAME)
     ?? emptyOrder()
   const originalOrder = orders.find((entry) => entry.strategy_name === selectedOrder.strategy_name)
@@ -55,14 +65,10 @@ export function OrderStrategyPage() {
             selectedName={selectedOrder.strategy_name}
             onSelect={(name) => {
               const item = orders.find((entry) => entry.strategy_name === name)
-              if (item) {
-                setOrderDraft(item)
-                setExperimentalToken('')
-              }
+              if (item && !saving) selectOrder(item)
             }}
             onCreate={() => {
-              setOrderDraft(emptyOrder())
-              setExperimentalToken('')
+              if (!saving) selectOrder(emptyOrder())
             }}
             allowCreate
             renderMeta={(name) => {
@@ -92,18 +98,24 @@ export function OrderStrategyPage() {
                 className="grid gap-4"
                 onSubmit={(event) => {
                   event.preventDefault()
-                  if (!canEdit) return
+                  if (!canEdit || saving) return
                   void withWrite(async () => {
-                    const saved = await saveOrderStrategy(selectedOrder, experimentalToken)
-                    setOrderDraft(saved)
-                    setExperimentalToken('')
-                    await reloadCatalog()
+                    const saved = await saveOrderStrategy(selectedOrder, experimentalToken).catch((reason: unknown) => {
+                      if (reason instanceof DOMException && reason.name === 'TimeoutError') {
+                        throw new Error('保存超时，请刷新模板库核对结果。')
+                      }
+                      throw reason
+                    })
+                    applySavedOrder(saved)
+                    selectOrder(saved)
+                    return `已保存下单模板 ${saved.strategy_name}`
                   })
                 }}
               >
                 <Label>
                   模板名
                   <Input
+                    disabled={saving}
                     value={selectedOrder.strategy_name}
                     placeholder={DEFAULT_ORDER_STRATEGY_NAME}
                     required
@@ -134,7 +146,7 @@ export function OrderStrategyPage() {
                 </fieldset>
                 <div className="flex flex-wrap gap-2">
                   <Button type="submit" variant="primary" disabled={saving || !canEdit}>
-                    <Save size={15} /> 保存
+                    <Save size={15} /> {saving ? '正在处理…' : '保存'}
                   </Button>
                   {selectedOrder.strategy_name && (
                     <Button
@@ -144,7 +156,7 @@ export function OrderStrategyPage() {
                       onClick={() =>
                         void withWrite(async () => {
                           await deleteOrderStrategy(selectedOrder.strategy_name)
-                          setOrderDraft(emptyOrder())
+                          selectOrder(emptyOrder())
                           await reloadCatalog()
                         })
                       }

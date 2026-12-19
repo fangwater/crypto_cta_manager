@@ -30,5 +30,11 @@ export function useStrategyCatalog() {
     return () => controller.abort()
   }, [reloadCatalog])
 
-  return { positions, orders, loading, error, setError, reloadCatalog }
+  function applySavedOrder(saved: CatalogOrderStrategy) {
+    setOrders(current => current.some(item => item.strategy_name === saved.strategy_name)
+      ? current.map(item => item.strategy_name === saved.strategy_name ? saved : item)
+      : [...current, saved])
+  }
+
+  return { positions, orders, loading, error, setError, reloadCatalog, applySavedOrder }
 }

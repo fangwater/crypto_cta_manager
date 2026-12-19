@@ -1,3 +1,4 @@
+import { confirmAlgorithmChange } from '../../lib/accountBindings'
 import { TheoryMode } from '../../components/TheoryMode'
 import { withTheoryMode } from '../../lib/navComparison'
 import { estimatedFundingOnly } from '../../lib/executionGroups'
@@ -41,7 +42,7 @@ import { useStrategyCatalog } from '../../hooks/useStrategyCatalog'
 import { readSourceId, routes } from '../../lib/routes'
 import { accountSignalConfigPath } from '../../lib/signalConfigLinks'
 import { executionMarketLabel, executionSymbolPlaceholder, isNativeFuturesVenue, symbolMatchesExecMarket } from '../../format'
-import type { AccountStudio, DashboardSnapshot, ExecOrderRateLimits } from '../../types'
+import type { AccountBinding, AccountStudio, DashboardSnapshot, ExecOrderRateLimits } from '../../types'
 
 const MAX_EXEC_ORDER_RATE_LIMIT = 2_147_483_647
 
@@ -55,13 +56,16 @@ export function AccountBindingsPage() {
   const initialSource = readSourceId()
   const { positions, orders, loading: catalogLoading, error: catalogError, reloadCatalog } =
     useStrategyCatalog()
-  const { saving, error: writeError, notice, withWrite } = useConfigWrite()
+  const { saving, error: writeError, notice, withWrite, setError: setWriteError, setNotice } = useConfigWrite()
   const [dashboard, setDashboard] = useState<DashboardSnapshot | null>(null)
   const [bindableStrategies, setBindableStrategies] = useState<Set<string>>(new Set())
   const [studio, setStudio] = useState<AccountStudio | null>(null)
   const [execOrderRateLimits, setExecOrderRateLimits] = useState<ExecOrderRateLimits | null>(null)
   const [execOrderRateLimitPerMin, setExecOrderRateLimitPerMin] = useState('')
   const [execOrderRateLimit10s, setExecOrderRateLimit10s] = useState('')
+  const [change, setChange] = useState<{
+    source: string; binding: string; order: string; status: 'pending' | 'saved' | 'error'; message: string
+  } | null>(null)
   const [shareDrafts, setShareDrafts] = useState<Record<string, string>>({})
   const [sourceId, setSourceId] = useState(initialSource)
   const [contractSymbol, setContractSymbol] = useState('')
@@ -171,6 +175,12 @@ export function AccountBindingsPage() {
   }, [applyStudio])
 
   useEffect(() => {
+    setChange(null)
+    setWriteError(null)
+    setNotice(null)
+  }, [sourceId, setNotice, setWriteError])
+
+  useEffect(() => {
     if (!sourceId) {
       setStudio(null)
       setExecOrderRateLimits(null)
@@ -230,6 +240,39 @@ export function AccountBindingsPage() {
     await reloadCatalog()
   }
 
+  async function changeAlgorithm(binding: AccountBinding, order: string) {
+    if (saving || binding.source_id !== sourceId || binding.order_strategy_name === order) return
+    const key = { source: sourceId, binding: binding.binding_name, order }
+    setChange({ ...key, status: 'pending', message: `正在保存 ${order}…` })
+    await withWrite(async () => {
+      try {
+        const next = await confirmAlgorithmChange(binding, order,
+          () => saveAccountBinding(sourceId, binding.binding_name, binding.position_strategy_name,
+            order, binding.shares, experimentalToken, AbortSignal.timeout(15_000)),
+          () => getAccountStudio(sourceId, AbortSignal.timeout(5_000)),
+        )
+        // Keep unsaved share edits separate from the confirmed binding.
+        setStudio(next)
+        setShareDrafts(current => Object.fromEntries(next.bindings.map(row => {
+          const draft = current[row.binding_name]
+          const previous = studio?.bindings.find(item => item.binding_name === row.binding_name)
+          const edited = draft != null && draft !== String(previous?.shares)
+          return [row.binding_name, edited ? draft : String(row.shares)]
+        })))
+        setExperimentalToken('')
+        const message = binding.shares === 0
+          ? `已保存 ${order}，策略仍为停用状态`
+          : `已保存 ${order}，下次信号将使用该算法。重新发布会立即推送当前目标。`
+        setChange({ ...key, status: 'saved', message })
+        return message
+      } catch (reason) {
+        const message = reason instanceof Error ? reason.message : String(reason)
+        setChange({ ...key, status: 'error', message })
+        throw reason
+      }
+    })
+  }
+
   async function bindExecution(
     positionStrategyName: string,
     orderStrategyName: string,
@@ -244,7 +287,6 @@ export function AccountBindingsPage() {
       experimentalToken,
     )
     applyStudio(next)
-    await reloadCatalog()
   }
 
   return (
@@ -281,6 +323,7 @@ export function AccountBindingsPage() {
               <Label className="max-w-xl">
                 账户
                 <Select
+                  disabled={saving}
                   value={selectedPublicAccount?.source_id ?? ''}
                   onChange={event => {
                     const next = publicAccounts.find(a => a.source_id === event.target.value)
@@ -291,7 +334,7 @@ export function AccountBindingsPage() {
                 </Select>
               </Label>
               {!!selectedPublicAccount?.execution_sources?.length && <Label>交易市场
-                <Select aria-label="交易市场" value={sourceId} onChange={event => setSourceId(event.target.value)}>
+                <Select aria-label="交易市场" disabled={saving} value={sourceId} onChange={event => setSourceId(event.target.value)}>
                   {selectedPublicAccount.execution_sources.map(leg => <option key={leg.source_id} value={leg.source_id}>{accountVenueLabel(leg.venue)}</option>)}
                 </Select>
               </Label>}
@@ -313,7 +356,7 @@ export function AccountBindingsPage() {
             </CardContent>
           </Card>
           {!native && !selectedPublicAccount?.execution_sources?.length && !estimatedFundingOnly(sourceId) && <FundingSettingsPanel key={sourceId} sourceId={sourceId} />}
-          <fieldset className="contents" disabled={native} onSubmitCapture={native ? event => {
+          <fieldset className="contents" disabled={native || saving} onSubmitCapture={native ? event => {
             event.preventDefault()
             event.stopPropagation()
           } : undefined}>
@@ -514,6 +557,8 @@ export function AccountBindingsPage() {
               </Card>
             ) : (
               (studio?.bindings ?? []).map((binding) => {
+                const update = change?.source === sourceId && change.binding === binding.binding_name ? change : null
+                const pending = update?.status === 'pending'
                 const shareDraft = shareDrafts[binding.binding_name] ?? String(binding.shares)
                 const parsedShares = Number(shareDraft)
                 const validShares =
@@ -528,7 +573,7 @@ export function AccountBindingsPage() {
                         <p className="text-base font-semibold text-ink">{binding.position_strategy_name}</p>
                         <p className="mt-1 flex items-center gap-1.5 text-sm text-muted">
                           <SlidersHorizontal size={14} />
-                          执行算法：{binding.order_strategy_name || '模板不可见'}
+                          {pending ? '正在切换至 ' + update.order : '执行算法 ' + (binding.order_strategy_name || '模板不可见')}
                         </p>
                       </div>
                       <span
@@ -546,25 +591,26 @@ export function AccountBindingsPage() {
                         <Label className="min-w-[200px] flex-1">
                           更换执行算法
                           <Select
-                            value={binding.order_strategy_name}
-                            onChange={(event) =>
-                              void withWrite(async () => {
-                                await bindExecution(
-                                  binding.position_strategy_name,
-                                  event.target.value,
-                                  binding.shares,
-                                )
-                                setExperimentalToken('')
-                              })
-                            }
+                            disabled={saving}
+                            aria-busy={pending}
+                            value={pending ? update.order : binding.order_strategy_name}
+                            onChange={(event) => void changeAlgorithm(binding, event.currentTarget.value)}
                           >
-                            {!binding.order_strategy_name && <option value="" disabled>模板不可见</option>}
+                            {!orders.some(item => item.strategy_name === binding.order_strategy_name) && (
+                              <option value={binding.order_strategy_name} disabled>{binding.order_strategy_name || '模板不可见'}</option>
+                            )}
                             {orders.map((item) => (
                               <option key={item.strategy_name} value={item.strategy_name}>
                                 {item.strategy_name} ({item.order_parameters.algorithm.toUpperCase()})
                               </option>
                             ))}
                           </Select>
+                          {update && (update.status !== 'saved' || update.order === binding.order_strategy_name) && (
+                            <span role={update.status === 'error' ? 'alert' : 'status'}
+                              className={update.status === 'error' ? 'text-danger' : 'text-muted'}>
+                              {update.message}
+                            </span>
+                          )}
                         </Label>
                         <Label className="w-32">
                           份数

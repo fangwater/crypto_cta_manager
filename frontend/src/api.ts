@@ -531,6 +531,7 @@ export async function listOrderStrategies(signal?: AbortSignal) {
 export function saveOrderStrategy(body: CatalogOrderStrategy, experimentalAlgorithmToken?: string) {
   return requestJson<CatalogOrderStrategy>('/catalog/order-strategies', {
     method: 'POST',
+    signal: AbortSignal.timeout(15_000),
     body: {
       strategy_name: body.strategy_name,
       order_parameters: body.order_parameters,
@@ -730,11 +731,13 @@ export function saveAccountBinding(
   orderStrategyName: string,
   shares = 1,
   experimentalAlgorithmToken?: string,
+  signal?: AbortSignal,
 ) {
   return requestJson<AccountStudio>(
     `/catalog/accounts/${encodeURIComponent(sourceId)}/bindings`,
     {
       method: 'POST',
+      signal,
       body: {
         binding_name: bindingName,
         position_strategy_name: positionStrategyName,
