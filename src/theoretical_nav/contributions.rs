@@ -3,13 +3,23 @@
 //! Immutable price windows act as generation tokens, including for provisional
 //! weights. Marks are always evaluated on the requesting account's own axis.
 use super::*;
-use crate::agg_trade::{AggTrade, Slot};
+use crate::agg_trade::{AggTrade, BUCKET_US, Slot};
 use crate::manager_db::ManagerDb;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Weak;
 
 const HOUR: i64 = 60 * MINUTE_US;
+// A slice stamped 10:05 was executed over [10:04, 10:05). Keep it
+// in the same five-minute and hour block as the four preceding slices.
+fn execution_hour(ts: i64) -> i64 {
+    ts.saturating_sub(1).div_euclid(HOUR)
+}
+
+fn bucket_index(ts: i64) -> usize {
+    (ts.saturating_sub(1).rem_euclid(HOUR) / BUCKET_US) as usize
+}
+
 const LIMIT: usize = 48 * 1024 * 1024;
 type Market = (
     SymbolState,
@@ -43,6 +53,12 @@ impl Cache {
             disk: (!sources.is_empty()).then_some((sources, db)),
             ..Default::default()
         }
+    }
+
+    pub(super) fn covers(&self, deltas: &[VirtualDelta]) -> bool {
+        self.disk.as_ref().is_some_and(|(sources, _)| {
+            !deltas.is_empty() && deltas.iter().all(|d| sources.contains(&d.source_id))
+        })
     }
 
     fn insert(&self, key: Key, block: Arc<Block>) {
@@ -219,8 +235,8 @@ pub(super) struct Replay<'a> {
     pub misses: usize,
 }
 
-// Minutes of a single binding/market, packed together to avoid per-minute
-// disk IO. Never persist or compare process-local pointers.
+// One binding and market. Directional trades use five-minute buckets.
+// Points preserve the original NAV sampling axis, including partial closes.
 #[derive(Serialize, Deserialize)]
 struct Hour {
     market: MarketKey,
@@ -241,14 +257,14 @@ impl<'a> Replay<'a> {
         start: i64,
         end: i64,
     ) -> Self {
-        let first = start.div_euclid(HOUR);
-        let mut work = vec![vec![Vec::new(); markets]; (end.div_euclid(HOUR) - first + 1) as usize];
+        let first = execution_hour(start);
+        let mut work = vec![vec![Vec::new(); markets]; (execution_hour(end) - first + 1) as usize];
         for (i, (&market, d)) in indices.iter().zip(deltas).enumerate() {
             if market == usize::MAX {
                 continue;
             }
             let last = d.open_ts_us(schedules[i].as_ref().unwrap().minutes());
-            for h in start.max(d.slice_ts_us(0)).div_euclid(HOUR)..=end.min(last).div_euclid(HOUR) {
+            for h in execution_hour(start.max(d.slice_ts_us(0)))..=execution_hour(end.min(last)) {
                 work[(h - first) as usize][market].push(i);
             }
         }
@@ -279,42 +295,52 @@ impl<'a> Replay<'a> {
         let d = &self.deltas[jobs[0]];
         // Sparse blocks cost more to read than to replay. They still use
         // the existing in-memory contribution cache.
-        if jobs.len() < 24 || !enabled.contains(&d.source_id) {
+        if jobs.len() < 24
+            || !enabled.contains(&d.source_id)
+            || inputs.iter().all(|input| input.minutes <= 5)
+        {
             return None;
         }
         let mut hash = Sha256::new();
-        hash.update(b"theoretical-minute-v1");
+        hash.update(b"theoretical-5m-v2");
         hash.update(rmp_serde::to_vec(&(d.inventory_key(), start, len, before)).ok()?);
+        // Repeated deltas often share a schedule. Encode references as
+        // deterministic ordinals, never as the addresses used to intern them.
+        let mut schedules = HashMap::new();
         for (&i, input) in jobs.iter().zip(inputs) {
             let p = self.schedules[i].as_ref()?;
-            hash.update(
-                rmp_serde::to_vec(&(
-                    &input.strategy,
-                    input.received,
-                    input.seq,
-                    input.minutes,
-                    input.quantity,
-                    input.fee,
-                    p.minutes(),
-                ))
-                .ok()?,
-            );
-            for slice in 0..p.minutes() {
-                hash.update(p.price(slice).unwrap_or(0.).to_be_bytes());
+            hash.update((input.strategy.len() as u64).to_be_bytes());
+            hash.update(input.strategy.as_bytes());
+            hash.update(input.received.to_be_bytes());
+            hash.update(input.seq.to_be_bytes());
+            hash.update((input.minutes as u64).to_be_bytes());
+            hash.update(input.quantity.to_be_bytes());
+            hash.update(input.fee.to_be_bytes());
+            let next = schedules.len() as u64;
+            let ordinal = *schedules.entry(Arc::as_ptr(p)).or_insert(next);
+            hash.update(ordinal.to_be_bytes());
+            if ordinal == next {
+                hash.update((p.minutes() as u64).to_be_bytes());
+                let mut prices = [0u8; 60 * 8];
+                for slice in 0..p.minutes() {
+                    prices[slice * 8..slice * 8 + 8]
+                        .copy_from_slice(&p.price(slice).unwrap_or(0.).to_be_bytes());
+                }
+                hash.update(&prices[..p.minutes() * 8]);
             }
         }
         Some(Slot::new(db, hash))
     }
 
     pub fn advance(&mut self, ts: i64, markets: &mut [Market], count: &mut usize) -> Result<()> {
-        let hour = ts.div_euclid(HOUR);
+        let hour = execution_hour(ts);
         if self.current == hour {
             return Ok(());
         }
         self.current = hour;
         self.rows.clear();
-        let from = first_complete_open(self.start.max(hour * HOUR));
-        let through = self.end.min((hour + 1) * HOUR - 1);
+        let from = first_complete_open(self.start.max(hour * HOUR + 1));
+        let through = self.end.min((hour + 1) * HOUR);
         for (m, jobs) in markets
             .iter_mut()
             .zip(&self.work[(hour - self.first) as usize])
@@ -365,12 +391,15 @@ impl<'a> Replay<'a> {
             } else {
                 None
             };
+            let first_bucket = bucket_index(start);
+            let bucket_count =
+                bucket_index(start + (len as i64 - 1) * MINUTE_US) + 1 - first_bucket;
             let (points, after, scalable) = if let Some(block) =
                 slot.as_ref().and_then(Slot::read::<Hour>)
                 && block.market == self.deltas[jobs[0]].inventory_key()
                 && block.first_ts_us == start
                 && block.points.len() == len
-                && block.sides.len() == len
+                && block.sides.len() == bucket_count
             {
                 block.after.restore(m, 1.);
                 self.hits += 1;
@@ -379,7 +408,9 @@ impl<'a> Replay<'a> {
                 (block.points, block.after, block.scalable)
             } else {
                 self.misses += 1;
-                let mut sides = slot.as_ref().map(|_| vec![[AggTrade::default(); 2]; len]);
+                let mut sides = slot
+                    .as_ref()
+                    .map(|_| vec![[AggTrade::default(); 2]; bucket_count]);
                 let mut scalable = true;
                 let mut points = Vec::with_capacity(len);
                 for j in 0..len {
@@ -396,11 +427,9 @@ impl<'a> Replay<'a> {
                         if let Some(price) = p.price(slice as usize) {
                             *count += 1;
                             if let Some(sides) = &mut sides {
-                                sides[j][usize::from(input.quantity < 0.)].add(
-                                    input.quantity.abs(),
-                                    price,
-                                    input.fee,
-                                );
+                                sides[bucket_index(t) - first_bucket]
+                                    [usize::from(input.quantity < 0.)]
+                                .add(input.quantity.abs(), price, input.fee);
                             }
                             m.0 = apply_checked(
                                 m.0,

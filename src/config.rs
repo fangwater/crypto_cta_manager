@@ -215,7 +215,7 @@ pub struct DashboardConfig {
     pub source_viewers: BTreeMap<String, Vec<String>>,
     /// Live sources eligible for the Web switch, defaulting to per-binding TWAP.
     pub strategy_twap_sources: BTreeSet<String>,
-    /// Persist disposable minute aggregates for these explicit Manager sources.
+    /// Persist disposable five-minute aggregates for these explicit Manager sources.
     pub agg_trade_sources: BTreeSet<String>,
     /// Exact non-Paced order template names, e.g. rbf = 5.
     pub strategy_twap_minutes: BTreeMap<String, u32>,

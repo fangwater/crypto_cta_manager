@@ -18,6 +18,7 @@ pub(in crate::nav) struct Stats {
 }
 
 struct OrderedFills {
+    wanted: restart::LegacyClients,
     db: DB,
     // Drop the DB before removing the private scratch directory.
     _directory: tempfile::TempDir,
@@ -80,6 +81,7 @@ impl OrderedFills {
         Ok(Self {
             db,
             _directory: directory,
+            wanted: Default::default(),
             batch: WriteBatch::default(),
             batch_bytes: 0,
         })
@@ -118,6 +120,7 @@ impl OrderedFills {
         self.batch_bytes += key.len() + value.len();
         self.batch.put(key, value);
         if event.fill_liquidity.is_none() && event.client_order_id != 0 {
+            self.wanted.insert(event.client_order_id);
             self.batch.put(
                 role_key(2, &event.symbol, event.venue_code, event.client_order_id)?,
                 [],
@@ -130,7 +133,7 @@ impl OrderedFills {
     }
 
     fn observe_role(&self, event: crate::model::TradeUpdateEvent) -> Result<()> {
-        if event.cumulative_filled_quantity <= 0.0 || event.client_order_id == 0 {
+        if event.cumulative_filled_quantity <= 0.0 || !self.wanted.contains(event.client_order_id) {
             return Ok(());
         }
         let symbol = crate::exec_routing::target_symbol(&event.symbol, event.venue_code);
@@ -439,6 +442,8 @@ fn build_from(
     let identity = std::fs::read(source.rocksdb_path.join("IDENTITY")).ok();
     let mut uniform = Sha256::new();
     let mut reports = Sha256::new();
+    let mut prior_roles = Sha256::new();
+    let mut next_roles = Sha256::new();
     let (mut metadata, mut seeds, mut counts) = resume
         .as_mut()
         .map(restart::Resume::seed)
@@ -487,7 +492,24 @@ fn build_from(
             }
             note_key(&mut state, cf, key)?;
             if cf != crate::model::UNIFORM_ORDERS_CF {
-                ordered.observe_role(decode_trade_update(key, bytes)?)?;
+                let report = decode_trade_update(key, bytes)?;
+                // The old and new openings can straddle different days.
+                // Hash both scopes independently, including unmatched reports.
+                if opening_counts
+                    .clients
+                    .as_ref()
+                    .is_some_and(|c| c.contains(report.client_order_id))
+                {
+                    restart::feed(&mut prior_roles, cf, key, bytes);
+                }
+                if counts
+                    .clients
+                    .as_ref()
+                    .is_some_and(|c| c.contains(report.client_order_id))
+                {
+                    restart::feed(&mut next_roles, cf, key, bytes);
+                }
+                ordered.observe_role(report)?;
                 return Ok(false);
             }
             let event: Arc<NavEvent> = decode_uniform_order(key, bytes)?.into();
@@ -512,6 +534,12 @@ fn build_from(
                 if ts < boundary {
                     counts.fills += 1;
                     counts.legacy |= legacy;
+                    if legacy {
+                        counts
+                            .clients
+                            .get_or_insert_with(Default::default)
+                            .insert(event.client_order_id);
+                    }
                     for (i, anchor) in anchors.iter().enumerate() {
                         counts.ignored[i] +=
                             u64::from(anchor.is_some_and(|snapshot| ts <= snapshot));
@@ -554,7 +582,7 @@ fn build_from(
         *key = minimum.clone().unwrap();
     }
     let epoch = match &resume {
-        Some(saved) => saved.verify(&identity, old_legacy, &reports)?,
+        Some(saved) => saved.verify(&identity, old_legacy, &prior_roles)?,
         None => HISTORY_REVISION.fetch_add(1, AtomicOrdering::Relaxed),
     };
     state.db_identity = identity.clone();
@@ -563,6 +591,16 @@ fn build_from(
     state.history.source_revision = scan.revision;
     state.has_legacy_fills = scan.legacy_fills;
     state.history.checkpoint_epoch = epoch;
+    // Both digests include the verified restart prefix. A full source rebuild
+    // (including late fills and legacy role changes) replaces this generation.
+    state.history.cold_generation = Some(
+        Sha256::new()
+            .chain_update(uniform.clone().finalize())
+            .chain_update(reports.clone().finalize())
+            .chain_update(boundary.to_be_bytes())
+            .finalize()
+            .into(),
+    );
     state.history.revision = HISTORY_REVISION.fetch_add(1, AtomicOrdering::Relaxed);
     state.history.allocations = allocations.clone();
     state.history.events.clear();
@@ -731,7 +769,7 @@ fn build_from(
     state.history.retained_from_us = Some(boundary);
     Arc::make_mut(&mut cache.histories).insert(source.id.clone(), state.history.clone());
     if let Err(error) = restart::save(
-        &cache, &daily, &source.id, boundary, seeds, counts, uniform, reports,
+        &cache, &daily, &source.id, boundary, seeds, counts, uniform, next_roles,
     ) {
         tracing::warn!(source_id=%source.id,%error,"skipped optional FIFO restart certificate");
     }

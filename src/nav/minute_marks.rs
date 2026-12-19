@@ -489,15 +489,15 @@ impl NavTimelineCache {
                 .get_or_try_init(|| async {
                     let budget = Arc::new(daily::replay_lock_async().await);
                     let cache = self.clone();
-                    let sources = request.selected_source_ids.clone();
+                    let restore_request = request.clone();
+                    let restore_ends = plan_key.alignment_ends.clone();
                     let restore_budget = budget.clone();
-                    let end = request.end_ts_us;
                     let cache_recent_result = request_cacheable(&plan_key);
                     let restored = tokio::task::spawn_blocking(move || {
                         let _budget = restore_budget;
                         let started = std::time::Instant::now();
                         let mut restored =
-                            cache.restore_window(&sources, Some(start), end, allocation)?;
+                            cache.restore_timeline(&restore_request, allocation, &restore_ends)?;
                         if cache_recent_result {
                             restored.mark_plans = cache.mark_plans.clone();
                             restored.results = cache.results.clone();

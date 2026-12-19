@@ -919,6 +919,43 @@ impl NavTimelineCache {
         allocation: bool,
         lookback_us: i64,
     ) -> Result<Self> {
+        self.restore_inner(ids, start, end, allocation, lookback_us, None)
+    }
+
+    pub(super) fn restore_timeline(
+        &self,
+        request: &NavTimelineRequest,
+        allocation: bool,
+        ends: &[i64],
+    ) -> Result<Self> {
+        let tick = request.tick_interval_us.unwrap_or(NAV_TICK_INTERVAL_US);
+        let plan = if !self.config.dashboard.agg_trade_sources.is_empty()
+            && tick > 0
+            && tick % crate::agg_trade::BUCKET_US == 0
+        {
+            Some((self.resolve_timeline_window(request, allocation)?.0, ends))
+        } else {
+            None
+        };
+        self.restore_inner(
+            &request.selected_source_ids,
+            request.start_ts_us,
+            request.end_ts_us,
+            allocation,
+            0,
+            plan,
+        )
+    }
+
+    fn restore_inner(
+        &self,
+        ids: &[String],
+        start: Option<i64>,
+        end: i64,
+        allocation: bool,
+        lookback_us: i64,
+        timeline: Option<(i64, &[i64])>,
+    ) -> Result<Self> {
         let mut config = self.config.clone();
         config
             .sources
@@ -943,11 +980,57 @@ impl NavTimelineCache {
             let cold_end = old
                 .retained_from_us
                 .map_or(end, |boundary| end.min(boundary.saturating_sub(1)));
-            // Filter on factual fill time after decoding. Receive keys can cross
-            // either boundary; the secondary still verifies the frozen revision.
-            let cold = if begin <= cold_end
-                && old.report.first_fill_ts_us.is_some_and(|ts| ts <= cold_end)
+            let has_cold =
+                begin <= cold_end && old.report.first_fill_ts_us.is_some_and(|ts| ts <= cold_end);
+            let mut prepared = old.prepared.clone();
+            prepared.fill_events.clear();
+            let projection = if has_cold
+                && config.dashboard.agg_trade_sources.contains(&source.id)
+                && let Some((start, ends)) = timeline
+                && let Some(generation) = current.cold_generation
+                && let Some(store) = &self.aggregate_store
+                && current.source_identity.is_some()
             {
+                use crate::agg_trade::{BUCKET_US, Slot};
+                let from_grid =
+                    start.saturating_add(BUCKET_US - 1).div_euclid(BUCKET_US) * BUCKET_US;
+                let window = from_grid..cold_end.saturating_add(1);
+                let cuts = ends
+                    .iter()
+                    .copied()
+                    .filter(|t| window.contains(t))
+                    .collect::<Vec<_>>();
+                let input = Sha256::new()
+                    .chain_update(b"cold-fifo-5m-v2")
+                    .chain_update(generation)
+                    .chain_update(DailyFifoStore::fingerprint(self, &source.id)?)
+                    .chain_update(rmp_serde::to_vec(&(
+                        &source.id,
+                        current.source_revision,
+                        allocation,
+                        begin,
+                        cold_end,
+                        from_grid,
+                        &cuts,
+                    ))?);
+                Some((Slot::history(&store.0, input), window, cuts))
+            } else {
+                None
+            };
+            if let Some(events) = projection.as_ref().and_then(|(slot, _, _)| slot.read()) {
+                // The cached span is tied to the frozen prefix. Reject in-place
+                // rewrites in the same caught-up secondary as ordinary scans.
+                rocks_source::check_uniform_revision(
+                    &source.rocksdb_path,
+                    current.source_revision,
+                )?;
+                anyhow::ensure!(
+                    current.source_identity
+                        == std::fs::read(source.rocksdb_path.join("IDENTITY")).ok(),
+                    "Exec database changed after the requested NAV generation"
+                );
+                prepared.cold_events = Arc::new(events);
+            } else if has_cold {
                 let cursor = if begin < opening
                     && let Some(store) = &self.daily
                 {
@@ -957,40 +1040,50 @@ impl NavTimelineCache {
                 } else {
                     entry.as_ref().and_then(|e| e.uniform_scan_from.clone())
                 };
-                load_frozen_range(source, current, begin..=cold_end, cursor)?
-            } else {
-                // The disk opening and immutable prepared fills both belong
-                // to this generation. No Exec rows are needed for this query.
-                NavSourceHistory::default()
-            };
-            let mut prepared = old.prepared.clone();
-            prepared.fill_events.clear();
-            for event in cold
-                .events
-                .into_iter()
-                .filter(|event| event.amount_update > 0.0)
-            {
-                if prepared
-                    .snapshot_ts_us
-                    .is_some_and(|ts| fifo_ts_us(&event) <= ts)
+                let cold = load_frozen_range(source, current, begin..=cold_end, cursor)?;
+                for event in cold
+                    .events
+                    .into_iter()
+                    .filter(|event| event.amount_update > 0.0)
                 {
-                    continue;
+                    if prepared
+                        .snapshot_ts_us
+                        .is_some_and(|ts| fifo_ts_us(&event) <= ts)
+                    {
+                        continue;
+                    }
+                    if let Some(side) = validated_fill_side(source, &event)? {
+                        let mut fill = PreparedFill {
+                            side,
+                            liquidity: liquidity_role_for_event(&event, &cold.liquidity_by_order),
+                            event,
+                            initial_position_close: false,
+                        };
+                        fill.attribute_initial_position(
+                            prepared.strategy_allocation_active,
+                            &prepared.initial_states,
+                        );
+                        prepared.fill_events.push_back(fill);
+                    }
                 }
-                if let Some(side) = validated_fill_side(source, &event)? {
-                    let mut fill = PreparedFill {
-                        side,
-                        liquidity: liquidity_role_for_event(&event, &cold.liquidity_by_order),
-                        event,
-                        initial_position_close: false,
+                prepared.fill_events.sort_by(fill_order);
+                if let Some((slot, window, cuts)) = projection
+                    && let Some(store) = &self.aggregate_store
+                {
+                    let state = match &entry {
+                        Some(e) if allocation => e.strategy.clone(),
+                        Some(e) => e.account.clone(),
+                        None => initial_timeline_state(source, &prepared)?,
                     };
-                    fill.attribute_initial_position(
-                        prepared.strategy_allocation_active,
-                        &prepared.initial_states,
-                    );
-                    prepared.fill_events.push_back(fill);
+                    if let Some(events) =
+                        aggregate::compress(&store.0, state, &prepared.fill_events, window, &cuts)?
+                    {
+                        slot.save(&events);
+                        prepared.cold_events = Arc::new(events);
+                        prepared.fill_events.clear();
+                    }
                 }
             }
-            prepared.fill_events.sort_by(fill_order);
             if let Some(boundary) = old.retained_from_us {
                 let hot = &old.prepared.fill_events;
                 let first = fill_partition_point(hot, |f| f.fill_ts_us() < begin.max(boundary));

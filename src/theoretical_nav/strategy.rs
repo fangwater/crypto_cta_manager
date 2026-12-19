@@ -785,61 +785,71 @@ mod tests {
         let (_dir, store, start) = fixture();
         let root = tempfile::tempdir().unwrap();
         let db = crate::manager_db::ManagerDb::open(root.path()).unwrap();
-        for n in [16, 256, 1024] {
-            let rows = (0..n)
-                .map(|i| VirtualDelta {
-                    execution_model: ExecutionModel::StrategyTwap(60),
-                    source_id: "a".into(),
-                    binding_name: "a".into(),
-                    strategy_name: "a".into(),
-                    symbol: "BTCUSDT".into(),
-                    venue: "binance-futures".into(),
-                    received_at_us: start + (i * 60 / n) * MINUTE_US,
-                    seq: i as u32,
-                    delta_qty: if i % 2 == 0 { 60. } else { -60. },
-                    fee_rate: 0.0002,
-                    archived_taker_fee_rate: None,
-                    legacy_fee: false,
-                    target_signal: 0,
-                })
-                .collect::<Vec<_>>();
-            let run = |disk| {
-                let cache = if disk {
-                    contributions::Cache::new(BTreeSet::from(["a".into()]), db.clone())
-                } else {
-                    Default::default()
+        for minutes in [5, 60] {
+            for n in [16, 256, 1024] {
+                let rows = (0..n)
+                    .map(|i| VirtualDelta {
+                        execution_model: ExecutionModel::StrategyTwap(minutes),
+                        source_id: "a".into(),
+                        binding_name: "a".into(),
+                        strategy_name: "a".into(),
+                        symbol: "BTCUSDT".into(),
+                        venue: "binance-futures".into(),
+                        received_at_us: start + (i * 60 / n) * MINUTE_US,
+                        seq: i as u32,
+                        delta_qty: if i % 2 == 0 { 60. } else { -60. },
+                        fee_rate: 0.0002,
+                        archived_taker_fee_rate: None,
+                        legacy_fee: false,
+                        target_signal: 0,
+                    })
+                    .collect::<Vec<_>>();
+                let run = |disk, blocks: bool| {
+                    let cache = if disk {
+                        contributions::Cache::new(BTreeSet::from(["a".into()]), db.clone())
+                    } else {
+                        Default::default()
+                    };
+                    let mut curve = TheoreticalNavTimeline::default();
+                    let timer = std::time::Instant::now();
+                    replay_timeline(
+                        &rows,
+                        Default::default(),
+                        None,
+                        &store,
+                        start,
+                        start + 120 * MINUTE_US,
+                        200,
+                        start + 120 * MINUTE_US,
+                        false,
+                        blocks.then_some(&cache),
+                        &mut curve,
+                    )
+                    .unwrap();
+                    (
+                        curve,
+                        timer.elapsed(),
+                        cache.disk_hits.load(Ordering::Relaxed),
+                    )
                 };
-                let mut curve = TheoreticalNavTimeline::default();
-                let timer = std::time::Instant::now();
-                replay_timeline(
-                    &rows,
-                    Default::default(),
-                    None,
-                    &store,
-                    start,
-                    start + 120 * MINUTE_US,
-                    200,
-                    start + 120 * MINUTE_US,
-                    false,
-                    Some(&cache),
-                    &mut curve,
-                )
-                .unwrap();
-                (
-                    curve,
-                    timer.elapsed(),
-                    cache.disk_hits.load(Ordering::Relaxed),
-                )
-            };
-            run(false);
-            let (raw, a, _) = run(false);
-            let (first, b, _) = run(true);
-            let (again, c, hits) = run(true);
-            assert_eq!(raw, first);
-            assert_eq!(raw, again);
-            eprintln!(
-                "{n} overlapping TWAP signals raw={a:?} populate={b:?} cached={c:?} hits={hits}"
-            );
+                run(false, false);
+                let (raw, a, _) = run(false, false);
+                let (first, b, _) = run(true, true);
+                let mut times = (0..7)
+                    .map(|_| {
+                        let (again, c, hits) = run(true, true);
+                        assert_eq!(raw, again);
+                        (c, hits)
+                    })
+                    .collect::<Vec<_>>();
+                times.sort();
+                let (c, hits) = times[3];
+                assert_eq!(raw, first);
+
+                eprintln!(
+                    "{minutes}m {n} overlapping TWAP signals raw={a:?} populate={b:?} cached={c:?} hits={hits}"
+                );
+            }
         }
     }
 

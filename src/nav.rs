@@ -112,6 +112,7 @@ pub struct NavSourceHistory {
     revision: u64,
     retained_from_us: Option<i64>,
     checkpoint_epoch: u64,
+    cold_generation: Option<[u8; 32]>,
     source_identity: Option<Vec<u8>>,
     source_revision: u64,
     funding_starts: BTreeMap<String, i64>,
@@ -557,13 +558,13 @@ pub struct StrategyPnlReport {
     pub rows: Vec<StrategyPnlRow>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 enum Side {
     Buy,
     Sell,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 enum LiquidityRole {
     Maker,
     Taker,
@@ -574,7 +575,7 @@ enum LiquidityRole {
 type LiquidityOrderKey = (CompactString, i16, i64);
 type LiquidityByOrder = im::OrdMap<LiquidityOrderKey, LiquidityRole>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct PreparedFill {
     event: Arc<NavEvent>,
     side: Side,
@@ -629,6 +630,7 @@ struct PreparedSourceEvents {
     initial_reference_fills: BTreeMap<(String, i16), Arc<NavEvent>>,
     strategy_allocation_active: bool,
     fill_events: im::Vector<PreparedFill>,
+    cold_events: Arc<Vec<aggregate::ColdEvent>>,
     order_event_count: u64,
     ignored_at_or_before_snapshot_event_count: u64,
     ignored_non_fill_event_count: u64,
@@ -656,6 +658,8 @@ struct TimelineSourceEvents<'a> {
     fills: im::Vector<PreparedFill>,
     aggregate: Option<&'a crate::manager_db::ManagerDb>,
     window: std::ops::Range<i64>,
+    ends: &'a [i64],
+    cold: &'a [aggregate::ColdEvent],
 }
 
 impl TimelineSourceEvents<'_> {
@@ -667,47 +671,70 @@ impl TimelineSourceEvents<'_> {
             ts_us,
         });
         let mut fills = self.fills.iter().peekable();
-        snapshot.into_iter().chain(std::iter::from_fn(move || {
-            let fill = fills.next()?;
-            if let Some(db) = self.aggregate {
-                let minute = fill.fill_ts_us().div_euclid(crate::kline::MINUTE_US);
-                // Exact tick-boundary fills must remain before the tick. Batches
-                // never straddle a price sample or an alignment endpoint.
-                let open = minute * crate::kline::MINUTE_US;
-                if self.window.contains(&open)
-                    && open.saturating_add(crate::kline::MINUTE_US) <= self.window.end
-                    && fill.fill_ts_us().rem_euclid(crate::kline::MINUTE_US) != 0
-                    && fills.peek().is_some_and(|next| {
-                        next.fill_ts_us().div_euclid(crate::kline::MINUTE_US) == minute
-                    })
-                {
-                    let mut batch = vec![fill];
-                    while batch.len() < 4096
-                        && let Some(next) = fills.next_if(|next| {
-                            next.fill_ts_us().div_euclid(crate::kline::MINUTE_US) == minute
-                        })
-                    {
-                        batch.push(next);
-                    }
-                    return Some(TimelineEvent::Minute {
-                        source_index,
-                        source_id: self.id,
-                        batch,
-                        db,
-                    });
-                }
-            }
-            Some(TimelineEvent::Fill {
+        let cold = self.cold.iter().map(move |event| match event {
+            aggregate::ColdEvent::Fill(fill) => TimelineEvent::Fill {
                 source_index,
                 source_id: self.id,
                 fill,
-            })
-        }))
+            },
+            aggregate::ColdEvent::Closing(ts_us, bucket) => TimelineEvent::Closing {
+                source_index,
+                source_id: self.id,
+                ts_us: *ts_us,
+                bucket,
+            },
+        });
+        snapshot
+            .into_iter()
+            .chain(cold)
+            .chain(std::iter::from_fn(move || {
+                let fill = fills.next()?;
+                if let Some(db) = self.aggregate {
+                    use crate::agg_trade::BUCKET_US;
+                    let ts = fill.fill_ts_us();
+                    let open = ts.div_euclid(BUCKET_US) * BUCKET_US;
+                    let close = open.saturating_add(BUCKET_US);
+                    // Exact grid fills precede the tick. Split after an interior
+                    // comparison endpoint so it sees precisely its own prefix.
+                    if ts != open && self.window.contains(&open) && close <= self.window.end {
+                        let before = self.ends.partition_point(|&end| end < ts);
+                        let through = self
+                            .ends
+                            .get(before)
+                            .copied()
+                            .unwrap_or(i64::MAX)
+                            .min(close - 1);
+                        let mut batch = vec![fill];
+                        while batch.len() < 4096
+                            && let Some(next) = fills.next_if(|next| next.fill_ts_us() <= through)
+                        {
+                            batch.push(next);
+                        }
+                        return Some(TimelineEvent::Bucket {
+                            source_index,
+                            source_id: self.id,
+                            batch,
+                            db,
+                        });
+                    }
+                }
+                Some(TimelineEvent::Fill {
+                    source_index,
+                    source_id: self.id,
+                    fill,
+                })
+            }))
     }
 }
 
 enum TimelineEvent<'a> {
-    Minute {
+    Closing {
+        source_index: usize,
+        source_id: &'a str,
+        ts_us: i64,
+        bucket: &'a aggregate::Bucket,
+    },
+    Bucket {
         source_index: usize,
         source_id: &'a str,
         batch: Vec<&'a PreparedFill>,
@@ -728,15 +755,16 @@ enum TimelineEvent<'a> {
 impl TimelineEvent<'_> {
     fn ts_us(&self) -> i64 {
         match self {
-            Self::Minute { batch, .. } => batch[0].fill_ts_us(),
-            Self::Snapshot { ts_us, .. } => *ts_us,
+            Self::Bucket { batch, .. } => batch[0].fill_ts_us(),
+            Self::Closing { ts_us, .. } | Self::Snapshot { ts_us, .. } => *ts_us,
             Self::Fill { fill, .. } => fill.fill_ts_us(),
         }
     }
 
     fn source_index(&self) -> usize {
         match self {
-            Self::Minute { source_index, .. }
+            Self::Closing { source_index, .. }
+            | Self::Bucket { source_index, .. }
             | Self::Snapshot { source_index, .. }
             | Self::Fill { source_index, .. } => *source_index,
         }
@@ -744,7 +772,8 @@ impl TimelineEvent<'_> {
 
     fn source_id(&self) -> &str {
         match self {
-            Self::Minute { source_id, .. }
+            Self::Closing { source_id, .. }
+            | Self::Bucket { source_id, .. }
             | Self::Snapshot { source_id, .. }
             | Self::Fill { source_id, .. } => source_id,
         }
@@ -753,14 +782,14 @@ impl TimelineEvent<'_> {
     fn rank(&self) -> u8 {
         match self {
             Self::Snapshot { .. } => 0,
-            Self::Minute { .. } | Self::Fill { .. } => 1,
+            Self::Closing { .. } | Self::Bucket { .. } | Self::Fill { .. } => 1,
         }
     }
 
     fn record_tie_breaker(&self) -> (i64, &str) {
         match self {
-            Self::Minute { batch, .. } => (batch[0].event.event_ts_us, &batch[0].event.record_key),
-            Self::Snapshot { .. } => (i64::MIN, ""),
+            Self::Bucket { batch, .. } => (batch[0].event.event_ts_us, &batch[0].event.record_key),
+            Self::Closing { .. } | Self::Snapshot { .. } => (i64::MIN, ""),
             Self::Fill { fill, .. } => (fill.event.event_ts_us, &fill.event.record_key),
         }
     }
@@ -1509,11 +1538,10 @@ impl NavTimelineCache {
             if self.needs_history(&request.selected_source_ids, request.start_ts_us) {
                 let _budget = daily::replay_lock();
                 return self
-                    .restore_window(
-                        &request.selected_source_ids,
-                        request.start_ts_us,
-                        request.end_ts_us,
+                    .restore_timeline(
+                        &request,
                         strategy_allocation,
+                        alignment.map_or(&[], |a| a.ends),
                     )?
                     .compute_timeline(request, strategy_allocation, prices, false, alignment);
             }
@@ -2353,6 +2381,7 @@ fn prepare_source_events<E: Into<Arc<NavEvent>>>(
         initial_reference_fills,
         strategy_allocation_active: strategy_snapshot.is_some(),
         fill_events: fill_events.into_iter().collect(),
+        cold_events: Arc::default(),
         order_event_count,
         ignored_at_or_before_snapshot_event_count,
         ignored_non_fill_event_count,
@@ -3243,18 +3272,19 @@ fn rebuild_nav_timeline_with_cache(
                 }
             }
         }
-        let aligned = |ts: i64| ts.rem_euclid(crate::kline::MINUTE_US) == 0;
+        let aligned = |ts: i64| ts.rem_euclid(crate::agg_trade::BUCKET_US) == 0;
         let aggregate = cached
             .and_then(|(cache, _)| cache.aggregate_store.as_ref())
             .filter(|_| {
                 config.dashboard.agg_trade_sources.contains(&source.id)
                     && aligned(request.tick_interval_us.unwrap_or(NAV_TICK_INTERVAL_US))
-                    && alignment.is_none_or(|a| a.ends.iter().copied().all(aligned))
             })
             .map(|store| &store.0);
         source_events.push(TimelineSourceEvents {
             aggregate,
             window: 0..request.end_ts_us,
+            ends: alignment.map_or(&[], |a| a.ends),
+            cold: cached_source.map_or(&[], |s| s.prepared.cold_events.as_slice()),
             id: &source.id,
             snapshot: snapshot_ts_us,
             fills,
@@ -4005,7 +4035,13 @@ fn apply_timeline_event(
             runtime.activate_snapshot_at(*ts_us);
             Ok(())
         }
-        TimelineEvent::Minute { batch, db, .. } => runtime.apply_minute(batch, db),
+        TimelineEvent::Bucket { batch, db, .. } => runtime.apply_bucket(batch, db),
+        TimelineEvent::Closing { ts_us, bucket, .. } => {
+            runtime.advance_allocations(*ts_us, false)?;
+            runtime.activate_snapshot_at(*ts_us);
+            runtime.apply_closing((*bucket).clone());
+            Ok(())
+        }
         TimelineEvent::Fill { fill, .. } => runtime.apply_fill(fill),
     }
 }
@@ -9837,6 +9873,183 @@ mod tests {
             .unwrap();
         drop(db);
         run(&fees, now, None);
+    }
+
+    #[test]
+    fn restart_keeps_new_reports_but_rebuilds_late_legacy_fees() {
+        let temp = tempfile::tempdir().unwrap();
+        let exec = temp.path().join("exec");
+        let manager = crate::manager_db::ManagerDb::open(&temp.path().join("manager")).unwrap();
+        let daily = Arc::new(daily::DailyFifoStore::open(manager).unwrap());
+        let day = crate::funding_daily::DAY_US;
+        let start = crate::funding_daily::day_start(1_790_000_000_000_000);
+        let now = start + 12 * day;
+        let mut source = source_at("a", &exec, 0.);
+        source.maker_fee_rate = Some(-0.0001);
+        source.taker_fee_rate = Some(0.001);
+        let config = app_config(vec![source]);
+        let fill = |t| strategy_event_at(t, t, "BTCUSDT", 1, 1, 100., 1., "alpha");
+        write_events(&exec, &[fill(start), fill(start + 6 * day), fill(now - 1)]);
+        let add_report = |ts: i64, client: i64, maker: bool| {
+            let mut opts = Options::default();
+            opts.create_missing_column_families(true);
+            let db = DB::open_cf(
+                &opts,
+                &exec,
+                ["default", UNIFORM_ORDERS_CF, TRADE_UPDATES_CF],
+            )
+            .unwrap();
+            let mut payload = Vec::new();
+            for value in [ts, ts, ts] {
+                payload.extend(value.to_le_bytes());
+            }
+            payload.extend(7_u32.to_le_bytes());
+            payload.extend(b"BTCUSDT");
+            payload.extend(12_i64.to_le_bytes());
+            payload.extend(client.to_le_bytes());
+            payload.push(1);
+            payload.extend(100_f64.to_le_bytes());
+            payload.extend([u8::from(maker), 1]);
+            payload.extend(1_f64.to_le_bytes());
+            payload.push(0);
+            db.put_cf(
+                db.cf_handle(TRADE_UPDATES_CF).unwrap(),
+                format!("{ts:020}"),
+                payload,
+            )
+            .unwrap();
+        };
+        let run = |at, expected| {
+            let (cache, _, stats) = daily::rebuild::build(
+                config.clone(),
+                &config.sources[0],
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                daily.clone(),
+                at,
+            )
+            .unwrap();
+            assert_eq!(stats.restored_from, expected);
+            let full = NavTimelineCache::build(
+                config.clone(),
+                Arc::default(),
+                Arc::default(),
+                Arc::new(load_nav_source_histories(&config, &[]).unwrap()),
+            )
+            .unwrap();
+            assert_eq!(cache.dashboard_report(), full.dashboard_report());
+        };
+        run(now, None);
+        add_report(now + 1, now - 1, false);
+        run(now, Some(start + 5 * day));
+        add_report(now + 2, start + 6 * day, true);
+        run(now + 2 * day, Some(start + 5 * day));
+        add_report(now + 3, now + 2, false);
+        run(now + 2 * day, Some(start + 7 * day));
+        // The prior hot fill has moved behind the new opening.
+        add_report(now + 4, start + 6 * day, false);
+        run(now + 2 * day, None);
+        add_report(now + 5, start, false);
+        run(now + 2 * day, None);
+    }
+
+    #[test]
+    fn agg_trade_history_skips_scan_and_preserves_cutoffs_and_frozen_revision() {
+        let temp = tempfile::tempdir().unwrap();
+        let exec = temp.path().join("exec");
+        let manager = crate::manager_db::ManagerDb::open(&temp.path().join("manager")).unwrap();
+        let daily = Arc::new(daily::DailyFifoStore::open(manager).unwrap());
+        let day = crate::funding_daily::DAY_US;
+        let start = crate::funding_daily::day_start(1_790_000_000_000_000);
+        let bucket = crate::agg_trade::BUCKET_US;
+        let mut config = app_config(vec![source_at("trade01", &exec, -0.0002)]);
+        let events = (0..4)
+            .flat_map(|b| {
+                (0..60).map(move |i| {
+                    let ts = start + b * bucket + i;
+                    strategy_event_at(
+                        ts,
+                        ts,
+                        "BTCUSDT",
+                        1,
+                        if i % 2 == 0 { 1 } else { 2 },
+                        100. + i as f64,
+                        1.,
+                        if i % 4 < 2 { "alpha" } else { "beta" },
+                    )
+                })
+            })
+            .chain([strategy_event_at(
+                start + 9 * day,
+                start + 9 * day,
+                "BTCUSDT",
+                1,
+                1,
+                110.,
+                1.,
+                "alpha",
+            )])
+            .collect::<Vec<_>>();
+        write_events(&exec, &events);
+        let mut store = NavHistoryStore::default();
+        let mut cache = NavTimelineCache::refresh_daily(
+            config.clone(),
+            Arc::default(),
+            Arc::default(),
+            &BTreeMap::new(),
+            &mut store,
+            None,
+            daily,
+            start + 10 * day,
+        )
+        .unwrap();
+        let mut request =
+            timeline_request(start + 15, start + 9 * day, vec!["trade01".into()], vec![]);
+        request.tick_interval_us = Some(bucket);
+        let ends = [start + bucket + 29];
+        let prices = MinuteMarks::Loaded {
+            revision: 0,
+            prices: BTreeMap::from([(
+                ("BTCUSDT".into(), 1),
+                BTreeMap::from([(start + bucket - crate::kline::MINUTE_US, 123.)]),
+            )]),
+        };
+        let run = |c: &NavTimelineCache| {
+            c.rebuild_timeline(
+                request.clone(),
+                true,
+                None,
+                Some(minute_marks::Alignment {
+                    ends: &ends,
+                    marks: &prices,
+                }),
+            )
+            .unwrap()
+        };
+        let raw = run(&cache);
+        assert!(raw.aligned_cta_summaries.contains_key(&ends[0]));
+        config.dashboard.agg_trade_sources.insert("trade01".into());
+        cache.config = config;
+        assert_eq!(run(&cache), raw);
+        let restored = cache.restore_timeline(&request, true, &ends).unwrap();
+        let prepared = &restored.sources[&("trade01".into(), true)].prepared;
+        assert_eq!(prepared.fill_events.len(), 1);
+        assert_eq!(
+            prepared
+                .cold_events
+                .iter()
+                .filter(|e| matches!(e, aggregate::ColdEvent::Closing(..)))
+                .count(),
+            4
+        );
+        assert_eq!(run(&cache), raw);
+        // Replace the synthetic fixture revision. Hits must still catch up
+        // the source and reject an in-place change.
+        let db = open_uniform_orders_db(&exec);
+        db.put(b"uniform_orders_revision", 1u64.to_be_bytes())
+            .unwrap();
+        assert!(cache.restore_timeline(&request, true, &ends).is_err());
     }
 
     #[test]

@@ -47,6 +47,8 @@ impl TimelineWait {
 
 mod close_marks;
 mod contributions;
+mod delta_rows;
+use delta_rows::{DeltaRows, offset};
 mod inventory;
 mod minute_sweep;
 mod strategy;
@@ -210,7 +212,7 @@ struct MarketDeltaIndex {
     clears: VecDeque<usize>,
     retired_clear: Option<f64>,
     base_quantity: f64,
-    positions: VecDeque<usize>,
+    positions: VecDeque<u32>,
     cumulative_quantity: VecDeque<f64>,
     retired_count: usize,
 }
@@ -338,8 +340,8 @@ struct TargetCacheState {
     cursor: Option<(i64, u32)>,
     latest: BTreeMap<(String, String), LatestTargets>,
     delta_terms: BTreeSet<Arc<DeltaTerms>>,
-    deltas: VecDeque<IndexedDelta>,
-    tail_deltas: VecDeque<IndexedDelta>,
+    deltas: DeltaRows,
+    tail_deltas: DeltaRows,
     tail_messages: u64,
     delta_base: usize,
     markets: BTreeMap<MarketKey, MarketDeltaIndex>,
@@ -368,7 +370,7 @@ impl TargetCacheState {
                 .get_mut(&delta.terms.market)
                 .context("missing retained market index")?;
             ensure!(
-                index.positions.pop_front() == Some(self.delta_base),
+                index.positions.pop_front() == Some(self.delta_base as u32),
                 "retained market offset mismatch"
             );
             index.base_quantity = index
@@ -405,25 +407,25 @@ impl TargetCacheState {
     }
     fn query_revision(&self, source_ids: &[String], end: i64) -> TargetQueryRevision {
         let selected = |market: &MarketKey| source_ids.is_empty() || source_ids.contains(&market.0);
-        let mut prefixes =
-            self.markets
-                .iter()
-                .filter(|(market, _)| selected(market))
-                .filter_map(|(market, index)| {
-                    let count = index.positions.partition_point(|p| {
-                        self.deltas[*p - self.delta_base].received_at_us <= end
-                    }) + index.retired_count;
-                    (count != 0 || clean_zero(index.base_quantity) != 0.0)
-                        .then(|| (market.clone(), count))
-                })
-                .collect::<BTreeMap<_, _>>();
+        let mut prefixes = self
+            .markets
+            .iter()
+            .filter(|(market, _)| selected(market))
+            .filter_map(|(market, index)| {
+                let count = index.positions.partition_point(|p| {
+                    self.deltas[offset(*p, self.delta_base)].received_at_us <= end
+                }) + index.retired_count;
+                (count != 0 || clean_zero(index.base_quantity) != 0.0)
+                    .then(|| (market.clone(), count))
+            })
+            .collect::<BTreeMap<_, _>>();
         let mut has_tail = false;
         for (market, index) in &self.tail_markets {
             if selected(market)
                 && index
                     .positions
                     .front()
-                    .is_some_and(|p| self.tail_deltas[*p].received_at_us <= end)
+                    .is_some_and(|p| self.tail_deltas[*p as usize].received_at_us <= end)
             {
                 has_tail = true;
                 prefixes.entry(market.clone()).or_insert(0);
@@ -829,14 +831,14 @@ impl TheoreticalTargetCache {
                     }
                     let end_index = index
                         .positions
-                        .partition_point(|position| values[*position - base].received_at_us <= end);
+                        .partition_point(|position| values[offset(*position,base)].received_at_us <= end);
                     let first_index = nav_start.map_or_else(
                         || {
                             received_start.map_or(0, |start| {
                                 index
                                     .positions
                                     .partition_point(|position| {
-                                        values[*position - base].received_at_us < start
+                                        values[offset(*position,base)].received_at_us < start
                                     })
                                     .min(end_index)
                             })
@@ -849,7 +851,7 @@ impl TheoreticalTargetCache {
                                     // signals use different durations. Partition
                                     // on a conservative bound, then check each.
                                     plan.models[&market.0]
-                                        .execution_ts_us(values[*position - base].received_at_us)
+                                        .execution_ts_us(values[offset(*position,base)].received_at_us)
                                         < start
                                 })
                                 .min(end_index)
@@ -878,7 +880,7 @@ impl TheoreticalTargetCache {
                         } else {
                             // An empty tail prefix must not replace stable history.
                             let target = if first_index > 0 {
-                                Some(&values[index.positions[first_index - 1] - base].terms.target)
+                                Some(&values[offset(index.positions[first_index - 1], base)].terms.target)
                             } else {
                                 index.base_target.as_ref()
                             };
@@ -898,7 +900,7 @@ impl TheoreticalTargetCache {
                             .iter()
                             .skip(first_index)
                             .take(end_index - first_index)
-                            .map(|position| (tail, *position)),
+                            .map(|position| (tail, offset(*position,base))),
                     );
                 }
             }
@@ -908,7 +910,7 @@ impl TheoreticalTargetCache {
                 let delta = if tail {
                     &state.tail_deltas[position]
                 } else {
-                    &state.deltas[position - state.delta_base]
+                    &state.deltas[position]
                 };
                 if strategy
                     .as_deref()
@@ -1068,6 +1070,10 @@ fn ingest_target(
                         shared
                     }
                 };
+                ensure!(
+                    state.deltas.len() < u32::MAX as usize,
+                    "too many live target deltas"
+                );
                 let position = state
                     .delta_base
                     .checked_add(state.deltas.len())
@@ -1088,7 +1094,7 @@ fn ingest_target(
                     delta_qty: quantity,
                     target_signal,
                 });
-                index.positions.push_back(position);
+                index.positions.push_back(position as u32);
                 index.cumulative_quantity.push_back(
                     index
                         .cumulative_quantity
@@ -1859,11 +1865,12 @@ fn replay_timeline(
     let mut cursor = 0;
     let mut virtual_slice_count = 0usize;
     let mut blocks = contributions
-        .filter(|_| {
+        .filter(|cache| {
             stream
-                && end - start <= crate::kline::DAY_US
                 && states.len() <= 512
                 && deltas.len() <= 65_536
+                && (end - start <= crate::kline::DAY_US
+                    || (end - start <= 30 * crate::kline::DAY_US && cache.covers(deltas)))
                 && output.missing_price_count == 0
                 && states.iter().all(|s| s.4.is_some())
                 && deltas

@@ -12,6 +12,53 @@ pub(super) struct Counts {
     pub fills: u64,
     pub ignored: [u64; 2],
     pub legacy: bool,
+    #[serde(default)]
+    pub clients: Option<LegacyClients>,
+}
+
+// A conservative filter only. Coarsen adjacent client IDs when needed to
+// bound the restart certificate. A collision merely hashes extra reports or
+// causes an extra exact lookup. It cannot assign liquidity to a fill.
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub(super) struct LegacyClients {
+    shift: u8,
+    bounds: Option<(i64, i64)>,
+    prefixes: BTreeSet<i64>,
+}
+
+impl LegacyClients {
+    pub fn insert(&mut self, id: i64) {
+        if id == 0 {
+            return;
+        }
+        let (lo, hi) = self.bounds.get_or_insert((id, id));
+        *lo = (*lo).min(id);
+        *hi = (*hi).max(id);
+        self.prefixes.insert(id >> self.shift);
+        while self.prefixes.len() > 65_536 {
+            self.shift += 1;
+            self.prefixes = self.prefixes.iter().map(|p| p >> 1).collect();
+        }
+    }
+
+    pub fn contains(&self, id: i64) -> bool {
+        id != 0
+            && self.bounds.is_some_and(|(lo, hi)| (lo..=hi).contains(&id))
+            && self.prefixes.contains(&(id >> self.shift))
+    }
+}
+
+#[test]
+fn bounded_role_filter_keeps_all_inserted_clients_after_coarsening() {
+    let mut clients = LegacyClients::default();
+    for id in -75000i64..75000 {
+        clients.insert(id * 1024);
+    }
+    assert!(clients.shift > 0 && clients.prefixes.len() <= 65536);
+    for id in -75000i64..75000 {
+        assert_eq!(clients.contains(id * 1024), id != 0);
+    }
+    assert!(!clients.contains(75000 * 1024));
 }
 
 #[derive(Serialize, Deserialize)]
@@ -109,6 +156,11 @@ impl Resume {
             "damaged FIFO certificate"
         );
         let saved: Certificate = rmp_serde::from_slice(bytes)?;
+        // Older certificates hashed all reports. Rebuild once to establish
+        // the complete legacy client set before allowing scoped verification.
+        if saved.counts.legacy && saved.counts.clients.is_none() {
+            return Ok(None);
+        }
         anyhow::ensure!(
             saved.id == *id
                 && saved.views.len() == 2

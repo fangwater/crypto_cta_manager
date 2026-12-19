@@ -312,6 +312,35 @@ pub(crate) struct UniformScan {
     pub legacy_fills: bool,
 }
 
+fn uniform_revision(db: &DB) -> Result<u64> {
+    Ok(db
+        .get(b"uniform_orders_revision")?
+        .map(|value| {
+            Ok::<_, anyhow::Error>(u64::from_be_bytes(
+                value
+                    .as_slice()
+                    .try_into()
+                    .context("invalid uniform history revision")?,
+            ))
+        })
+        .transpose()?
+        .unwrap_or_default())
+}
+
+pub(crate) fn check_uniform_revision(path: &Path, expected: u64) -> Result<()> {
+    secondary::read(path, &[UNIFORM_ORDERS_CF.to_owned()], |db| {
+        anyhow::ensure!(
+            db.cf_handle(UNIFORM_ORDERS_CF).is_some(),
+            "missing uniform_orders"
+        );
+        anyhow::ensure!(
+            uniform_revision(db)? == expected,
+            "uniform history changed after the requested NAV generation"
+        );
+        Ok(())
+    })
+}
+
 /// The writer advances the revision only when existing uniform records change.
 /// Read it in the same secondary view as the records and any native legacy reports.
 pub(crate) fn visit_uniform_history(
@@ -327,18 +356,7 @@ pub(crate) fn visit_uniform_history(
         .map(|(name, _)| name.clone())
         .collect::<Vec<_>>();
     secondary::read(path, &requested, |db| {
-        let revision = db
-            .get(b"uniform_orders_revision")?
-            .map(|value| {
-                Ok::<_, anyhow::Error>(u64::from_be_bytes(
-                    value
-                        .as_slice()
-                        .try_into()
-                        .context("invalid uniform history revision")?,
-                ))
-            })
-            .transpose()?
-            .unwrap_or_default();
+        let revision = uniform_revision(db)?;
         if options
             .revision
             .is_some_and(|expected| expected != revision)
