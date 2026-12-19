@@ -370,9 +370,13 @@ Two checks guard Manager's fill-derived ledgers against Exec:
   `ledger_drift_usdt` (default 200) that persists for `ledger_drift_grace_secs`
   (default 900) alerts once per source and level
   (`ledger:account-drift`/`ledger:strategy-drift`); unsettled or missing
-  evidence keeps the drift without recovering it. A missing ledger file or one
-  older than the grace alerts as `ledger:snapshot`/`ledger:stale`. Fix a
-  confirmed drift with an audited allocation correction (`nav_allocation_reconcile`).
+  evidence keeps the drift open. A repeat needs both the configured interval
+  and a comparable observation from a new Manager scan. Held items show the
+  time of the last comparison. A missing ledger file or one older than the
+  grace alerts as `ledger:snapshot`/`ledger:stale`. Investigate account quantity
+  differences against exchange reports and uniform fills. Only use an audited
+  allocation correction (`nav_allocation_reconcile`) when the same-time account
+  replay matches and the remaining difference is in strategy ownership.
 
 Long alert messages are truncated at a UTF-8 character boundary before sending,
 so a burst of Chinese order/position alerts cannot panic the monitor. This fix

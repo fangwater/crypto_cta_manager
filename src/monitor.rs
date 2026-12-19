@@ -53,8 +53,11 @@ pub struct MonitorIssue {
     pub initial_delay_secs: u64,
     /// Send once per observed transition, without repeat/recovery or fault counts.
     pub informational: bool,
-    /// Stable state token; mutable details such as notional must not retrigger it.
+    /// Transition token for informational events, evidence generation for
+    /// ledger faults. A new ledger generation never bypasses the repeat timer.
     pub notification_value: Option<String>,
+    /// A held discrepancy remains open while waiting for comparable quantities.
+    pub awaiting_recheck: bool,
 }
 
 impl MonitorIssue {
@@ -67,6 +70,7 @@ impl MonitorIssue {
             initial_delay_secs: 0,
             informational: false,
             notification_value: None,
+            awaiting_recheck: false,
         }
     }
 
@@ -2111,6 +2115,12 @@ impl AlertTracker {
             }
             let due = if issue.informational {
                 state.last_sent.is_none() || state.notification_value != issue.notification_value
+            } else if issue.category == "ledger" && issue.notification_value.is_some() {
+                state.last_sent.is_none_or(|last_sent| {
+                    !issue.awaiting_recheck
+                        && state.notification_value != issue.notification_value
+                        && now.duration_since(last_sent) >= repeat
+                })
             } else {
                 state.notification_value != issue.notification_value
                     || state

@@ -22,14 +22,6 @@ enum ItemKey {
     Strategy(String, String),
 }
 
-impl ItemKey {
-    fn symbol(&self) -> &str {
-        match self {
-            Self::Account(symbol) | Self::Strategy(_, symbol) => symbol,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Drift {
     manager_qty: f64,
@@ -40,6 +32,8 @@ struct Drift {
 #[derive(Debug, Clone)]
 struct DriftItem {
     first_seen_us: i64,
+    checked_at_us: i64,
+    history_through_us: i64,
     drift: Drift,
 }
 
@@ -142,7 +136,6 @@ impl LedgerDriftTracker {
             id != &source.id || rows_by_symbol.contains_key(symbol.as_str())
         });
 
-        let mut held = BTreeSet::<&str>::new();
         let mut observed = BTreeMap::<ItemKey, Option<Drift>>::new();
         for (symbol, rows) in &rows_by_symbol {
             let settled_key = (source.id.clone(), symbol.to_string());
@@ -152,7 +145,6 @@ impl LedgerDriftTracker {
             });
             if !settled {
                 self.settled.remove(&settled_key);
-                held.insert(symbol);
                 continue;
             }
             let account_qty = rows.iter().find_map(|row| row.account_position_qty);
@@ -184,7 +176,6 @@ impl LedgerDriftTracker {
             // Manager must have scanned its history after that.
             let price = implied_price(rows).or_else(|| manager.accounts.get(*symbol)?.mark);
             let Some(price) = price.filter(|_| history_through_us >= since) else {
-                held.insert(symbol);
                 continue;
             };
             let drift = |manager_qty: f64, exec_qty: f64| {
@@ -230,16 +221,22 @@ impl LedgerDriftTracker {
         }
 
         let items = self.items.entry(source.id.clone()).or_default();
-        items.retain(|key, _| {
-            held.contains(key.symbol()) || observed.get(key).is_some_and(Option::is_some)
-        });
+        // Only an actual comparison below threshold proves recovery. Missing
+        // symbols or a temporarily absent strategy ledger are not flat evidence.
+        items.retain(|key, _| !matches!(observed.get(key), Some(None)));
         for (key, drift) in observed {
             if let Some(drift) = drift {
                 items
                     .entry(key)
-                    .and_modify(|item| item.drift = drift)
+                    .and_modify(|item| {
+                        item.drift = drift;
+                        item.checked_at_us = now_us;
+                        item.history_through_us = history_through_us;
+                    })
                     .or_insert(DriftItem {
                         first_seen_us: now_us,
+                        checked_at_us: now_us,
+                        history_through_us,
                         drift,
                     });
             }
@@ -272,7 +269,12 @@ impl LedgerDriftTracker {
             if selected.is_empty() {
                 continue;
             }
-            selected.sort_by(|left, right| right.1.drift.usdt.total_cmp(&left.1.drift.usdt));
+            selected.sort_by(|left, right| {
+                (right.1.checked_at_us == now_us)
+                    .cmp(&(left.1.checked_at_us == now_us))
+                    .then_with(|| right.1.drift.usdt.total_cmp(&left.1.drift.usdt))
+            });
+            let latest = selected[0].1;
             let first_seen = selected
                 .iter()
                 .map(|(_, item)| item.first_seen_us)
@@ -291,8 +293,13 @@ impl LedgerDriftTracker {
                         exec_qty,
                         usdt,
                     } = item.drift;
+                    let check = if item.checked_at_us == now_us {
+                        String::new()
+                    } else {
+                        format!("（待复核，上次可比 {}）", format_us(item.checked_at_us))
+                    };
                     format!(
-                        "{label} Manager={manager_qty:.8} Exec={exec_qty:.8} 差额={:.8} ≈{usdt:.2} USDT",
+                        "{label} Manager={manager_qty:.8} Exec={exec_qty:.8} 差额={:.8} ≈{usdt:.2} USDT{check}",
                         manager_qty - exec_qty
                     )
                 })
@@ -301,17 +308,20 @@ impl LedgerDriftTracker {
             if selected.len() > 5 {
                 details.push_str(&format!(" 等共 {} 项", selected.len()));
             }
-            issues.push(issue(
+            let mut alert = issue(
                 "ledger",
                 scope,
                 source,
                 format!(
-                    "Manager {title} FIFO 仓位与 Exec {title}仓位持续不一致（>{:.0} USDT，超过 {} 秒，首次发现 {}）：{details}",
+                    "Manager 与 Exec {title}仓位差异尚未解除（>{:.0} USDT，超过 {} 秒，首次发现 {}）：{details}",
                     monitor.ledger_drift_usdt,
                     monitor.ledger_drift_grace_secs,
                     format_us(first_seen)
                 ),
-            ));
+            );
+            alert.awaiting_recheck = latest.checked_at_us != now_us;
+            alert.notification_value = Some(latest.history_through_us.to_string());
+            issues.push(alert);
         }
         issues
     }
@@ -525,6 +535,51 @@ mod tests {
             keys(&issues),
             ["ledger:account-drift:src", "ledger:strategy-drift:src"]
         );
+    }
+
+    #[test]
+    fn repeat_requires_a_new_comparable_ledger_and_recovery_requires_a_match() {
+        use super::super::AlertTracker;
+        use std::time::{Duration, Instant};
+        let mut drift = LedgerDriftTracker::default();
+        let mut alerts = AlertTracker::default();
+        let source = source();
+        let monitor = monitor();
+        let mut sample = |step, rows, ledger: &ManagerLedgerSnapshot| {
+            let now = T0 + step * S;
+            drift.observe(&source, &monitor, Some(&viz(now, rows)), Some(ledger), now)
+        };
+        let settled = || vec![row("trade04", 1., 1., true)];
+        let bad = manager(T0, 1., 0.);
+        assert!(sample(0, settled(), &bad).is_empty());
+        let first = sample(900, settled(), &bad);
+        let t = Instant::now();
+        let sent = alerts.pending(&first, t, 600);
+        assert_eq!(sent.len(), 1);
+        alerts.mark_sent(&sent, t);
+        let later = t + Duration::from_secs(601);
+        assert!(
+            alerts
+                .pending(&sample(1501, settled(), &bad), later, 600)
+                .is_empty()
+        );
+        let busy = sample(1502, vec![row("trade04", 1., 1., false)], &bad);
+        assert!(busy[0].message.contains("待复核"));
+        assert!(alerts.pending(&busy, later, 600).is_empty());
+        let missing = sample(1503, vec![], &bad);
+        assert_eq!(keys(&missing), ["ledger:strategy-drift:src"]);
+        assert!(alerts.pending(&missing, later, 600).is_empty());
+        let fresh = sample(1504, settled(), &manager(T0 + 1504 * S, 1., 0.));
+        let repeated = alerts.pending(&fresh, later, 600);
+        assert_eq!(repeated.len(), 1);
+        assert!(!repeated[0].recovery);
+        alerts.mark_sent(&repeated, later);
+        let next = sample(1505, settled(), &manager(T0 + 1505 * S, 1., 0.));
+        assert!(alerts.pending(&next, later, 600).is_empty());
+        let fixed = sample(1506, settled(), &manager(T0 + 1506 * S, 1., 1.));
+        let recovered = alerts.pending(&fixed, later, 600);
+        assert_eq!(recovered.len(), 1);
+        assert!(recovered[0].recovery);
     }
 
     #[test]
