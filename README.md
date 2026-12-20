@@ -324,36 +324,53 @@ only the signed gaps being worked or already reported.
 A quiet NEW limit may rest until the same deadline plus grace when the
 order key identifies the owner, the order belongs within the plan window,
 and Viz still reports enough live quantity on that side. Shared orders
-require all frozen owners. Viz exposes aggregate live quantities per
-strategy, so this check does not establish an individual order's terminal
-status. Absent evidence, partial fills and non-Paced orders retain the
-normal inactivity rule. The checks for missing fills, unapplied targets,
-stale snapshots and ledger drift retain their own timers.
+require all frozen owners. A verified partial fill needs matching cumulative
+trade evidence before reducing the remaining quantity. Viz exposes aggregate
+live quantities per strategy, so this check cannot establish an individual
+order's terminal status.
 
-### Independent disk alerts
+When all Paced owners and their current plans match but one sample shows
+zero or too little working quantity for a NEW limit, the monitor checks
+again on the next poll before sending the first inactivity alert. A second
+consecutive observation triggers the account alert even if the order ID
+changes. A definite fault on the same account takes priority. Unknown owners,
+opposite-side working orders, expired plans, and unverified partial fills
+remain subject to the ordinary inactivity rule. Missing fills, unapplied
+targets, stale snapshots and ledger drift retain their own timers.
 
-Run the same build under the separate name `bin/cta_disk_monitor` with
-`--disk-only` and the user unit
-`deploy/crypto_cta_manager/crypto-cta-disk-monitor.service`. The different
-executable path keeps the trading monitor's stop script from matching this
-process. Install and update the disk service independently of Manager Web
-and pmdaemon. Test both modes with `--once --dry-run` before enabling them.
+### Independent disk and memory alerts
 
-The disk service uses the configured order robot, poll and repeat intervals.
-It calls statvfs on the root filesystem, Manager hot and configured cold
-paths, and enabled non-paper Exec paths. It checks each device once and
-needs no persistent scratch file, Redis, database connection or market feed.
-A path lookup failure is reported separately. Thresholds use space available
-to the service user. Any one threshold triggers the corresponding level.
+Install the same build separately as `bin/cta_disk_monitor` with the user unit
+`deploy/crypto_cta_manager/crypto-cta-disk-monitor.service`. The separate path
+keeps the trading monitor stop script from matching this process. The
+`--disk-only` entry point checks host resources independently of Manager Web,
+pmdaemon, Redis, the trading stores and any trading or market data feed.
+It reads only the monitor configuration, runtime mode and storage locations
+so unrelated dashboard schema additions cannot break startup. Test both
+modes with `--once --dry-run` before enabling them.
 
-| Level | Free space | Free fraction | Free inodes |
-| --- | --- | --- | --- |
-| Warning | ≤ 10 GiB | ≤ 15% | ≤ 10% |
-| Critical | ≤ 3 GiB | ≤ 5% | ≤ 3% |
+The resource watchdog uses the order robot and the configured poll and
+repeat intervals. On el01 it checks every 10 seconds. A first low reading
+alerts immediately and repeats every 10 minutes while unresolved, including
+at night. Recovery sends one notice. The following limits are strict.
 
-Read-only filesystems are critical. Level changes notify immediately.
-An unknown inode count is excluded. Alerts repeat while unresolved and
-recover once. The disk service never deletes data or truncates files.
+| Resource | Alert condition |
+| --- | --- |
+| Memory | Linux `MemAvailable` below 2 GiB |
+| Disk | Less than 10 GiB available to the service user on any monitored filesystem |
+
+Swap usage appears in the readings and does not trigger a separate alert.
+The service checks the root filesystem, Manager hot and configured cold
+paths, and enabled non-paper Exec stores, once per device. Failed readings,
+read-only filesystems and exhausted inodes are reported separately from
+capacity thresholds. The watchdog never deletes or truncates files.
+
+Healthy resource heartbeats include available RAM, Swap usage if enabled,
+and free disk space. They follow four-hour Shanghai wall-clock boundaries
+and skip the configured heartbeat quiet window. With the el01 midnight to
+06:00 quiet window, beats fall at 08:00, 12:00, 16:00 and 20:00. Restarting
+does not backfill missed slots. The regular market and order monitors keep
+their own heartbeat schedules.
 
 Two checks guard Manager's fill-derived ledgers against Exec:
 

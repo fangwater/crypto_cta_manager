@@ -617,8 +617,9 @@ fn group_incidents(mut issues: Vec<MonitorIssue>) -> Vec<MonitorIssue> {
         ]
         .into_iter()
         .find(|prefix| item.key.starts_with(prefix))
-        .filter(|_| !item.informational && item.initial_delay_secs == 0)
-        {
+        .filter(|prefix| {
+            !item.informational && (item.initial_delay_secs == 0 || *prefix == "orders:stale:")
+        }) {
             grouped
                 .entry(format!("{prefix}{}", item.source_id))
                 .or_default()
@@ -628,6 +629,9 @@ fn group_incidents(mut issues: Vec<MonitorIssue>) -> Vec<MonitorIssue> {
         }
     }
     for (key, items) in grouped {
+        // One definite fault must bypass any pending Paced recheck.
+        let mut items = items;
+        items.sort_by_key(|i| i.initial_delay_secs);
         let mut incident = items[0].clone();
         incident.key = key;
         if items.len() > 1 {
@@ -884,10 +888,20 @@ async fn check_source(
                             .filter(|row| row_matches_paced_plan(row, &snapshot, targets, &monitor))
                             .map(|row| ((row.strategy_name.as_str(), row.symbol.as_str()), row))
                             .collect::<HashMap<_, _>>();
-                        issues.retain(|issue| {
-                            !stale_limits.get(&issue.key).is_some_and(|(order, filled)| {
-                                working_paced_limit(order, *filled, &live, &monitor, now)
-                            })
+                        issues.retain_mut(|issue| {
+                            let Some((order, filled)) = stale_limits.get(&issue.key) else {
+                                return true;
+                            };
+                            match paced_limit_status(order, *filled, &live, &monitor, now) {
+                                PacedLimit::Working => false,
+                                PacedLimit::Recheck => {
+                                    // A single Viz sample can fall between cancel and replace.
+                                    // Require one more poll, never another full stale window.
+                                    issue.initial_delay_secs = monitor.poll_interval_secs;
+                                    true
+                                }
+                                PacedLimit::Stale => true,
+                            }
                         });
                     }
                     if check_execution_position {
@@ -1617,15 +1631,22 @@ fn row_matches_paced_plan(
             })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PacedLimit {
+    Working,
+    Recheck,
+    Stale,
+}
+
 // A resting NEW maker can be quiet for the whole Paced window. Never extend
 // unverified fills, unknown statuses, old generations or an unconfirmed owner.
-fn working_paced_limit(
+fn paced_limit_status(
     order: &UniformOrderEvent,
     filled: f64,
     live: &HashMap<(&str, &str), &crate::viz_snapshot::ExecStateRowSnapshot>,
     monitor: &MonitorConfig,
     now_us: i64,
-) -> bool {
+) -> PacedLimit {
     let valid_progress = match order.status.as_str() {
         "NEW" => filled == 0. && order.amount_update == 0.,
         "PARTIALLY_FILLED" => {
@@ -1640,7 +1661,7 @@ fn working_paced_limit(
         || !order.amount_initial.is_finite()
         || order.amount_initial <= 0.
     {
-        return false;
+        return PacedLimit::Stale;
     }
     let symbol = crate::exec_routing::target_symbol(&order.symbol, order.venue_code);
     let created = if order.signal_ts_us > 0 {
@@ -1648,20 +1669,24 @@ fn working_paced_limit(
     } else {
         order.create_ts_us
     };
-    let quantity = |key: &str, generation: Option<i64>| -> Option<f64> {
+    let mut recheck = false;
+    let mut quantity = |key: &str, generation: Option<i64>| -> Option<f64> {
         let name = key.strip_prefix("batch_exec:")?;
         let row = live.get(&(name, symbol.as_str()))?;
         let qty = row.live_order_qty?;
         let end = row.estimated_completion_ts_ms.saturating_mul(1000);
-        if !matches!(
-            (order.side.as_str(), qty.is_sign_positive()),
-            ("BUY", true) | ("SELL", false)
-        ) || created / 1000 < row.source_updated_at_ms
+        if !qty.is_finite()
+            || !matches!(order.side.as_str(), "BUY" | "SELL")
+            || created / 1000 < row.source_updated_at_ms
             || created > end
             || generation.is_some_and(|g| g / 1000 < row.source_updated_at_ms || g > created)
             || now_us > end.saturating_add(seconds_to_us(monitor.execution_grace_secs))
-            || qty.abs() <= monitor.position_tolerance
         {
+            return None;
+        }
+        if qty.abs() <= monitor.position_tolerance {
+            recheck = true;
+        } else if (order.side == "BUY") != qty.is_sign_positive() {
             return None;
         }
         Some(qty.abs())
@@ -1669,8 +1694,11 @@ fn working_paced_limit(
     let available = if let Some(json) = order.from_key_text.strip_prefix("paced_exec:") {
         // The uniform decoder already validated the frozen owner partition.
         let Ok(legs) = serde_json::from_str::<Vec<(String, i64, i64, i64)>>(json) else {
-            return false;
+            return PacedLimit::Stale;
         };
+        if legs.is_empty() {
+            return PacedLimit::Stale;
+        }
         legs.into_iter()
             .try_fold(0., |sum, (owner, generation, _, _)| {
                 quantity(&owner, Some(generation)).map(|q| sum + q)
@@ -1678,7 +1706,13 @@ fn working_paced_limit(
     } else {
         quantity(&order.from_key_text, None)
     };
-    available.is_some_and(|q| q + monitor.position_tolerance >= order.amount_initial - filled)
+    match available {
+        Some(q) if !recheck && q + monitor.position_tolerance >= order.amount_initial - filled => {
+            PacedLimit::Working
+        }
+        Some(_) if order.status == "NEW" => PacedLimit::Recheck,
+        _ => PacedLimit::Stale,
+    }
 }
 
 fn check_position(
@@ -3497,6 +3531,71 @@ mod tests {
         assert!(check_market(&config, &feed, now).is_empty());
         feed.state.write().unwrap().okx_mark_us = Some(now - 6_000_000);
         assert_eq!(check_market(&config, &feed, now), issues);
+    }
+
+    #[test]
+    fn only_pending_paced_quantity_gets_a_second_look() {
+        let start = 1_800_000_000_000;
+        let monitor = MonitorConfig::default();
+        let raw = uniform_record(start * 1000 + 1_000_000, 1, 0., 1);
+        let mut order = decode_uniform_order(&raw.key, &raw.value).unwrap();
+        order.from_key_text = "batch_exec:slow".into();
+        let status = |event: &UniformOrderEvent, qty, elapsed| {
+            let mut row = position_row("slow", "BTCUSDT", 0., 5., 4., qty, Some(0.), start);
+            row.estimated_completion_ts_ms = start + 3_600_000;
+            let live = HashMap::from([(("slow", "BTCUSDT"), &row)]);
+            paced_limit_status(event, 0., &live, &monitor, start * 1000 + elapsed)
+        };
+        let elapsed = 600_000_000i64;
+        assert_eq!(status(&order, 0., elapsed), PacedLimit::Recheck);
+        assert_eq!(status(&order, 0.5, elapsed), PacedLimit::Recheck);
+        assert_eq!(status(&order, 1., elapsed), PacedLimit::Working);
+        assert_eq!(status(&order, -1., elapsed), PacedLimit::Stale);
+        assert_eq!(status(&order, 0., 4_000_000_000), PacedLimit::Stale);
+        order.from_key_text = "batch_exec:unknown".into();
+        assert_eq!(status(&order, 0., elapsed), PacedLimit::Stale);
+    }
+
+    #[test]
+    fn paced_recheck_filters_one_poll_but_never_delays_another_fault() {
+        let t = Instant::now();
+        let fault = |id, delay| {
+            MonitorIssue::new("orders", &format!("stale:{id}"), "source", "quiet limit")
+                .with_initial_delay(delay)
+        };
+        let one = group_incidents(vec![fault(1, 10)]);
+        let mut tracker = AlertTracker::default();
+        assert!(tracker.pending(&one, t, 600).is_empty());
+        assert!(
+            tracker
+                .pending(&[], t + Duration::from_secs(11), 600)
+                .is_empty()
+        );
+        assert!(
+            tracker
+                .pending(&one, t + Duration::from_secs(22), 600)
+                .is_empty()
+        );
+        let two = group_incidents(vec![fault(2, 10)]);
+        assert_eq!(
+            tracker
+                .pending(&two, t + Duration::from_secs(33), 600)
+                .len(),
+            1
+        );
+        let mixed = group_incidents(vec![fault(1, 10), fault(2, 0)]);
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(AlertTracker::default().pending(&mixed, t, 600).len(), 1);
+    }
+
+    fn working_paced_limit(
+        order: &UniformOrderEvent,
+        filled: f64,
+        live: &HashMap<(&str, &str), &ExecStateRowSnapshot>,
+        monitor: &MonitorConfig,
+        now_us: i64,
+    ) -> bool {
+        paced_limit_status(order, filled, live, monitor, now_us) == PacedLimit::Working
     }
 
     #[test]
