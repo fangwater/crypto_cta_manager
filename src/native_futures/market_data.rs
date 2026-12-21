@@ -179,9 +179,10 @@ impl Feed {
             * 60_000;
         let end = end_us / 1000;
         let mut snapshot = None;
+        let mut empty = None;
         while begin <= end {
             let last = (begin + 7 * 86400 * 1000 - 60_000).min(end.div_euclid(60_000) * 60_000);
-            let response = client
+            let response = match client
                 .get_minute_bars(GetMinuteBarsRequest {
                     exchange: exchange(venue)? as i32,
                     contract: symbol.into(),
@@ -192,8 +193,18 @@ impl Feed {
                     include_empty_minutes: true,
                 })
                 .await
-                .context("query NAV minute marks")?
-                .into_inner();
+            {
+                Ok(response) => response.into_inner(),
+                // A chunk without any trading day of this contract (weekend,
+                // holiday, before listing, after expiry) is NOT_FOUND; it holds
+                // no minutes. The window as a whole must still have one.
+                Err(status) if status.code() == tonic::Code::NotFound => {
+                    empty.get_or_insert(status);
+                    begin = last + 60_000;
+                    continue;
+                }
+                Err(status) => return Err(status).context("query NAV minute marks"),
+            };
             let contract = response.contract.context("NAV market contract missing")?;
             let state = response
                 .data_state
@@ -277,6 +288,11 @@ impl Feed {
                 "NAV minute cache exceeds query budget"
             );
             begin = last + 60_000;
+        }
+        if snapshot.is_none()
+            && let Some(status) = empty
+        {
+            return Err(status).context("query NAV minute marks");
         }
         let product: String = symbol
             .bytes()
