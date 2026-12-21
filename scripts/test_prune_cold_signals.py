@@ -140,5 +140,35 @@ class NativePrune(unittest.TestCase):
             self.assertEqual(before, self.hot_hashes(root))
 
 
+class BusyRetry(unittest.TestCase):
+    args = argparse.Namespace(binary=Path("/unused/cta_position_archive"))
+
+    @staticmethod
+    def completed(code, stdout="", stderr=""):
+        return subprocess.CompletedProcess([], code, stdout=stdout, stderr=stderr)
+
+    def test_busy_maintenance_lock_is_retried_within_the_time_budget(self):
+        busy = self.completed(1, stderr="Error: archive is busy\n\nCaused by: would block")
+        done = self.completed(0, stdout='{"removed": true}')
+        with mock.patch.object(module.subprocess, "run", side_effect=[busy, busy, done]) as run, \
+                mock.patch.object(module.time, "sleep") as sleep:
+            result = module.invoke(self.args, Path("/cold"), "cold-delete", 30, receipt={"id": "s"})
+        self.assertEqual(result, {"removed": True})
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_busy_lock_gives_up_when_the_budget_is_spent_and_other_errors_fail_fast(self):
+        busy = self.completed(1, stderr="Error: archive is busy")
+        with mock.patch.object(module.subprocess, "run", return_value=busy) as run:
+            with self.assertRaisesRegex(RuntimeError, "archive is busy"):
+                module.invoke(self.args, Path("/cold"), "cold-delete", 1, receipt={"id": "s"})
+        self.assertEqual(run.call_count, 1)
+        broken = self.completed(1, stderr="Error: segment hash mismatch")
+        with mock.patch.object(module.subprocess, "run", return_value=broken) as run:
+            with self.assertRaisesRegex(RuntimeError, "hash mismatch"):
+                module.invoke(self.args, Path("/cold"), "cold-delete", 30, receipt={"id": "s"})
+        self.assertEqual(run.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

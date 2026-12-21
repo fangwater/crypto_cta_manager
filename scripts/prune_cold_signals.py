@@ -91,14 +91,27 @@ def save_pending(path, segment):
         temporary.unlink(missing_ok=True)
 
 
+BUSY_RETRY_SECONDS = 0.5
+
+
 def invoke(args, cold, action, remaining, receipt=None, limit=None):
     command = [str(args.binary), action, "--root", str(cold)]
     if limit is not None:
         command.extend(["--limit", str(limit)])
     if receipt is not None:
         command.extend(["--receipt", "-"])
-    result = subprocess.run(command, input=json.dumps(receipt) if receipt is not None else None,
-                            capture_output=True, text=True, timeout=max(0.1, remaining))
+    deadline = time.monotonic() + remaining
+    while True:
+        result = subprocess.run(command, input=json.dumps(receipt) if receipt is not None else None,
+                                capture_output=True, text=True,
+                                timeout=max(0.1, deadline - time.monotonic()))
+        # The Rust helper fails before any change when Manager's cold worker
+        # holds the maintenance lock; wait for the gap between its batches.
+        if (result.returncode and "archive is busy" in result.stderr
+                and deadline - time.monotonic() > BUSY_RETRY_SECONDS + 1):
+            time.sleep(BUSY_RETRY_SECONDS)
+            continue
+        break
     if result.returncode:
         raise RuntimeError(f"{action} failed (exit={result.returncode}): "
                            + result.stderr.strip()[:2048])

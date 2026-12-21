@@ -4,12 +4,15 @@ Description=Discard expired el01 Manager cold signals (operator-authorized)
 [Service]
 Type=oneshot
 WorkingDirectory=%h/crypto_cta_manager
-ExecStart=/usr/bin/python3 %h/crypto_cta_manager/scripts/prune_cold_signals.py --config %h/crypto_cta_manager/config/cta-manager.toml --binary %h/crypto_cta_manager/bin/cta_position_archive --expected-source-identity 7faca35f-ab4c-459e-abc8-5a4102458e3f --max-segments 32 --max-seconds 45 --execute --discard-without-backup
+ExecStart=/usr/bin/python3 %h/crypto_cta_manager/scripts/prune_cold_signals.py --config %h/crypto_cta_manager/config/cta-manager.toml --binary %h/crypto_cta_manager/bin/cta_position_archive --expected-source-identity 7faca35f-ab4c-459e-abc8-5a4102458e3f --max-segments 32 --max-seconds 110 --execute --discard-without-backup
 Nice=19
 IOSchedulingClass=idle
 CPUAffinity=7
 UMask=0077
 NoNewPrivileges=true
-TimeoutStartSec=90
+# 2026-12-21: the resumed cold worker holds the maintenance lock ~70 s of every
+# ~2 min and deletions are slow at nice 19 on a busy CPU 7; let a run wait for
+# the gap and finish (the job lock still prevents overlapping runs).
+TimeoutStartSec=150
 StandardOutput=journal
 StandardError=journal
