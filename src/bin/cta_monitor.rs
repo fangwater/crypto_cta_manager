@@ -34,6 +34,7 @@ struct Args {
 #[serde(default, deny_unknown_fields)]
 struct MonitorSettings {
     position_check_disabled_sources: BTreeSet<String>,
+    confirm_next_poll: monitor::PollConfirmation,
 }
 
 impl MonitorSettings {
@@ -74,6 +75,7 @@ async fn main() -> Result<()> {
     monitor::run(
         config,
         &settings.position_check_disabled_sources,
+        settings.confirm_next_poll,
         args.once,
         args.dry_run,
     )
@@ -83,6 +85,21 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirmation_switches_are_optional_and_strict() -> Result<()> {
+        let legacy: MonitorSettings = toml::from_str("position_check_disabled_sources = []")?;
+        assert!(
+            !legacy.confirm_next_poll.stale_orders && !legacy.confirm_next_poll.binance_futures_bbo
+        );
+        let enabled: MonitorSettings =
+            toml::from_str("[confirm_next_poll]\nstale_orders = true\nbinance_futures_bbo = true")?;
+        assert!(
+            enabled.confirm_next_poll.stale_orders && enabled.confirm_next_poll.binance_futures_bbo
+        );
+        assert!(toml::from_str::<MonitorSettings>("[confirm_next_poll]\nunknown = true").is_err());
+        Ok(())
+    }
 
     #[test]
     fn optional_position_settings_require_exact_source_ids() -> Result<()> {

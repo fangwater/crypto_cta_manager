@@ -336,9 +336,34 @@ fn run_market_subscription(
     }
 }
 
+/// Optional second observation of an account incident or venue feed.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PollConfirmation {
+    pub stale_orders: bool,
+    pub binance_futures_bbo: bool,
+}
+
+impl PollConfirmation {
+    fn apply(self, issues: &mut [MonitorIssue], poll_secs: u64) {
+        // Apply after grouping. A rotating order ID must not keep restarting
+        // the confirmation clock, or add another delay to a Paced recheck.
+        for issue in issues {
+            if !issue.informational
+                && ((self.stale_orders && issue.key.starts_with("orders:stale:"))
+                    || (self.binance_futures_bbo
+                        && issue.key == "market:binance-futures:bbo:global"))
+            {
+                issue.initial_delay_secs = issue.initial_delay_secs.max(poll_secs);
+            }
+        }
+    }
+}
+
 pub async fn run(
     config: AppConfig,
     position_check_disabled_sources: &BTreeSet<String>,
+    confirmation: PollConfirmation,
     once: bool,
     dry_run: bool,
 ) -> Result<()> {
@@ -416,10 +441,16 @@ pub async fn run(
         ),
     ];
     let poll_interval = Duration::from_secs(config.monitor.poll_interval_secs);
+    info!(
+        stale_orders = confirmation.stale_orders,
+        binance_futures_bbo = confirmation.binance_futures_bbo,
+        poll_secs = config.monitor.poll_interval_secs,
+        "CTA monitor next-poll confirmation"
+    );
     let mut memory_sample = Instant::now();
 
     loop {
-        let issues = check_once(
+        let mut issues = check_once(
             &readers,
             &config,
             &enabled_sources,
@@ -435,6 +466,7 @@ pub async fn run(
         if dry_run {
             print_dry_run(&issues);
         } else {
+            confirmation.apply(&mut issues, config.monitor.poll_interval_secs);
             let pending =
                 tracker.pending(&issues, Instant::now(), config.monitor.repeat_alert_secs);
             if let Some(senders) = &senders {
@@ -3554,6 +3586,73 @@ mod tests {
         assert_eq!(status(&order, 0., 4_000_000_000), PacedLimit::Stale);
         order.from_key_text = "batch_exec:unknown".into();
         assert_eq!(status(&order, 0., elapsed), PacedLimit::Stale);
+    }
+
+    #[test]
+    fn next_poll_confirmation_is_opt_in_and_scoped() {
+        let mut issues = vec![
+            MonitorIssue::new("orders", "stale:123", "a", "order"),
+            MonitorIssue::new("market", "binance-futures:bbo", "global", "feed"),
+            MonitorIssue::new("market", "okex-futures:bbo", "global", "feed"),
+            MonitorIssue::new("market", "okex-futures:mark", "global", "mark"),
+            MonitorIssue::new("orders", "unmatched-fill", "a", "missing"),
+            MonitorIssue::new("position", "paced-overdue", "a", "late"),
+            MonitorIssue::new("ledger", "strategy-drift", "a", "drift"),
+        ];
+        let original = issues.clone();
+        PollConfirmation::default().apply(&mut issues, 10);
+        assert_eq!(issues, original);
+        PollConfirmation {
+            stale_orders: true,
+            ..Default::default()
+        }
+        .apply(&mut issues, 10);
+        assert_eq!(issues[0].initial_delay_secs, 10);
+        assert_eq!(issues[1..], original[1..]);
+        PollConfirmation {
+            binance_futures_bbo: true,
+            ..Default::default()
+        }
+        .apply(&mut issues, 10);
+        assert_eq!(issues[1].initial_delay_secs, 10);
+        assert_eq!(issues[2..], original[2..]);
+    }
+
+    #[test]
+    fn next_poll_confirmation_filters_blips_and_preserves_repeat_and_recovery() {
+        let poll = |id: u64| {
+            let mut issues = group_incidents(vec![
+                MonitorIssue::new("orders", &format!("stale:{id}"), "a", "order")
+                    .with_initial_delay(10),
+                MonitorIssue::new("orders", &format!("stale:{}", id + 1), "a", "other"),
+                MonitorIssue::new("market", "binance-futures:bbo", "global", "feed"),
+            ]);
+            PollConfirmation {
+                stale_orders: true,
+                binance_futures_bbo: true,
+            }
+            .apply(&mut issues, 10);
+            issues
+        };
+        let mut tracker = AlertTracker::default();
+        let now = Instant::now();
+        let at = |s| now + Duration::from_secs(s);
+        assert!(tracker.pending(&poll(1), now, 600).is_empty());
+        assert_eq!(tracker.active_count(NoticeChannel::Market), 0);
+        assert_eq!(tracker.active_count(NoticeChannel::Order), 0);
+        assert!(tracker.pending(&[], at(10), 600).is_empty());
+        assert!(tracker.pending(&poll(3), at(20), 600).is_empty());
+        let faults = tracker.pending(&poll(5), at(30), 600);
+        assert_eq!(faults.len(), 2);
+        assert!(faults.iter().all(|item| !item.recovery));
+        tracker.mark_sent(&faults, at(30));
+        assert!(tracker.pending(&poll(7), at(629), 600).is_empty());
+        assert_eq!(tracker.pending(&poll(9), at(630), 600).len(), 2);
+        let recovered = tracker.pending(&[], at(640), 600);
+        assert_eq!(recovered.len(), 2);
+        assert!(recovered.iter().all(|item| item.recovery));
+        tracker.mark_sent(&recovered, at(640));
+        assert!(tracker.pending(&poll(11), at(650), 600).is_empty());
     }
 
     #[test]
