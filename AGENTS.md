@@ -489,8 +489,9 @@ This explicit jp-meta discard policy supersedes backup-before-cold-deletion for
 that host. No automatic pull is enabled.
 See `docs/jp_meta_cold_discard_20261117.md`.
 The operator extended this same policy to el01 on 2026-11-17. el01 now runs the
-same PB/progressive/secondary-reader Manager and `el01-cold-prune.timer` every ten
-minutes, pinned to source identity `7faca35f-ab4c-459e-abc8-5a4102458e3f`.
+same PB/progressive/secondary-reader Manager and `el01-cold-prune.timer` (every ten
+minutes; every two minutes since 2026-12-21 because the now-active cold worker
+holds the cold root lock most of each minute), pinned to source identity `7faca35f-ab4c-459e-abc8-5a4102458e3f`.
 Its pruner uses CPU 7; Manager retains its existing affinity across CPUs 0–7.
 Because those CPUs also serve Exec, el01's cold CPU threshold was 75%. By
 operator instruction on 2026-12-21 it is 100%: every el01 core measured ~90% busy,
