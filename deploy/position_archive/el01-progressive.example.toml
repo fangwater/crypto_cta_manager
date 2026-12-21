@@ -3,19 +3,37 @@
 root = "/home/el01/crypto_cta_manager/cold-signals"
 interval_secs = 60
 quiet_secs = 30
-# el01 shares all eight CPUs with Exec; recheck host load before changing this.
-max_cpu_percent = 75.0
+# el01 trading keeps every core ~90% busy, so any lower CPU gate starves cold
+# archival (hot storage grew to 74 days). The worker thread runs at nice 19 with
+# the idle I/O class, so it only consumes CPU/disk time trading leaves unused.
+# The I/O-pressure, backlog and compaction gates still apply.
+max_cpu_percent = 100.0
 max_io_pressure_percent = 1.0
 min_free_bytes = 10737418240
 
 [archive.cold.limits]
-max_records = 1000
+# Larger batches let the low-priority worker drain the 74-day backlog.
+max_records = 5000
 max_bytes = 67108864
 
 [archive.cold.hot_conversion]
 max_records = 1000
 max_bytes = 8388608
 max_work_millis = 50
+
+# Operator instruction 2026-12-21: one-time rewrite of retained hot history.
+# Removes publications that repeat the strategy's last kept record within the
+# 300 s heartbeat, converts inline accounts to day-local account sets and
+# compacts each finished Shanghai day. Every removed record is first written
+# to a restore manifest in manifest_dir (outside the RocksDB). Cold archival
+# waits until the rewrite completes. Restore offline with
+# `cta_position_archive restore-history-rewrite --db ... --manifest ...`.
+[archive.cold.history_rewrite]
+manifest_dir = "/home/el01/crypto_cta_manager/history-rewrite"
+max_records = 2000
+max_bytes = 16777216
+max_work_millis = 200
+pause_millis = 200
 
 [archive.cold.reclaim]
 max_input_bytes = 16777216

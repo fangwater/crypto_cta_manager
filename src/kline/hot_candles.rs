@@ -109,6 +109,10 @@ impl HotCandles {
             })
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.blocks.values().map(|block| block.values.len()).sum()
+    }
+
     pub(super) fn count(&self, range: Range<i64>) -> usize {
         self.slices(range).map(|(_, _, values)| values.len()).sum()
     }

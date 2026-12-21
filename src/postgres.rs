@@ -634,7 +634,22 @@ async fn upsert_symbol_index<'a>(
                 source_id, symbol, venue_code, venue,
                 first_event_ts_us, first_fill_ts_us, last_fill_ts_us, updated_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+            SELECT $1, $2, $3, $4, $5, $6, $7, now()
+            -- An unchanged existing row never reaches ON CONFLICT, so it is
+            -- neither rewritten nor locked (a lock alone dirties the heap page).
+            WHERE NOT EXISTS (
+                SELECT 1 FROM cta_source_symbols AS existing
+                WHERE existing.source_id = $1
+                    AND existing.symbol = $2
+                    AND existing.venue_code = $3
+                    AND existing.venue = $4
+                    AND existing.first_event_ts_us IS NOT DISTINCT FROM
+                        LEAST(existing.first_event_ts_us, $5)
+                    AND existing.first_fill_ts_us IS NOT DISTINCT FROM
+                        LEAST(existing.first_fill_ts_us, $6)
+                    AND existing.last_fill_ts_us IS NOT DISTINCT FROM
+                        GREATEST(existing.last_fill_ts_us, $7)
+            )
             ON CONFLICT (source_id, symbol, venue_code) DO UPDATE SET
                 venue = EXCLUDED.venue,
                 first_event_ts_us = LEAST(
@@ -647,6 +662,18 @@ async fn upsert_symbol_index<'a>(
                     cta_source_symbols.last_fill_ts_us, EXCLUDED.last_fill_ts_us
                 ),
                 updated_at = now()
+            -- Every NAV refresh re-submits the whole index. A concurrent insert
+            -- can still reach this path; skip it too when nothing would change.
+            WHERE cta_source_symbols.venue IS DISTINCT FROM EXCLUDED.venue
+                OR cta_source_symbols.first_event_ts_us IS DISTINCT FROM LEAST(
+                    cta_source_symbols.first_event_ts_us, EXCLUDED.first_event_ts_us
+                )
+                OR cta_source_symbols.first_fill_ts_us IS DISTINCT FROM LEAST(
+                    cta_source_symbols.first_fill_ts_us, EXCLUDED.first_fill_ts_us
+                )
+                OR cta_source_symbols.last_fill_ts_us IS DISTINCT FROM GREATEST(
+                    cta_source_symbols.last_fill_ts_us, EXCLUDED.last_fill_ts_us
+                )
             "#,
         )
         .bind(source_id)

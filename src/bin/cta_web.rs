@@ -36,9 +36,29 @@ struct Args {
     bnb_preview_source: Option<String>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+// Bound tokio's blocking pool (default 512) so bursts of RocksDB/NAV work cannot
+// spawn hundreds of threads on CPUs shared with trading. No cta_web task holds a
+// blocking slot permanently, but historical NAV queries park blocking threads in
+// `nav::daily::replay_lock()` while an async holder of that permit may await
+// `spawn_blocking`; position-archive writes share this pool too. Keep the cap far
+// above plausible concurrent parked waiters rather than at the CPU count.
+const MAX_BLOCKING_THREADS: usize = 128;
+const BLOCKING_THREAD_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn main() -> Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .max_blocking_threads(MAX_BLOCKING_THREADS)
+        .thread_keep_alive(BLOCKING_THREAD_KEEP_ALIVE)
+        .build()
+        .context("failed to build tokio runtime")?
+        .block_on(run())
+}
+
+async fn run() -> Result<()> {
     tracing_subscriber::fmt()
+        // No color escape codes in journald/pmdaemon log files.
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .with_env_filter(
             EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new("crypto_cta_manager=info,tower_http=info")),

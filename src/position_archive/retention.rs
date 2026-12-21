@@ -420,13 +420,9 @@ impl PositionArchive {
         let mut options = rocksdb::CompactOptions::default();
         options.set_exclusive_manual_compaction(false);
         options.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::ForceOptimized);
-        for name in [
-            POSITION_UPDATES_CF,
-            storage::OBSERVATIONS_CF,
-            storage::SNAPSHOTS_CF,
-        ] {
+        for name in [POSITION_UPDATES_CF].into_iter().chain(storage::SIGNAL_CFS) {
             let cf = self.db.db().cf_handle(name).context("missing signal CF")?;
-            let (start, end) = if name == storage::SNAPSHOTS_CF {
+            let (start, end) = if storage::day_keyed(name) {
                 (
                     storage::day_key(0).to_vec(),
                     storage::day_key(before.0).to_vec(),
@@ -477,11 +473,7 @@ pub fn inspect(path: &Path, before: Cursor, now: i64) -> Result<serde_json::Valu
     };
     let mut eligible = 0;
     let mut sst = BTreeMap::new();
-    for name in [
-        POSITION_UPDATES_CF,
-        storage::OBSERVATIONS_CF,
-        storage::SNAPSHOTS_CF,
-    ] {
+    for name in [POSITION_UPDATES_CF].into_iter().chain(storage::SIGNAL_CFS) {
         let Some(handle) = db.cf_handle(name) else {
             continue;
         };
@@ -491,7 +483,7 @@ pub fn inspect(path: &Path, before: Cursor, now: i64) -> Result<serde_json::Valu
                 .context("missing SST size")?,
         );
         if before > state.floor {
-            let (start, end) = if name == storage::SNAPSHOTS_CF {
+            let (start, end) = if storage::day_keyed(name) {
                 (
                     storage::day_key(0).to_vec(),
                     storage::day_key(before.0).to_vec(),

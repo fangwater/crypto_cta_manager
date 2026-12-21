@@ -155,6 +155,7 @@ fn families(db: &ManagerDb) -> Result<BTreeMap<u32, String>> {
         POSITION_UPDATES_CF,
         storage::OBSERVATIONS_CF,
         storage::SNAPSHOTS_CF,
+        storage::ACCOUNT_SETS_CF,
     ] {
         probe.put_cf(
             &db.db().cf_handle(name).context("missing conversion CF")?,
@@ -295,7 +296,7 @@ impl PositionArchive {
                     value.len() <= settings.max_bytes,
                     "PB scan record exceeds conversion decode budget"
                 );
-                let target = codec::decode(&value)?;
+                let target = self.storage.decode_hot(&self.db, &value)?;
                 ensure!(
                     (target.received_at_us, target.seq) == cursor
                         && target.factual_positions.is_empty(),

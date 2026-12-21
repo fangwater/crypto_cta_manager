@@ -728,7 +728,11 @@ fn paper_marks_carry_the_last_close_over_minutes_without_a_bar() {
     carried.carry_missing_minutes(local("2026-12-14T13:31:00+08:00"));
     assert_eq!(carried.mark(gap).unwrap(), 101.0);
     // Only session minutes are added: the lunch break stays without bars.
-    assert!(!carried.closes.contains_key(&local("2026-12-14T12:00:00+08:00")));
+    assert!(
+        !carried
+            .closes
+            .contains_key(&local("2026-12-14T12:00:00+08:00"))
+    );
     assert_eq!(
         carried.closes.len(),
         p.closes.len() + 3,
@@ -739,5 +743,9 @@ fn paper_marks_carry_the_last_close_over_minutes_without_a_bar() {
     assert!(carried.mark(late).is_err());
     carried.carry_missing_minutes(local("2026-12-14T15:00:00+08:00"));
     assert_eq!(carried.mark(late).unwrap(), 104.0);
-    assert!(!carried.closes.contains_key(&local("2026-12-14T15:01:00+08:00")));
+    assert!(
+        !carried
+            .closes
+            .contains_key(&local("2026-12-14T15:01:00+08:00"))
+    );
 }

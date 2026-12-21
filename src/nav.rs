@@ -1335,7 +1335,7 @@ impl NavTimelineCache {
                                 .map(|entry| entry.checkpoint(old, *allocation)),
                         )? {
                             updated.preserve_fill_range(old);
-                            info!(
+                            tracing::debug!(
                                 source_id = source.id,
                                 replayed_fills = updated.replayed_fills,
                                 total_fills = updated.prepared.fill_events.len(),

@@ -276,11 +276,14 @@ impl Targets {
             };
             let archive = archive.clone();
             let message = tokio::task::spawn_blocking(move || {
-                archive.append_target(&strategy, identity, accounts)
+                archive.append_publication(&strategy, identity, accounts)
             })
             .await??;
             let job = self.archive_pending.lock().unwrap().pop_front().unwrap();
-            let _ = job.written.send(message);
+            // A skipped unchanged publication drops the sender: no enrichment.
+            if let Some(message) = message {
+                let _ = job.written.send(message);
+            }
             self.archive_drained.notify_one();
         }
         self.archive_changed.notify_one();
@@ -746,7 +749,7 @@ async fn dispatch(
                 failed = true;
             }
         }
-        info!(strategy_name = %saved.strategy_name, updated_at_us,
+        tracing::debug!(strategy_name = %saved.strategy_name, updated_at_us,
             preparation_ms = prepare_ms, enqueue_ms, publish_ms = started.elapsed().as_millis() as u64 - prepare_ms - enqueue_ms,
             account_count = publishes.len(), "position strategy publish stages completed");
         publishes
@@ -935,8 +938,24 @@ fn enrich(state: &WebState, targets: &[PreparedTarget<'_>], completions: Vec<Com
     let state = state.clone();
     tokio::spawn(async move {
         let _permit = permit;
-        let mut positions = vec![Vec::new(); completions.len()];
+        // Observe factual positions only for archived publications; unchanged
+        // repeats are not archived and need no Exec Viz snapshot.
+        let mut archived = Vec::with_capacity(completions.len());
+        for completion in completions {
+            archived.push(completion.await.ok());
+        }
+        if archived.iter().all(Option::is_none) {
+            return;
+        }
+        let mut positions = vec![Vec::new(); archived.len()];
         for (id, bindings) in sources {
+            let bindings = bindings
+                .into_iter()
+                .filter(|(index, _)| archived[*index].is_some())
+                .collect::<Vec<_>>();
+            if bindings.is_empty() {
+                continue;
+            }
             let Some(url) = state
                 .config
                 .sources
@@ -961,13 +980,13 @@ fn enrich(state: &WebState, targets: &[PreparedTarget<'_>], completions: Vec<Com
                 );
             }
         }
-        for (archived, positions) in completions.into_iter().zip(positions) {
+        for (message, positions) in archived.into_iter().zip(positions) {
+            let Some(message) = message else {
+                continue;
+            };
             if positions.is_empty() {
                 continue;
             }
-            let Ok(message) = archived.await else {
-                continue;
-            };
             let archive = state.position_archive.clone();
             let result = tokio::task::spawn_blocking(move || {
                 archive.enrich_factual_positions(message, positions)

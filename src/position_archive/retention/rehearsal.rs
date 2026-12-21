@@ -66,7 +66,10 @@ pub fn sample_with_options(
         .filter(|f| {
             matches!(f.as_str(), "default" | POSITION_UPDATES_CF)
                 || (!legacy_json
-                    && matches!(f.as_str(), storage::OBSERVATIONS_CF | storage::SNAPSHOTS_CF))
+                    && matches!(
+                        f.as_str(),
+                        storage::OBSERVATIONS_CF | storage::SNAPSHOTS_CF | storage::ACCOUNT_SETS_CF
+                    ))
         })
         .collect::<Vec<_>>();
     let db = DB::open_cf_as_secondary(&options, &primary, &secondary, &selected)?;

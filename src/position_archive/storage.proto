@@ -13,6 +13,29 @@ message Record {
   repeated Account accounts = 7;
   // Self-contained exports include these; live target records never do.
   repeated InlineSnapshot factual = 8;
+  // Hot records store account parameters once per Shanghai day and content:
+  // the SHA-256 of an AccountSet in position_account_sets, keyed by
+  // day || digest. A referencing record has no inline accounts. Exports and
+  // cold segments always inline the resolved accounts and never reference.
+  bytes account_set = 9;
+  // One entry per AccountSet account, in the same order.
+  repeated AccountState account_states = 10;
+}
+// Account parameters that rarely change. Projections keep matched/filtered
+// mappings with no targets and fetched_at_us = 0; per-publication values
+// live in the referencing record's AccountState.
+message AccountSet {
+  repeated string strings = 1;
+  repeated Account accounts = 2;
+}
+message AccountState {
+  // Projection market-rule fetch time; zero for accounts without projection.
+  sint64 fetched_at_us = 1;
+  // Projected targets, present only when they are not bit-exactly derivable
+  // from the strategy targets, matched multipliers and shares. Symbols use
+  // the record's string dictionary.
+  repeated Target targets = 2;
+  bool explicit = 3;
 }
 message Target {
   uint32 symbol = 1;

@@ -66,6 +66,8 @@ const MANAGER_PUBLISH_CLIENT: &[u8] = include_bytes!("../scripts/manager_publish
 const MANAGER_PNL_SDK: &[u8] = include_bytes!("../scripts/manager_pnl_sdk.py");
 const DEFAULT_POSITION_UPDATE_PAGE_SIZE: usize = 100;
 const MAX_POSITION_UPDATE_PAGE_SIZE: usize = 1_000;
+/// Successful position requests faster than this are logged at DEBUG only.
+const SLOW_POSITION_REQUEST_MS: u64 = 1_000;
 const EXPERIMENTAL_ALGORITHM_TOKEN_HEADER: &str = "x-experimental-algorithm-token";
 const EXPERIMENTAL_ALGORITHM_TOKEN: &str = "testtest";
 
@@ -608,6 +610,11 @@ pub async fn serve(config: AppConfig, bind: SocketAddr, refresh_interval_secs: u
     {
         let pending = targets.clone();
         crate::position_archive::cold::manager::spawn(position_archive.clone(), move || {
+            let (n, _, failed) = pending.persistence_status();
+            (n, failed)
+        });
+        let pending = targets.clone();
+        crate::position_archive::rewrite::spawn(position_archive.clone(), move || {
             let (n, _, failed) = pending.persistence_status();
             (n, failed)
         });
@@ -3540,10 +3547,18 @@ async fn run_position_publish(
             let status = result
                 .as_ref()
                 .map_or(StatusCode::INTERNAL_SERVER_ERROR, |r| r.status());
-            info!(strategy_name = %name, strategy_count = count, peer = %peer_addr,
-                queue_ms = admitted.duration_since(started).as_millis() as u64,
-                processing_ms = admitted.elapsed().as_millis() as u64,
-                status = status.as_u16(), "position strategy request completed");
+            let queue_ms = admitted.duration_since(started).as_millis() as u64;
+            let processing_ms = admitted.elapsed().as_millis() as u64;
+            // Routine publishes run continuously; keep INFO for failures and slow requests.
+            if status.is_success() && queue_ms + processing_ms < SLOW_POSITION_REQUEST_MS {
+                tracing::debug!(strategy_name = %name, strategy_count = count, peer = %peer_addr,
+                    queue_ms, processing_ms, status = status.as_u16(),
+                    "position strategy request completed");
+            } else {
+                info!(strategy_name = %name, strategy_count = count, peer = %peer_addr,
+                    queue_ms, processing_ms, status = status.as_u16(),
+                    "position strategy request completed");
+            }
             if let Err(error) = &result {
                 error!(strategy_name = %name, error = ?error.0, "position strategy request failed");
             }

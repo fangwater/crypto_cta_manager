@@ -6,7 +6,11 @@ pub mod cold;
 pub mod migration;
 pub mod online;
 pub mod retention;
+pub mod rewrite;
 mod storage;
+pub use storage::ACCOUNT_SETS_CF;
+#[cfg(test)]
+mod account_set_tests;
 #[cfg(test)]
 mod storage_tests;
 
@@ -21,6 +25,9 @@ use crate::viz_snapshot::SourceFactualPositions;
 
 const MSG_TYPE: &str = "position_update";
 const SCHEMA_VERSION: u32 = 4;
+/// An unchanged publication is archived at most once per this interval per
+/// strategy, as a heartbeat; every change is always archived.
+pub const UNCHANGED_TARGET_HEARTBEAT_US: i64 = 300_000_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArchivedFactualPosition {
@@ -197,6 +204,27 @@ pub struct PositionArchive {
     legacy_json: bool,
     converting_json: bool,
     cold: Option<cold::manager::State>,
+    // Last archived publication per strategy: content fingerprint and time.
+    published: Mutex<BTreeMap<String, ([u8; 32], i64)>>,
+}
+
+/// Publication content excluding its timestamps (receipt, strategy update and
+/// projection rule fetch time) and asynchronous factual observations.
+pub(crate) fn publication_fingerprint(
+    strategy: &PositionStrategy,
+    accounts: &[ArchivedPublishedAccount],
+) -> Result<[u8; 32]> {
+    use sha2::Digest;
+    let mut strategy = strategy.clone();
+    strategy.updated_at_us = 0;
+    let mut accounts = accounts.to_vec();
+    for account in &mut accounts {
+        if let Some(projection) = account.target_projection.as_mut() {
+            projection.rules_fetched_at_us = 0;
+        }
+    }
+    let message = PositionUpdateMsg::from_strategy(1, 0, strategy, Vec::new(), accounts);
+    Ok(sha2::Sha256::digest(codec::encode_targets(&message)?).into())
 }
 
 impl PositionArchive {
@@ -273,7 +301,9 @@ impl PositionArchive {
         let retention = retention::RetentionState::load(&db)?;
         let last_key = latest_key(&db)?.unwrap_or((0, 0)).max(retention.head);
         if let Some(state) = &cold {
-            state.status.lock().unwrap().hot_conversion = online::load(&db)?;
+            let mut status = state.status.lock().unwrap();
+            status.hot_conversion = online::load(&db)?;
+            status.history_rewrite = rewrite::load(&db)?;
         }
         info!(
             path = %db.path().display(),
@@ -292,6 +322,7 @@ impl PositionArchive {
             legacy_json,
             converting_json,
             cold,
+            published: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -352,6 +383,49 @@ impl PositionArchive {
             published_accounts,
             Some(created_at_us),
         )
+    }
+
+    /// Archive one accepted publication unless it repeats the strategy's last
+    /// archived content within the heartbeat interval. A skipped publication
+    /// writes nothing, including no factual enrichment; Exec delivery and the
+    /// PostgreSQL mirror are unaffected. Returns None when skipped.
+    pub fn append_publication(
+        &self,
+        strategy: &PositionStrategy,
+        created_at_us: i64,
+        published_accounts: Vec<ArchivedPublishedAccount>,
+    ) -> Result<Option<PositionUpdateMsg>> {
+        let fingerprint = publication_fingerprint(strategy, &published_accounts)?;
+        let at = strategy.updated_at_us;
+        if self
+            .published
+            .lock()
+            .unwrap()
+            .get(&strategy.strategy_name)
+            .is_some_and(|(last, last_at)| {
+                *last == fingerprint
+                    && at >= *last_at
+                    && at - *last_at < UNCHANGED_TARGET_HEARTBEAT_US
+            })
+        {
+            // Keep restart recovery on the newest accepted version. Its content
+            // equals the last synced record, so this write needs no WAL sync.
+            let _writer = self.last_key.lock().unwrap();
+            self.db.db().put(
+                format!("position_current:{}", strategy.strategy_name),
+                serde_json::to_vec(&(created_at_us, strategy))?,
+            )?;
+            return Ok(None);
+        }
+        let message = self.append_target(strategy, created_at_us, published_accounts)?;
+        let mut published = self.published.lock().unwrap();
+        if published
+            .get(&strategy.strategy_name)
+            .is_none_or(|(_, last_at)| at >= *last_at)
+        {
+            published.insert(strategy.strategy_name.clone(), (fingerprint, at));
+        }
+        Ok(Some(message))
     }
 
     pub fn current_target(
@@ -418,7 +492,7 @@ impl PositionArchive {
                 .put_cf(&handle, key, serde_json::to_vec(&target)?)?;
             return Ok(());
         }
-        let target = codec::decode(&bytes)?;
+        let target = self.storage.decode_hot(&self.db, &bytes)?;
         anyhow::ensure!(
             target.strategy.strategy_name == message.strategy.strategy_name,
             "enrichment strategy identity mismatch"
@@ -728,6 +802,7 @@ impl PositionArchive {
         mut visit: impl FnMut(PositionUpdateMsg) -> Result<()>,
     ) -> Result<()> {
         fn decode_batch(
+            archive: &PositionArchive,
             batch: &[((i64, u32), Box<[u8]>)],
             legacy: bool,
             converting: bool,
@@ -737,7 +812,9 @@ impl PositionArchive {
                 batch
                     .par_iter()
                     .map(|(cursor, value)| {
-                        let message = codec::decode_target(value, legacy, converting)
+                        let message = archive
+                            .storage
+                            .decode_target_hot(&archive.db, value, legacy, converting)
                             .context("failed to decode archived execution targets")?;
                         anyhow::ensure!(
                             (message.received_at_us, message.seq) == *cursor,
@@ -779,14 +856,14 @@ impl PositionArchive {
             batch_bytes += value.len();
             batch.push((cursor, value));
             if batch.len() >= 256 || batch_bytes >= 8 * 1024 * 1024 {
-                for message in decode_batch(&batch, self.legacy_json, self.converting_json)? {
+                for message in decode_batch(self, &batch, self.legacy_json, self.converting_json)? {
                     visit(message)?;
                 }
                 batch.clear();
                 batch_bytes = 0;
             }
         }
-        for message in decode_batch(&batch, self.legacy_json, self.converting_json)? {
+        for message in decode_batch(self, &batch, self.legacy_json, self.converting_json)? {
             visit(message)?;
         }
         Ok(())
@@ -1085,6 +1162,7 @@ mod tests {
 
     #[test]
     fn target_stream_preserves_execution_inputs_and_skips_snapshots_and_future_messages() {
+        use prost::Message;
         let dir = TempDir::new().unwrap();
         let db = ManagerDb::open(dir.path()).unwrap();
         let archive = PositionArchive::open(db.clone()).unwrap();
@@ -1099,10 +1177,21 @@ mod tests {
                 vec![account],
             )
             .unwrap();
-        let stored = codec::encode(&first).unwrap();
         // Theory never reads the separate observation payload, even if that
         // diagnostic data is corrupt. The stored target stays untouched.
         let handle = db.db().cf_handle(POSITION_UPDATES_CF).unwrap();
+        let stored = db
+            .db()
+            .get_cf(&handle, manager_db::encode_seq_key(100, 0).unwrap())
+            .unwrap()
+            .unwrap();
+        // Hot accounts are a day-local AccountSet reference, never inline.
+        assert!(
+            !codec::pb::Record::decode(stored.as_slice())
+                .unwrap()
+                .account_set
+                .is_empty()
+        );
         let observations = db.db().cf_handle(storage::OBSERVATIONS_CF).unwrap();
         db.db()
             .put_cf(

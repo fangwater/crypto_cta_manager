@@ -15,7 +15,7 @@ pub const POSITION_UPDATES_CF: &str = "position_updates";
 // The automatic WAL threshold scales with every symbol CF. On hosts with
 // hundreds of quiet CFs that can exceed the entire disk. This soft threshold
 // lets RocksDB flush the oldest pinned memtables and retire its own logs.
-const MANAGER_WAL_FLUSH_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MANAGER_WAL_FLUSH_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct ManagerDb {
@@ -103,6 +103,70 @@ impl ManagerDb {
     }
 }
 
+/// Process memory from `/proc/self/status`, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ProcessMemory {
+    rss: Option<u64>,
+    swap: Option<u64>,
+    rss_anon: Option<u64>,
+    rss_shmem: Option<u64>,
+}
+
+fn parse_proc_status(status: &str) -> ProcessMemory {
+    let mut memory = ProcessMemory::default();
+    for line in status.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let slot = match name {
+            "VmRSS" => &mut memory.rss,
+            "VmSwap" => &mut memory.swap,
+            "RssAnon" => &mut memory.rss_anon,
+            "RssShmem" => &mut memory.rss_shmem,
+            _ => continue,
+        };
+        *slot = value
+            .trim()
+            .strip_suffix("kB")
+            .and_then(|kib| kib.trim().parse::<u64>().ok())
+            .map(|kib| kib * 1024);
+    }
+    memory
+}
+
+/// One INFO line of process-level memory, logged with the RocksDB estimates:
+/// kernel RSS/swap, glibc heap accounting and in-process minute cache sizes.
+pub(crate) fn log_process_memory() {
+    let memory = std::fs::read_to_string("/proc/self/status")
+        .map(|status| parse_proc_status(&status))
+        .unwrap_or_default();
+    // (arena, mmap, in use, free) bytes summed over every glibc arena.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let heap = {
+        // SAFETY: mallinfo2 only reads allocator statistics.
+        let info = unsafe { libc::mallinfo2() };
+        Some((info.arena, info.hblkhd, info.uordblks, info.fordblks))
+    };
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let heap: Option<(usize, usize, usize, usize)> = None;
+    let klines = crate::kline::memory_cache_stats();
+    tracing::info!(
+        vm_rss_bytes = memory.rss,
+        vm_swap_bytes = memory.swap,
+        rss_anon_bytes = memory.rss_anon,
+        rss_shmem_bytes = memory.rss_shmem,
+        malloc_arena_bytes = heap.map(|h| h.0),
+        malloc_mmap_bytes = heap.map(|h| h.1),
+        malloc_in_use_bytes = heap.map(|h| h.2),
+        malloc_free_bytes = heap.map(|h| h.3),
+        kline_cache_symbols = klines.symbols,
+        kline_cache_candles = klines.candles,
+        kline_cache_priced_windows = klines.priced_windows,
+        kline_cache_busy_symbols = klines.busy_symbols,
+        "Manager process memory"
+    );
+}
+
 pub fn encode_ts_key(ts_us: i64) -> [u8; 8] {
     ts_us.to_be_bytes()
 }
@@ -186,6 +250,25 @@ mod tests {
                 .lines()
                 .any(|line| line.trim() == format!("max_total_wal_size={MANAGER_WAL_FLUSH_BYTES}"))
         );
+    }
+
+    #[test]
+    fn process_memory_reads_status_fields_in_bytes() {
+        let memory = parse_proc_status(
+            "Name:\tcta_web\nVmRSS:\t  2048 kB\nRssAnon:\t  1536 kB\n\
+             RssFile:\t 512 kB\nRssShmem:\t      0 kB\nVmSwap:\t  10 kB\n",
+        );
+        assert_eq!(
+            memory,
+            ProcessMemory {
+                rss: Some(2048 * 1024),
+                swap: Some(10 * 1024),
+                rss_anon: Some(1536 * 1024),
+                rss_shmem: Some(0),
+            }
+        );
+        assert_eq!(parse_proc_status(""), ProcessMemory::default());
+        log_process_memory();
     }
 
     #[test]

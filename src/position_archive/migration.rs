@@ -190,6 +190,7 @@ fn check_storage_inner(
         POSITION_UPDATES_CF,
         storage::OBSERVATIONS_CF,
         storage::SNAPSHOTS_CF,
+        storage::ACCOUNT_SETS_CF,
     ] {
         if let Some(cf) = db.cf_handle(name) {
             if allow_json && name == POSITION_UPDATES_CF {
@@ -505,6 +506,7 @@ fn migrate_impl(
             POSITION_UPDATES_CF,
             storage::OBSERVATIONS_CF,
             storage::SNAPSHOTS_CF,
+            storage::ACCOUNT_SETS_CF,
         ] {
             let cf = db.db().cf_handle(name).unwrap();
             db.db().flush_cf(&cf)?;

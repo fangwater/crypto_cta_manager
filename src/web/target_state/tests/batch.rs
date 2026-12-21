@@ -222,8 +222,10 @@ async fn batch_http_authorizes_each_name_and_archives_separate_versions_in_input
         .flush_archive(&state.position_archive)
         .await
         .unwrap();
+    // The two later identical batches repeat within the heartbeat interval:
+    // they are published and recoverable, but archived only once.
     let messages = state.position_archive.scan_from(0).unwrap();
-    assert_eq!(messages.len(), 6);
+    assert_eq!(messages.len(), 2);
     for pair in messages.chunks_exact(2) {
         assert_eq!(pair[0].received_at_us, pair[1].received_at_us);
         assert_eq!(pair[0].seq + 1, pair[1].seq);

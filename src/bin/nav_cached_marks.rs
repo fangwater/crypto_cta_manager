@@ -111,8 +111,17 @@ fn main() -> Result<()> {
             if received > args.ts_us[1] {
                 break;
             }
+            let resolve = |key: &[u8]| {
+                let sets = db
+                    .cf_handle(crypto_cta_manager::position_archive::ACCOUNT_SETS_CF)
+                    .context("no account set archive")?;
+                let bytes = db
+                    .get_cf(sets, key)?
+                    .context("account set reference is missing")?;
+                crypto_cta_manager::position_archive::codec::decode_account_set(key, &bytes)
+            };
             let message = crypto_cta_manager::position_archive::codec::decode_target(
-                &value, false, transition,
+                &value, false, transition, &resolve,
             )?;
             ensure!(
                 crypto_cta_manager::manager_db::decode_seq_key(&key)

@@ -10,6 +10,9 @@ CPUAffinity=0 1 2 3 4 5 6 7
 WorkingDirectory=/home/ubuntu/crypto_cta_manager
 EnvironmentFile=/home/ubuntu/.config/crypto-cta-manager/database.env
 Environment=RUST_LOG=crypto_cta_manager=info,tower_http=info
+# Bound glibc malloc arenas: many short-lived blocking threads otherwise
+# fragment memory across per-thread arenas that glibc rarely returns.
+Environment=MALLOC_ARENA_MAX=4
 ExecStart=/home/ubuntu/crypto_cta_manager/bin/cta_web --config /home/ubuntu/crypto_cta_manager/config/cta-manager.toml --bind 127.0.0.1:18201 --refresh-secs 60
 Restart=on-failure
 RestartSec=2

@@ -9,6 +9,14 @@ use std::sync::Arc;
 
 pub const OBSERVATIONS_CF: &str = "position_observations";
 pub const SNAPSHOTS_CF: &str = "position_snapshots";
+/// Day-local, content-addressed account parameters referenced by hot targets.
+pub const ACCOUNT_SETS_CF: &str = "position_account_sets";
+/// Every Manager signal CF besides position_updates, in reclamation order.
+pub(super) const SIGNAL_CFS: [&str; 3] = [OBSERVATIONS_CF, SNAPSHOTS_CF, ACCOUNT_SETS_CF];
+/// Keyed by Shanghai day ordinal rather than (received_at_us, seq).
+pub(super) fn day_keyed(name: &str) -> bool {
+    name == SNAPSHOTS_CF || name == ACCOUNT_SETS_CF
+}
 pub(super) const FORMAT_KEY: &str = "position_storage";
 pub(super) const FORMAT: &[u8] = b"protobuf";
 pub(super) const MIGRATING_KEY: &str = "position_storage_migration";
@@ -16,6 +24,7 @@ pub(super) const DAY_US: i64 = 86_400_000_000;
 pub(super) const MAX_DEPTH: u32 = 31;
 const CACHE_ENTRIES: usize = 128;
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
+const SET_CACHE_ENTRIES: usize = 256;
 
 #[derive(Clone)]
 struct Snapshot {
@@ -65,8 +74,15 @@ impl Cache {
 pub(super) struct Storage {
     heads: Mutex<Cache>,
     blobs: Mutex<Cache>,
+    // Decoded, durable AccountSets. An entry is inserted only after its write
+    // committed or it was read back, so presence also proves it is stored.
+    sets: Mutex<VecDeque<(Vec<u8>, codec::AccountTemplates)>>,
 }
-pub(super) struct Pending(Vec<(Vec<u8>, Snapshot)>);
+#[derive(Default)]
+pub(super) struct Pending {
+    snapshots: Vec<(Vec<u8>, Snapshot)>,
+    sets: Vec<(Vec<u8>, codec::AccountTemplates)>,
+}
 
 pub(super) fn families(db: &ManagerDb) -> Result<()> {
     ensure!(
@@ -76,8 +92,9 @@ pub(super) fn families(db: &ManagerDb) -> Result<()> {
         )),
         "refuse Exec store"
     );
-    db.ensure_column_family(OBSERVATIONS_CF)?;
-    db.ensure_column_family(SNAPSHOTS_CF)?;
+    for name in SIGNAL_CFS {
+        db.ensure_column_family(name)?;
+    }
     Ok(())
 }
 pub(super) fn ensure_current(db: &ManagerDb) -> Result<()> {
@@ -111,7 +128,7 @@ pub(super) fn ensure_current(db: &ManagerDb) -> Result<()> {
                     .is_none(),
                 "legacy JSON archive requires explicit cta_position_archive migrate-json with a recoverable backup"
             );
-            for name in [OBSERVATIONS_CF, SNAPSHOTS_CF] {
+            for name in SIGNAL_CFS {
                 if let Some(cf) = db.db().cf_handle(name) {
                     ensure!(
                         db.db()
@@ -176,6 +193,112 @@ impl Storage {
     pub(super) fn clear_cache(&self) {
         *self.heads.lock().unwrap() = Cache::default();
         *self.blobs.lock().unwrap() = Cache::default();
+        self.sets.lock().unwrap().clear();
+    }
+    fn cached_set(&self, key: &[u8]) -> Option<codec::AccountTemplates> {
+        self.sets
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    }
+    fn cache_set(&self, key: Vec<u8>, value: codec::AccountTemplates) {
+        let mut sets = self.sets.lock().unwrap();
+        if sets.iter().any(|(k, _)| *k == key) {
+            return;
+        }
+        if sets.len() >= SET_CACHE_ENTRIES {
+            sets.pop_front();
+        }
+        sets.push_back((key, value));
+    }
+    pub(super) fn account_set_with(
+        &self,
+        get: &impl Fn(&str, &[u8]) -> Result<Option<Vec<u8>>>,
+        key: &[u8],
+    ) -> Result<codec::AccountTemplates> {
+        if let Some(set) = self.cached_set(key) {
+            return Ok(set);
+        }
+        let bytes = get(ACCOUNT_SETS_CF, key)?.context("account set reference is missing")?;
+        let set = codec::decode_account_set(key, &bytes)?;
+        self.cache_set(key.to_vec(), set.clone());
+        Ok(set)
+    }
+    /// Decode one raw hot target value, resolving its account set.
+    pub(super) fn decode_hot(&self, db: &ManagerDb, value: &[u8]) -> Result<PositionUpdateMsg> {
+        let get = |name: &str, key: &[u8]| -> Result<Option<Vec<u8>>> {
+            let cf = db.db().cf_handle(name).context("missing signal CF")?;
+            Ok(db.db().get_cf(&cf, key)?)
+        };
+        codec::decode_with(value, &|key| self.account_set_with(&get, key))
+    }
+    pub(super) fn decode_target_hot(
+        &self,
+        db: &ManagerDb,
+        value: &[u8],
+        legacy: bool,
+        converting: bool,
+    ) -> Result<PositionUpdateMsg> {
+        let get = |name: &str, key: &[u8]| -> Result<Option<Vec<u8>>> {
+            let cf = db.db().cf_handle(name).context("missing signal CF")?;
+            Ok(db.db().get_cf(&cf, key)?)
+        };
+        codec::decode_target(value, legacy, converting, &|key| {
+            self.account_set_with(&get, key)
+        })
+    }
+    /// Stage the hot target encoding. The staged bytes are decoded by an
+    /// independent path and must reproduce the inline encoding exactly;
+    /// otherwise the self-contained inline record is stored instead.
+    pub(super) fn stage_target(
+        &self,
+        db: &ManagerDb,
+        message: &PositionUpdateMsg,
+        batch: &mut rocksdb::WriteBatch,
+        pending: &mut Pending,
+    ) -> Result<()> {
+        let key = manager_db::encode_seq_key(message.received_at_us, message.seq)?;
+        let targets = db
+            .db()
+            .cf_handle(POSITION_UPDATES_CF)
+            .context("missing target CF")?;
+        let inline = codec::encode_targets(message)?;
+        let hot = codec::encode_hot(message)?;
+        let Some((set_key, set_bytes)) = hot.account_set else {
+            batch.put_cf(&targets, key, hot.record);
+            return Ok(());
+        };
+        let decoded_set = codec::decode_account_set(&set_key, &set_bytes)?;
+        let staged_set = decoded_set.clone();
+        let check = codec::decode_with(&hot.record, &|k| {
+            ensure!(k == set_key.as_slice(), "unexpected account set reference");
+            Ok(staged_set.clone())
+        })
+        .and_then(|decoded| codec::encode_targets(&decoded));
+        if !matches!(&check, Ok(bytes) if *bytes == inline) {
+            tracing::warn!(
+                strategy = %message.strategy.strategy_name,
+                "account set encoding did not round-trip; storing inline accounts"
+            );
+            batch.put_cf(&targets, key, inline);
+            return Ok(());
+        }
+        let staged = pending.sets.iter().any(|(k, _)| *k == set_key);
+        if !staged && self.cached_set(&set_key).is_none() {
+            let sets = db
+                .db()
+                .cf_handle(ACCOUNT_SETS_CF)
+                .context("missing account set CF")?;
+            if db.db().get_cf(&sets, &set_key)?.is_none() {
+                batch.put_cf(&sets, &set_key, &set_bytes);
+            }
+            pending.sets.push((set_key, decoded_set));
+        }
+        batch.put_cf(&targets, key, hot.record);
+        Ok(())
     }
     fn load(&self, db: &ManagerDb, key: &[u8], ns: [u8; 32]) -> Result<Snapshot> {
         self.load_with(
@@ -286,20 +409,17 @@ impl Storage {
         targets: bool,
     ) -> Result<Pending> {
         let key = manager_db::encode_seq_key(message.received_at_us, message.seq)?;
-        if targets {
-            let cf = db
-                .db()
-                .cf_handle(POSITION_UPDATES_CF)
-                .context("missing target CF")?;
-            batch.put_cf(&cf, key, codec::encode_targets(message)?);
-        }
-        self.stage_positions(
+        let mut pending = self.stage_positions(
             db,
             key,
             &message.strategy.strategy_name,
             &message.factual_positions,
             batch,
-        )
+        )?;
+        if targets {
+            self.stage_target(db, message, batch, &mut pending)?;
+        }
+        Ok(pending)
     }
     pub(super) fn stage_positions(
         &self,
@@ -409,10 +529,16 @@ impl Storage {
         } else {
             batch.put_cf(&observations, key, refs.encode_to_vec());
         }
-        Ok(Pending(pending))
+        Ok(Pending {
+            snapshots: pending,
+            sets: Vec::new(),
+        })
     }
     pub(super) fn published(&self, pending: Pending) {
-        for (head, snapshot) in pending.0 {
+        for (key, set) in pending.sets {
+            self.cache_set(key, set);
+        }
+        for (head, snapshot) in pending.snapshots {
             self.blobs
                 .lock()
                 .unwrap()
@@ -441,7 +567,7 @@ impl Storage {
         key: &[u8],
         target: &[u8],
     ) -> Result<PositionUpdateMsg> {
-        let mut message = codec::decode(target)?;
+        let mut message = codec::decode_with(target, &|key| self.account_set_with(get, key))?;
         ensure!(
             message.factual_positions.is_empty(),
             "live target record contains inline factual data"
@@ -486,12 +612,11 @@ impl Storage {
                 manager_db::encode_seq_key(to.0, to.1)?,
             );
         }
-        let cf = db
-            .db()
-            .cf_handle(SNAPSHOTS_CF)
-            .context("missing snapshot CF")?;
         if day_key(to.0) > day_key(0) {
-            batch.delete_range_cf(&cf, day_key(0), day_key(to.0));
+            for name in [SNAPSHOTS_CF, ACCOUNT_SETS_CF] {
+                let cf = db.db().cf_handle(name).context("missing signal CF")?;
+                batch.delete_range_cf(&cf, day_key(0), day_key(to.0));
+            }
         }
         Ok(())
     }

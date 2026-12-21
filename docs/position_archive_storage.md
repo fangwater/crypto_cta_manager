@@ -14,13 +14,20 @@ No live host has been migrated as part of developing this implementation.
 
 ## Layout and financial semantics
 
-All three column families belong to Manager's existing host-global RocksDB:
+All four column families belong to Manager's existing host-global RocksDB:
 
 | Column family | Contents | Key |
 | --- | --- | --- |
-| `position_updates` | Immutable target, frozen bindings/shares/fees and projections | Original `(received_at_us, seq)` |
+| `position_updates` | Immutable target, account-set reference and per-record projection state | Original `(received_at_us, seq)` |
+| `position_account_sets` | Day-local content-addressed frozen bindings/shares/fees and projection mappings | Day block, SHA-256 |
 | `position_observations` | Source, observation timestamp, readiness and snapshot reference | The same original message key |
 | `position_snapshots` | Day-local content-addressed position bodies and compression heads | Day block, record kind, SHA-256 |
+
+Since 2026-12-21 (`docs/archive_dedup_20261221.md`) hot records reference an
+`AccountSet` instead of inlining accounts; projected targets are stored only
+when they are not bit-exactly `target * quantity_multiplier * shares`. Exports
+and cold segments resolve and inline accounts, so they remain self-contained.
+Unchanged publications are archived only as a 300-second heartbeat.
 
 `src/position_archive/storage.proto` defines the single binary contract. Every
 target record carries its own string dictionary; there is no mutable global

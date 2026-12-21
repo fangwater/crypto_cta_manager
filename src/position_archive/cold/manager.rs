@@ -20,6 +20,8 @@ pub struct Settings {
     pub reclaim: reclaim::Settings,
     pub min_free_bytes: u64,
     pub hot_conversion: Option<crate::position_archive::online::Settings>,
+    /// Explicit one-time rewrite of retained hot history (2026-12-21).
+    pub history_rewrite: Option<crate::position_archive::rewrite::Settings>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -33,6 +35,7 @@ impl Default for Settings {
             reclaim: reclaim::Settings::default(),
             min_free_bytes: space::DEFAULT_MIN_FREE_BYTES,
             hot_conversion: None,
+            history_rewrite: None,
         }
     }
 }
@@ -41,6 +44,9 @@ impl Settings {
         self.limits.validate()?;
         self.reclaim.validate()?;
         if let Some(settings) = &self.hot_conversion {
+            settings.validate()?;
+        }
+        if let Some(settings) = &self.history_rewrite {
             settings.validate()?;
         }
         ensure!(
@@ -87,6 +93,7 @@ pub struct Status {
     pub last_error: Option<String>,
     pub hot_reclaim: Option<reclaim::Report>,
     pub hot_conversion: Option<crate::position_archive::online::Progress>,
+    pub history_rewrite: Option<crate::position_archive::rewrite::Progress>,
     pub last_action: Option<String>,
 }
 pub(crate) struct State {
@@ -261,6 +268,11 @@ impl PositionArchive {
             self.finish_cold_hot_commit(&pending)?;
             cold.root.confirm(&pending)?;
             return Ok(Some(pending));
+        }
+        // An unfinished history rewrite owns the oldest prefix: moving it to
+        // cold first would copy the repeats the rewrite is about to remove.
+        if crate::position_archive::rewrite::active(&self.db)? {
+            return Ok(None);
         }
         let original = self.retention.lock().unwrap().clone();
         let before = retention::cutoff(now_us);
@@ -502,28 +514,64 @@ pub fn spawn(
     });
 }
 
+/// Lower only the calling thread to nice 19 and the idle I/O class, so cold
+/// work uses CPU and disk time that trading leaves unused. Linux nice and I/O
+/// priority are per thread; other Manager threads keep their priority. Best
+/// effort: a failure is logged and never stops the caller.
 pub fn lower_priority() {
-    if let Ok(path) = std::fs::read_link("/proc/thread-self") {
-        if let Some(tid) = path.file_name() {
-            let _ = std::process::Command::new("renice")
-                .args(["-n", "19", "-p"])
-                .arg(tid)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-            let _ = std::process::Command::new("ionice")
-                .args(["-c", "3", "-p"])
-                .arg(tid)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: plain syscalls on the calling thread's own ID.
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        if unsafe { libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, 19) } != 0 {
+            tracing::warn!(error=%std::io::Error::last_os_error(), "failed to set cold worker nice 19");
+        }
+        if unsafe {
+            libc::syscall(
+                libc::SYS_ioprio_set,
+                IOPRIO_WHO_PROCESS,
+                tid,
+                IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT,
+            )
+        } != 0
+        {
+            tracing::warn!(error=%std::io::Error::last_os_error(), "failed to set cold worker idle I/O class");
         }
     }
 }
+#[cfg(target_os = "linux")]
+const IOPRIO_WHO_PROCESS: libc::c_long = 1;
+#[cfg(target_os = "linux")]
+const IOPRIO_CLASS_IDLE: libc::c_long = 3;
+#[cfg(target_os = "linux")]
+const IOPRIO_CLASS_SHIFT: libc::c_long = 13;
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lower_priority_only_affects_the_calling_thread() {
+        fn current() -> (i32, libc::c_long) {
+            unsafe {
+                let tid = libc::syscall(libc::SYS_gettid);
+                *libc::__errno_location() = 0;
+                let nice = libc::getpriority(libc::PRIO_PROCESS, tid as libc::id_t);
+                let io = libc::syscall(libc::SYS_ioprio_get, IOPRIO_WHO_PROCESS, tid);
+                (nice, io >> IOPRIO_CLASS_SHIFT)
+            }
+        }
+        let before = current();
+        let lowered = std::thread::spawn(|| {
+            lower_priority();
+            current()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(lowered, (19, IOPRIO_CLASS_IDLE));
+        assert_eq!(current(), before);
+    }
     const DAY: i64 = 86_400_000_000;
     pub(crate) const NOW: i64 = 100 * DAY;
     pub(crate) fn setup(

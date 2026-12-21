@@ -207,6 +207,7 @@ impl PositionArchive {
                 crate::manager_db::POSITION_UPDATES_CF,
                 storage::OBSERVATIONS_CF,
                 storage::SNAPSHOTS_CF,
+                storage::ACCOUNT_SETS_CF,
             ]
         };
         let index = cold.reclaim_cursor.fetch_add(1, Ordering::Relaxed) % names.len();
@@ -235,7 +236,7 @@ impl PositionArchive {
             report.deferred_reason = Some("SST key bounds unavailable".into());
             return Ok(());
         }
-        let boundary = if name == storage::SNAPSHOTS_CF {
+        let boundary = if storage::day_keyed(name) {
             storage::day_key(floor.0).to_vec()
         } else {
             encode_seq_key(floor.0, floor.1)?.to_vec()

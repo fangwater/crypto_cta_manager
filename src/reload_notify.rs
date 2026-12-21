@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use iceoryx2::port::publisher::Publisher;
 use iceoryx2::prelude::*;
 use iceoryx2::service::ipc;
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::config::SourceConfig;
 
@@ -144,7 +144,7 @@ fn publish_command(
         out.copy_from_slice(&bytes);
         sample.assume_init().send()?;
     }
-    info!(
+    tracing::debug!(
         source_id = %command.source_id,
         service_name = %command.service_name,
         strategy_name = %command.notify.strategy_name,

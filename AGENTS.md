@@ -414,8 +414,22 @@ not self-registered: `/api/auth/register` only bootstraps the very first
 administrator, and afterwards admins create users through
 `POST /api/auth/users`. Each
 accepted
-`POST /api/catalog/position-strategies` is appended as one immutable Protobuf target
-record in column family `position_updates`; HTTP publication/query remains JSON.
+`POST /api/catalog/position-strategies` is published to Exec, but by operator
+instruction on 2026-12-21 it is archived as one immutable Protobuf target record
+in column family `position_updates` only when its content differs from that
+strategy's last archived record, or as a heartbeat at most once per 300 seconds
+while unchanged. Content excludes only the receipt/update timestamps and the
+projection market-rule fetch time. Exec/Redis delivery, reload notify and the
+PostgreSQL mirror stay per request. A skipped repeat only updates the unsynced
+recoverable current target; it has no archive record, Exec Viz snapshot or factual
+enrichment; theoretical deltas, acquisition cost and
+the five-minute reference bound use only target changes, which are always kept.
+Hot records reference day-local, content-addressed account parameters in
+`position_account_sets` (shares, fees, projection mappings) plus per-record
+projection fetch times; projected quantities are stored only when not bit-exactly
+derivable. Exports and cold segments always inline resolved accounts. Every new
+hot encoding is decoded independently before writing, falling back to inline
+accounts on any mismatch. HTTP publication/query remains JSON.
 Manager stores factual observations separately in `position_observations` and
 day-local, content-addressed `position_snapshots`, with packed doubles and bounded
 absolute-value replacement chains. Explicit offline `cta_position_archive
@@ -431,6 +445,17 @@ to PB-only reads after restart. Each batch atomically commits data and cursor,
 preserves exact numerical bits, yields to publication backlog/CPU/I/O, and must
 not force a flush or compaction. Automatic manual-range compaction defaults off;
 an explicit opt-in must have an independent persisted cooldown.
+By operator instruction on 2026-12-21, explicit `[archive.cold.history_rewrite]`
+runs a one-time, resumable rewrite of retained hot history on a nice-19/idle-I/O
+thread: it removes records that repeat the strategy's last kept record within
+the 300-second heartbeat, converts inline accounts to account sets and compacts
+each finished Shanghai day. A record is removed only after its reconstruction from
+the kept record reproduces its typed target encoding exactly; the differing fields
+and raw observation references are first fsynced to a restore manifest outside
+the RocksDB (`cta_position_archive restore-history-rewrite`, offline). Each batch
+atomically commits deletes, rewrites and cursor; records newer than one hour wait.
+Cold archival defers until the rewrite completes. See
+`docs/archive_dedup_20261221.md`.
 Retiring a cold prefix must also retire the disposable theoretical target index
 incrementally, preserving exact cumulative quantities; never rebuild the entire
 target history for each small retention batch. Late target insertions still
@@ -467,14 +492,18 @@ The operator extended this same policy to el01 on 2026-11-17. el01 now runs the
 same PB/progressive/secondary-reader Manager and `el01-cold-prune.timer` every ten
 minutes, pinned to source identity `7faca35f-ab4c-459e-abc8-5a4102458e3f`.
 Its pruner uses CPU 7; Manager retains its existing affinity across CPUs 0–7.
-Because those CPUs also serve Exec, el01's cold CPU threshold is 75% (observed
-busiest-core baseline approximately 70%); the other count/byte/quiet/I/O/space
-limits and disabled manual compaction remain the same. No automatic pull or
+Because those CPUs also serve Exec, el01's cold CPU threshold was 75%. By
+operator instruction on 2026-12-21 it is 100%: every el01 core measured ~90% busy,
+so cold archival had not run since 2026-12-07 and hot storage held 74 days. The
+cold worker thread now runs at nice 19 with the idle I/O class, and el01 cold
+batches allow 5,000 records; the quiet/I/O/backlog/space limits and disabled
+automatic manual compaction remain the same. No automatic pull or
 whole-DB return is scheduled. See `docs/el01_progressive_secondary_20261117.md`.
 See `docs/position_archive_storage.md`. The message includes the POST body, each
 active bound account's then-current `shares`. Factual positions from each
 source's Exec Viz `/snapshot` `exec_pre_trade_state.current_qty` are enriched
-asynchronously after Exec publication, with their own observation timestamps. Published qty
+asynchronously after Exec publication for archived publications only, with their
+own observation timestamps. Published qty
 is reconstructed later as template qty × shares. Later changes to shares must
 not rewrite older messages. A binding with `shares = 0` is stopped: Manager
 archives and publishes one complete zero target vector under the original

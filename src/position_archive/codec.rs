@@ -4,6 +4,7 @@
 use super::*;
 use anyhow::ensure;
 use prost::Message;
+use sha2::Digest;
 
 /// Target-only reading keeps large factual JSON payloads out of theory scans.
 /// Transitional decoding must be authorized by a validated conversion marker.
@@ -11,6 +12,7 @@ pub fn decode_target(
     value: &[u8],
     legacy_json: bool,
     converting_json: bool,
+    resolve: &dyn Fn(&[u8]) -> Result<AccountTemplates>,
 ) -> Result<PositionUpdateMsg> {
     #[derive(Deserialize)]
     struct JsonTarget {
@@ -34,7 +36,7 @@ pub fn decode_target(
             factual_positions: vec![],
         }
     } else {
-        decode(value)?
+        decode_with(value, resolve)?
     };
     ensure!(
         message.msg_type == MSG_TYPE && message.factual_positions.is_empty(),
@@ -199,44 +201,64 @@ pub fn encode(message: &PositionUpdateMsg) -> Result<Vec<u8>> {
 pub(super) fn encode_targets(message: &PositionUpdateMsg) -> Result<Vec<u8>> {
     encode_inner(message, false)
 }
+fn strategy_pb(dict: &mut Strings, strategy: &PositionStrategy) -> pb::Strategy {
+    pb::Strategy {
+        name: dict.id(&strategy.strategy_name),
+        updated_at_us: strategy.updated_at_us,
+        targets: dict.targets(&strategy.targets),
+        overrides: dict.pairs(&strategy.symbol_order_strategy_overrides),
+    }
+}
+/// `projection_values = false` keeps only the durable mapping of a projection
+/// (matched/filtered), for the shared day-local AccountSet.
+fn account_pb(
+    dict: &mut Strings,
+    a: &ArchivedPublishedAccount,
+    projection_values: bool,
+) -> pb::Account {
+    pb::Account {
+        source_id: dict.id(&a.source_id),
+        binding: dict.id(&a.binding_name),
+        shares: Some(a.shares),
+        fee: a.theoretical_fee_rate,
+        quote_fees: dict.rates(&a.theoretical_fee_rates_by_quote),
+        taker_fee: a.taker_fee_rate,
+        quote_taker_fees: dict.rates(&a.taker_fee_rates_by_quote),
+        legacy_leverage: a.legacy_leverage,
+        projection: a.target_projection.as_ref().map(|p| pb::Projection {
+            fetched_at_us: if projection_values {
+                p.rules_fetched_at_us
+            } else {
+                0
+            },
+            targets: if projection_values {
+                dict.targets(&p.targets)
+            } else {
+                Vec::new()
+            },
+            matched: p
+                .matched
+                .iter()
+                .map(|(k, v)| pb::Matched {
+                    key: dict.id(k),
+                    symbol: dict.id(&v.symbol),
+                    source_multiplier: Some(v.source_contract_multiplier),
+                    target_multiplier: Some(v.target_contract_multiplier),
+                    quantity_multiplier: Some(v.quantity_multiplier),
+                })
+                .collect(),
+            filtered: dict.pairs(&p.filtered),
+        }),
+    }
+}
 fn encode_inner(message: &PositionUpdateMsg, include_factual: bool) -> Result<Vec<u8>> {
     let mut dict = Strings::default();
     let msg_type = dict.id(&message.msg_type);
-    let strategy = pb::Strategy {
-        name: dict.id(&message.strategy.strategy_name),
-        updated_at_us: message.strategy.updated_at_us,
-        targets: dict.targets(&message.strategy.targets),
-        overrides: dict.pairs(&message.strategy.symbol_order_strategy_overrides),
-    };
+    let strategy = strategy_pb(&mut dict, &message.strategy);
     let accounts = message
         .published_accounts
         .iter()
-        .map(|a| pb::Account {
-            source_id: dict.id(&a.source_id),
-            binding: dict.id(&a.binding_name),
-            shares: Some(a.shares),
-            fee: a.theoretical_fee_rate,
-            quote_fees: dict.rates(&a.theoretical_fee_rates_by_quote),
-            taker_fee: a.taker_fee_rate,
-            quote_taker_fees: dict.rates(&a.taker_fee_rates_by_quote),
-            legacy_leverage: a.legacy_leverage,
-            projection: a.target_projection.as_ref().map(|p| pb::Projection {
-                fetched_at_us: p.rules_fetched_at_us,
-                targets: dict.targets(&p.targets),
-                matched: p
-                    .matched
-                    .iter()
-                    .map(|(k, v)| pb::Matched {
-                        key: dict.id(k),
-                        symbol: dict.id(&v.symbol),
-                        source_multiplier: Some(v.source_contract_multiplier),
-                        target_multiplier: Some(v.target_contract_multiplier),
-                        quantity_multiplier: Some(v.quantity_multiplier),
-                    })
-                    .collect(),
-                filtered: dict.pairs(&p.filtered),
-            }),
-        })
+        .map(|a| account_pb(&mut dict, a, true))
         .collect();
     let factual = message
         .factual_positions
@@ -259,11 +281,197 @@ fn encode_inner(message: &PositionUpdateMsg, include_factual: bool) -> Result<Ve
         strategy: Some(strategy),
         accounts,
         factual,
+        ..Default::default()
     }
     .encode_to_vec())
 }
 
+/// Decoded AccountSet accounts. Projections carry only matched/filtered.
+pub type AccountTemplates = std::sync::Arc<Vec<ArchivedPublishedAccount>>;
+
+/// A hot target record plus the day-local account set it references.
+pub(super) struct HotRecord {
+    pub record: Vec<u8>,
+    pub account_set: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Day-local AccountSet key: Shanghai day ordinal || SHA-256(AccountSet bytes).
+pub fn account_set_key(received_at_us: i64, digest: &[u8]) -> Result<Vec<u8>> {
+    ensure!(digest.len() == 32, "invalid account set digest");
+    Ok([super::storage::day_key(received_at_us).as_slice(), digest].concat())
+}
+
+/// Projected quantities are frozen with the same IEEE operations as
+/// target_proxy: `target * quantity_multiplier * shares`, zero for a stop or
+/// clear. Readers never call live projection code; the encoder stores the
+/// targets explicitly whenever this derivation is not bit-exact.
+fn derive_projection(
+    targets: &BTreeMap<String, crate::order_config::TargetPosition>,
+    matched: &BTreeMap<String, crate::target_proxy::MatchedContract>,
+    shares: f64,
+) -> Option<BTreeMap<String, crate::order_config::TargetPosition>> {
+    let mut out = BTreeMap::new();
+    for (input, mapping) in matched {
+        let target = targets.get(input)?;
+        let qty = if shares == 0.0 || target.clear {
+            0.0
+        } else {
+            target.qty * mapping.quantity_multiplier * shares
+        };
+        if !qty.is_finite() {
+            return None;
+        }
+        let projected = crate::order_config::TargetPosition { qty, ..*target };
+        if out.insert(mapping.symbol.clone(), projected).is_some() {
+            return None;
+        }
+    }
+    Some(out)
+}
+fn same_targets(
+    a: &BTreeMap<String, crate::order_config::TargetPosition>,
+    b: &BTreeMap<String, crate::order_config::TargetPosition>,
+) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|((ka, va), (kb, vb))| {
+            ka == kb
+                && va.qty.to_bits() == vb.qty.to_bits()
+                && va.signal == vb.signal
+                && va.clear == vb.clear
+        })
+}
+
+/// Hot encoding: accounts move into a content-addressed AccountSet. A message
+/// without accounts keeps the inline (self-contained) target encoding.
+pub(super) fn encode_hot(message: &PositionUpdateMsg) -> Result<HotRecord> {
+    if message.published_accounts.is_empty() {
+        return Ok(HotRecord {
+            record: encode_targets(message)?,
+            account_set: None,
+        });
+    }
+    let mut set_dict = Strings::default();
+    let accounts = message
+        .published_accounts
+        .iter()
+        .map(|a| account_pb(&mut set_dict, a, false))
+        .collect();
+    let set = pb::AccountSet {
+        strings: set_dict.values,
+        accounts,
+    }
+    .encode_to_vec();
+    let digest: [u8; 32] = sha2::Sha256::digest(&set).into();
+    let mut dict = Strings::default();
+    let msg_type = dict.id(&message.msg_type);
+    let strategy = strategy_pb(&mut dict, &message.strategy);
+    let account_states = message
+        .published_accounts
+        .iter()
+        .map(|a| match &a.target_projection {
+            None => pb::AccountState::default(),
+            Some(p) => {
+                let derived = derive_projection(&message.strategy.targets, &p.matched, a.shares)
+                    .is_some_and(|d| same_targets(&d, &p.targets));
+                pb::AccountState {
+                    fetched_at_us: p.rules_fetched_at_us,
+                    targets: if derived {
+                        Vec::new()
+                    } else {
+                        dict.targets(&p.targets)
+                    },
+                    explicit: !derived,
+                }
+            }
+        })
+        .collect();
+    let record = pb::Record {
+        strings: dict.values,
+        msg_type,
+        original_schema_metadata: message.schema_version,
+        received_at_us: message.received_at_us,
+        seq: message.seq,
+        strategy: Some(strategy),
+        account_set: digest.to_vec(),
+        account_states,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    Ok(HotRecord {
+        record,
+        account_set: Some((account_set_key(message.received_at_us, &digest)?, set)),
+    })
+}
+
+/// Validate and decode one stored AccountSet against its content key.
+pub fn decode_account_set(key: &[u8], bytes: &[u8]) -> Result<AccountTemplates> {
+    ensure!(key.len() == 40, "invalid account set key");
+    let digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
+    ensure!(key[8..] == digest, "account set content hash mismatch");
+    let set = pb::AccountSet::decode(bytes).context("decode Manager account set")?;
+    let accounts = set
+        .accounts
+        .into_iter()
+        .map(|a| {
+            ensure!(
+                a.projection
+                    .as_ref()
+                    .is_none_or(|p| p.targets.is_empty() && p.fetched_at_us == 0),
+                "account set projection carries per-publication values"
+            );
+            account(&set.strings, a)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(!accounts.is_empty(), "empty account set");
+    Ok(std::sync::Arc::new(accounts))
+}
+
+fn account(dict: &[String], a: pb::Account) -> Result<ArchivedPublishedAccount> {
+    Ok(ArchivedPublishedAccount {
+        source_id: string(dict, a.source_id)?,
+        binding_name: string(dict, a.binding)?,
+        shares: required(a.shares)?,
+        theoretical_fee_rate: optional(a.fee)?,
+        theoretical_fee_rates_by_quote: rates(dict, a.quote_fees)?,
+        taker_fee_rate: optional(a.taker_fee)?,
+        taker_fee_rates_by_quote: rates(dict, a.quote_taker_fees)?,
+        legacy_leverage: optional(a.legacy_leverage)?,
+        target_projection: a
+            .projection
+            .map(|p| -> Result<_> {
+                Ok(crate::target_proxy::TargetProjection {
+                    rules_fetched_at_us: p.fetched_at_us,
+                    targets: targets(dict, p.targets)?,
+                    filtered: pairs(dict, p.filtered)?,
+                    matched: unique(p.matched.into_iter().map(|m| {
+                        Ok((
+                            string(dict, m.key)?,
+                            crate::target_proxy::MatchedContract {
+                                symbol: string(dict, m.symbol)?,
+                                source_contract_multiplier: required(m.source_multiplier)?,
+                                target_contract_multiplier: required(m.target_multiplier)?,
+                                quantity_multiplier: required(m.quantity_multiplier)?,
+                            },
+                        ))
+                    }))?,
+                })
+            })
+            .transpose()?,
+    })
+}
+
+/// Self-contained records only (exports, cold segments, inline hot records).
 pub fn decode(bytes: &[u8]) -> Result<PositionUpdateMsg> {
+    decode_with(bytes, &|_| {
+        anyhow::bail!("account set reference requires the Manager hot store")
+    })
+}
+
+/// Decode a hot or self-contained record; `resolve` loads an AccountSet by key.
+pub fn decode_with(
+    bytes: &[u8],
+    resolve: &dyn Fn(&[u8]) -> Result<AccountTemplates>,
+) -> Result<PositionUpdateMsg> {
     let r = pb::Record::decode(bytes).context("decode Manager Protobuf signal")?;
     ensure!(r.received_at_us > 0, "invalid archive timestamp");
     let dict = &r.strings;
@@ -277,43 +485,54 @@ pub fn decode(bytes: &[u8]) -> Result<PositionUpdateMsg> {
         symbol_order_strategy_overrides: pairs(dict, strategy.overrides)?,
     };
     strategy.validate().map_err(anyhow::Error::msg)?;
-    let accounts = r
-        .accounts
-        .into_iter()
-        .map(|a| -> Result<_> {
-            Ok(ArchivedPublishedAccount {
-                source_id: string(dict, a.source_id)?,
-                binding_name: string(dict, a.binding)?,
-                shares: required(a.shares)?,
-                theoretical_fee_rate: optional(a.fee)?,
-                theoretical_fee_rates_by_quote: rates(dict, a.quote_fees)?,
-                taker_fee_rate: optional(a.taker_fee)?,
-                taker_fee_rates_by_quote: rates(dict, a.quote_taker_fees)?,
-                legacy_leverage: optional(a.legacy_leverage)?,
-                target_projection: a
-                    .projection
-                    .map(|p| -> Result<_> {
-                        Ok(crate::target_proxy::TargetProjection {
-                            rules_fetched_at_us: p.fetched_at_us,
-                            targets: targets(dict, p.targets)?,
-                            filtered: pairs(dict, p.filtered)?,
-                            matched: unique(p.matched.into_iter().map(|m| {
-                                Ok((
-                                    string(dict, m.key)?,
-                                    crate::target_proxy::MatchedContract {
-                                        symbol: string(dict, m.symbol)?,
-                                        source_contract_multiplier: required(m.source_multiplier)?,
-                                        target_contract_multiplier: required(m.target_multiplier)?,
-                                        quantity_multiplier: required(m.quantity_multiplier)?,
-                                    },
-                                ))
-                            }))?,
-                        })
-                    })
-                    .transpose()?,
+    let accounts = if r.account_set.is_empty() {
+        ensure!(
+            r.account_states.is_empty(),
+            "account states without an account set"
+        );
+        r.accounts
+            .into_iter()
+            .map(|a| account(dict, a))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        ensure!(
+            r.accounts.is_empty() && r.factual.is_empty(),
+            "account set reference mixed with inline accounts or factual data"
+        );
+        let templates = resolve(&account_set_key(r.received_at_us, &r.account_set)?)?;
+        ensure!(
+            templates.len() == r.account_states.len(),
+            "account state count does not match its account set"
+        );
+        templates
+            .iter()
+            .zip(r.account_states)
+            .map(|(template, state)| -> Result<_> {
+                let mut account = template.clone();
+                match account.target_projection.as_mut() {
+                    None => ensure!(
+                        state.fetched_at_us == 0 && state.targets.is_empty() && !state.explicit,
+                        "projection state for an account without projection"
+                    ),
+                    Some(projection) => {
+                        projection.rules_fetched_at_us = state.fetched_at_us;
+                        projection.targets = if state.explicit {
+                            targets(dict, state.targets)?
+                        } else {
+                            ensure!(state.targets.is_empty(), "derived projection with targets");
+                            derive_projection(
+                                &strategy.targets,
+                                &projection.matched,
+                                account.shares,
+                            )
+                            .context("archived projection is not derivable")?
+                        };
+                    }
+                }
+                Ok(account)
             })
-        })
-        .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()?
+    };
     let factual = r
         .factual
         .into_iter()

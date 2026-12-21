@@ -324,6 +324,6 @@ fn pb_dictionary_header_cannot_be_misread_as_json_whitespace() {
     let bytes = record.encode_to_vec();
     assert_eq!(&bytes[..3], &[10, 9, b'{']);
     assert!(!is_json(&bytes));
-    let decoded = codec::decode_target(&bytes, false, true).unwrap();
+    let decoded = codec::decode_target(&bytes, false, true, &|_| anyhow::bail!("unused")).unwrap();
     exact(&decoded.strategy, &message.strategy);
 }

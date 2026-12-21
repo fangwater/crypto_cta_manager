@@ -41,6 +41,14 @@ enum Action {
         #[arg(long)]
         receipt: PathBuf,
     },
+    /// Re-insert every record removed by the 2026-12-21 history rewrite.
+    /// Offline only: stop cta_web first. Idempotent; requires kept records.
+    RestoreHistoryRewrite {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        manifest: PathBuf,
+    },
     /// Back up an exclusively owned original DB, without converting its records.
     BackupJson {
         #[arg(long)]
@@ -214,6 +222,14 @@ fn main() -> Result<()> {
             let root = crypto_cta_manager::position_archive::cold::ColdRoot::open(&root)?;
             root.delete_verified(&value, crypto_cta_manager::kline::now_us())?;
             println!("{{\"removed\":true}}");
+            return Ok(());
+        }
+        Action::RestoreHistoryRewrite { db, manifest } => {
+            let report = crypto_cta_manager::position_archive::rewrite::restore(
+                crypto_cta_manager::manager_db::ManagerDb::open(&db)?,
+                &manifest,
+            )?;
+            println!("{}", serde_json::to_string(&report)?);
             return Ok(());
         }
         Action::BackupJson { db, backup } => {

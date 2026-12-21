@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, StatusCode};
-use rocksdb::{IteratorMode, ReadOptions, WriteBatch};
+use rocksdb::{ReadOptions, WriteBatch};
 use serde::Serialize;
 use tokio::sync::{Mutex as AsyncMutex, Notify, OnceCell, Semaphore, SemaphorePermit, watch};
 use tracing::warn;
@@ -213,6 +213,22 @@ fn key(symbol: &str, open_ts_us: i64) -> Result<Vec<u8>> {
     key.extend_from_slice(&open_ts_us.to_be_bytes());
     Ok(key)
 }
+#[cfg(test)]
+thread_local! {
+    static PRUNE_COMPACTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Smallest byte string greater than every key starting with `prefix`.
+fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut next = prefix.to_vec();
+    while let Some(last) = next.pop() {
+        if last < u8::MAX {
+            next.push(last + 1);
+            return Some(next);
+        }
+    }
+    None
+}
 pub fn first_complete_open(received_at_us: i64) -> i64 {
     received_at_us
         .saturating_add(MINUTE_US - 1)
@@ -367,6 +383,41 @@ struct Inner {
 #[derive(Clone)]
 pub struct KlineStore {
     inner: Arc<Inner>,
+}
+
+// Weak handles for process memory telemetry only; never keeps a store alive.
+static LIVE_STORES: Mutex<Vec<std::sync::Weak<Inner>>> = Mutex::new(Vec::new());
+
+/// In-process minute cache sizes. Busy per-symbol caches are skipped, never waited on.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct MemoryCacheStats {
+    pub symbols: usize,
+    pub candles: usize,
+    pub priced_windows: usize,
+    pub busy_symbols: usize,
+}
+
+pub(crate) fn memory_cache_stats() -> MemoryCacheStats {
+    let stores: Vec<_> = LIVE_STORES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .collect();
+    let mut stats = MemoryCacheStats::default();
+    for store in stores {
+        let caches: Vec<_> = store.minutes.lock().unwrap().values().cloned().collect();
+        for cache in caches {
+            stats.symbols += 1;
+            let Ok(cache) = cache.try_lock() else {
+                stats.busy_symbols += 1;
+                continue;
+            };
+            stats.candles += cache.candles.len();
+            stats.priced_windows += cache.prices.len() + cache.provisional.len();
+        }
+    }
+    stats
 }
 
 #[derive(Default)]
@@ -548,6 +599,17 @@ impl KlineStore {
                 ip_check_url: "https://api.ipify.org".into(),
             }),
         })
+    }
+    /// Expose this store's minute cache sizes to process memory telemetry.
+    fn register_memory_telemetry(&self) {
+        let mut live = LIVE_STORES.lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|store| store.strong_count() > 0);
+        if !live
+            .iter()
+            .any(|store| store.as_ptr() == Arc::as_ptr(&self.inner))
+        {
+            live.push(Arc::downgrade(&self.inner));
+        }
     }
     pub fn enabled(&self) -> bool {
         self.inner.config.enabled
@@ -1376,39 +1438,70 @@ impl KlineStore {
         self.inner.status.lock().unwrap().fetched_candles += candles.len() as u64;
         Ok(())
     }
+    /// Retention touches only each symbol's expired key prefix. Symbols are
+    /// discovered by seeking past each `[len][symbol]` prefix instead of
+    /// scanning every retained minute, and only the deleted ranges are compacted.
     pub fn prune(&self) -> Result<usize> {
         let cutoff = self.cutoff_us(now_us());
-        let mut removed = 0;
-        let handle = self
-            .inner
-            .db
-            .db()
+        let db = self.inner.db.db();
+        let handle = db
             .cf_handle(CANDLES_CF)
             .context("Kline cache disappeared")?;
-        let mut batch = WriteBatch::default();
-        for item in self.inner.db.db().iterator_cf(&handle, IteratorMode::Start) {
-            let (key, _) = item?;
-            ensure!(
-                key.len() >= 9 && key.len() == key[0] as usize + 9,
-                "invalid minute cache key"
-            );
-            let ts = i64::from_be_bytes(key[key.len() - 8..].try_into().unwrap());
-            if ts < cutoff {
-                batch.delete_cf(&handle, &key);
-                removed += 1;
+        let mut expired = Vec::new();
+        let mut removed = 0;
+        {
+            let mut cursor = db.raw_iterator_cf(&handle);
+            cursor.seek_to_first();
+            while cursor.valid() {
+                let key = cursor.key().unwrap_or_default();
+                ensure!(
+                    key.len() >= 9 && key.len() == key[0] as usize + 9,
+                    "invalid minute cache key"
+                );
+                let prefix = key[..key.len() - 8].to_vec();
+                let next = prefix_successor(&prefix);
+                // Candle timestamps are positive, so a symbol's expired rows are
+                // exactly `[prefix + 0, prefix + cutoff)` in bytewise order. The
+                // cursor already sits on this symbol's oldest row.
+                let ts = i64::from_be_bytes(key[key.len() - 8..].try_into().unwrap());
+                if cutoff > 0 && (0..cutoff).contains(&ts) {
+                    let mut start = prefix.clone();
+                    start.extend_from_slice(&0i64.to_be_bytes());
+                    let mut end = prefix.clone();
+                    end.extend_from_slice(&cutoff.to_be_bytes());
+                    let mut options = ReadOptions::default();
+                    options.set_iterate_upper_bound(end.clone());
+                    options.fill_cache(false);
+                    let mut rows = db.raw_iterator_cf_opt(&handle, options);
+                    rows.seek(&start);
+                    let mut count = 0;
+                    while rows.valid() {
+                        count += 1;
+                        rows.next();
+                    }
+                    rows.status()?;
+                    if count > 0 {
+                        removed += count;
+                        expired.push((start, end));
+                    }
+                }
+                let Some(next) = next else { break };
+                cursor.seek(&next);
             }
-            if batch.len() >= 4096 {
-                self.inner.db.db().write(batch)?;
-                batch = WriteBatch::default();
+            cursor.status()?;
+        }
+        if !expired.is_empty() {
+            let mut batch = WriteBatch::default();
+            for (start, end) in &expired {
+                batch.delete_range_cf(&handle, start, end);
+            }
+            db.write(batch)?;
+            for (start, end) in &expired {
+                db.compact_range_cf(&handle, Some(start.as_slice()), Some(end.as_slice()));
+                #[cfg(test)]
+                PRUNE_COMPACTIONS.with(|count| count.set(count.get() + 1));
             }
         }
-        if !batch.is_empty() {
-            self.inner.db.db().write(batch)?;
-        }
-        self.inner
-            .db
-            .db()
-            .compact_range_cf(&handle, None::<&[u8]>, None::<&[u8]>);
         for cache in self.inner.minutes.lock().unwrap().values() {
             cache.lock().unwrap().prune(self.memory_cutoff(now_us()));
         }
@@ -1420,6 +1513,7 @@ impl KlineStore {
         Ok(removed)
     }
     pub fn spawn_defaults(&self) {
+        self.register_memory_telemetry();
         if !self.enabled() {
             return;
         }
@@ -2850,6 +2944,72 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn retention_only_compacts_expired_ranges_and_is_a_no_op_when_nothing_expired() {
+        let dir = TempDir::new().unwrap();
+        let db = ManagerDb::open(dir.path()).unwrap();
+        let store = KlineStore::from_db(db.clone(), KlineConfig::default()).unwrap();
+        let now = now_us();
+        let recent = first_complete_open(now - DAY_US);
+        let boundary = first_complete_open(store.cutoff_us(now) + 10 * MINUTE_US);
+        let expired: Vec<_> = (0..3)
+            .map(|day| first_complete_open(now - (31 + day) * DAY_US))
+            .collect();
+        let handle = db.db().cf_handle(CANDLES_CF).unwrap();
+        let rows = [
+            ("BTCUSDT", recent),
+            ("BTCUSDT", boundary),
+            ("ETHUSDT", recent),
+            ("SOLUSDT", recent),
+            ("BTC", recent),
+        ]
+        .into_iter()
+        .chain(expired.iter().map(|&ts| ("BTCUSDT", ts)))
+        .chain(expired.iter().take(1).map(|&ts| ("SOLUSDT", ts)));
+        for (symbol, ts) in rows {
+            db.db()
+                .put_cf(&handle, key(symbol, ts).unwrap(), candle(ts).encode())
+                .unwrap();
+        }
+        let compactions = || PRUNE_COMPACTIONS.with(|count| count.get());
+        let before = compactions();
+        let revision = store.revision();
+        assert_eq!(store.prune().unwrap(), 4);
+        // One compaction per symbol with expired rows; ETHUSDT and BTC are untouched.
+        assert_eq!(compactions() - before, 2);
+        assert_eq!(store.revision(), revision + 1);
+        let retained = [
+            ("BTCUSDT", recent),
+            ("BTCUSDT", boundary),
+            ("ETHUSDT", recent),
+            ("SOLUSDT", recent),
+            ("BTC", recent),
+        ];
+        let remaining = || {
+            db.db()
+                .iterator_cf(&handle, rocksdb::IteratorMode::Start)
+                .map(|item| item.unwrap().0.to_vec())
+                .collect::<Vec<_>>()
+        };
+        let mut expected: Vec<_> = retained
+            .iter()
+            .map(|(symbol, ts)| key(symbol, *ts).unwrap())
+            .collect();
+        expected.sort();
+        assert_eq!(remaining(), expected);
+
+        let after_first = compactions();
+        assert_eq!(store.prune().unwrap(), 0);
+        assert_eq!(compactions(), after_first);
+        assert_eq!(store.revision(), revision + 1);
+        assert_eq!(remaining(), expected);
+        assert_eq!(
+            prefix_successor(&[3, b'B', b'T', 0xff]),
+            Some(vec![3, b'B', b'U'])
+        );
+        assert_eq!(prefix_successor(&[0xff, 0xff]), None);
     }
 
     #[test]

@@ -863,7 +863,7 @@ impl NavTimelineCache {
             }
             let mut compact = state.history.clone();
             compact.allocations = allocations.get(&source.id).cloned().unwrap_or_default();
-            info!(source_id=%source.id, retained_from_us=boundary, cached_events=compact.events.len(),
+            tracing::debug!(source_id=%source.id, retained_from_us=boundary, cached_events=compact.events.len(),
                 cached_account_fills=built.sources[&(source.id.clone(),false)].prepared.fill_events.len(),
                 cached_strategy_fills=built.sources[&(source.id.clone(),true)].prepared.fill_events.len(),
                 "retained recent FIFO history; daily boundaries persisted in Manager");
@@ -873,6 +873,7 @@ impl NavTimelineCache {
         }
         daily.0.log_memory();
         rocks_source::log_reader_memory();
+        crate::manager_db::log_process_memory();
         store.sources = staged;
         Ok(Self {
             config,
