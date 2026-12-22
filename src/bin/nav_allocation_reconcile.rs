@@ -488,7 +488,10 @@ async fn main() -> Result<()> {
     let prior_allocations = existing.get(&args.source).cloned();
     let mut revised = existing;
     let list = revised.entry(args.source.clone()).or_default();
-    Arc::make_mut(list).push(candidate.clone());
+    // A candidate may precede later corrections on other markets; replay in order.
+    let list = Arc::make_mut(list);
+    list.push(candidate.clone());
+    list.sort_by_key(|snapshot| snapshot.snapshot_ts_us);
     nav::allocation::attach(&mut histories, &revised);
     let adjusted = nav::NavTimelineCache::build(
         config,
