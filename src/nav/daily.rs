@@ -5,7 +5,12 @@ use rocksdb::{Direction, IteratorMode, WriteBatch};
 use sha2::{Digest, Sha256};
 
 pub const CF: &str = "nav_fifo_daily";
-pub const MEMORY_WINDOW_US: i64 = 7 * crate::funding_daily::DAY_US;
+/// Longest span treated as a recent query, for result reuse and price blocks.
+pub const RECENT_QUERY_US: i64 = 7 * DAY_US;
+/// Fills kept in RAM, extended back to the preceding Shanghai midnight. This is
+/// exactly what the oldest FIFO checkpoint of a one-day query needs. Everything
+/// older is read from Exec on demand, so volume cannot fill memory with a week.
+pub(super) const FILL_WINDOW_US: i64 = DAY_US + CHECKPOINT_US;
 const DAY_US: i64 = crate::funding_daily::DAY_US;
 use crate::funding_daily::day_start;
 
@@ -672,7 +677,7 @@ impl NavTimelineCache {
         now: i64,
     ) -> Result<Self> {
         let _budget = replay_lock();
-        let boundary = day_start(now - MEMORY_WINDOW_US);
+        let boundary = day_start(now - FILL_WINDOW_US);
         let mut sources = BTreeMap::new();
         let mut inputs = BTreeMap::new();
         let mut histories = BTreeMap::new();
@@ -1146,27 +1151,54 @@ impl NavTimelineCache {
     }
 }
 
-impl NavSourceHistory {
-    pub(crate) fn complete_for_window(&self, source: &SourceConfig, start: i64) -> Result<Self> {
-        if self.retained_from_us.is_some_and(|bound| start < bound) {
-            let _budget = replay_lock();
-            anyhow::ensure!(
-                self.source_identity == std::fs::read(source.rocksdb_path.join("IDENTITY")).ok(),
-                "Exec database changed; wait for dashboard refresh"
-            );
-            // Acquisition-cost queries are keyed by receive timestamp, so a
-            // FIFO timestamp filter would incorrectly drop delayed fills.
-            let mut full = load_history_for(source, self, None, None)?;
-            full.allocations = self.allocations.clone();
-            full.events = full
-                .events
-                .into_iter()
-                .filter(|e| e.event_ts_us >= start)
-                .collect();
-            Ok(full)
-        } else {
-            Ok(self.clone())
-        }
+impl NavTimelineCache {
+    /// Fills of one source both received and executed at or after `start`, in
+    /// receive-key order. Rows older than the resident tail come from Exec,
+    /// starting at the saved cursor of the preceding day instead of loading the
+    /// account's complete history.
+    pub(crate) fn fills_since(
+        &self,
+        source: &SourceConfig,
+        start: i64,
+    ) -> Result<NavSourceHistory> {
+        let current = self
+            .histories
+            .get(&source.id)
+            .context("source history unavailable")?;
+        let Some(boundary) = current.retained_from_us.filter(|bound| start < *bound) else {
+            return Ok(current.clone());
+        };
+        let _budget = replay_lock();
+        anyhow::ensure!(
+            current.source_identity == std::fs::read(source.rocksdb_path.join("IDENTITY")).ok(),
+            "Exec database changed; wait for dashboard refresh"
+        );
+        let cursor = match &self.daily {
+            Some(store) => store
+                .load(self, &source.id, start)?
+                .and_then(|entry| entry.uniform_scan_from),
+            None => None,
+        };
+        let cold = load_frozen_range(source, current, start..=boundary - 1, cursor)?;
+        // The tail also retains late receipts of older fills, already in `cold`.
+        let mut events = cold
+            .events
+            .into_iter()
+            .chain(
+                current
+                    .events
+                    .iter()
+                    .filter(|e| fifo_ts_us(e) >= boundary)
+                    .cloned(),
+            )
+            .filter(|e| e.event_ts_us >= start)
+            .collect::<Vec<_>>();
+        events.sort_by(|a, b| a.cmp_record_key(b));
+        Ok(NavSourceHistory {
+            events: events.into_iter().collect(),
+            retained_from_us: Some(start),
+            ..current.clone()
+        })
     }
 }
 

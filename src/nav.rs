@@ -1739,9 +1739,9 @@ impl NavTimelineCache {
 fn request_cacheable(key: &TimelineCacheKey) -> bool {
     let now = crate::kline::now_us();
     key.start.is_some_and(|start| {
-        start >= crate::funding_daily::day_start(now - daily::MEMORY_WINDOW_US)
+        start >= crate::funding_daily::day_start(now - daily::RECENT_QUERY_US)
             && key.end >= start
-            && key.end - start <= daily::MEMORY_WINDOW_US
+            && key.end - start <= daily::RECENT_QUERY_US
     })
 }
 
@@ -9342,7 +9342,7 @@ mod tests {
     fn seven_day_queries_remain_cacheable_after_request_transit() {
         let end = crate::kline::now_us() - 1_000_000;
         let mut key = TimelineCacheKey {
-            start: Some(end - daily::MEMORY_WINDOW_US),
+            start: Some(end - daily::RECENT_QUERY_US),
             end,
             sources: vec!["trade01".into()],
             symbols: vec![],
@@ -9661,8 +9661,8 @@ mod tests {
                         first_reference = Some(event.price);
                     }
                     if row == 0
-                        && (fill_ts >= now - daily::MEMORY_WINDOW_US
-                            || receive >= now - daily::MEMORY_WINDOW_US)
+                        && fill_ts.max(receive)
+                            >= crate::funding_daily::day_start(now - daily::FILL_WINDOW_US)
                     {
                         expected_recent += 1;
                     }
@@ -9950,7 +9950,7 @@ mod tests {
             .unwrap();
             assert_eq!(stats.restored_from, expected);
             if expected.is_some() {
-                assert!(stats.fills <= 9, "{}", stats.fills);
+                assert!(stats.fills <= 4, "{}", stats.fills);
             }
             assert_eq!(actual.dashboard_report(), full.dashboard_report());
             assert_eq!(
@@ -9975,7 +9975,7 @@ mod tests {
                 }
             }
         };
-        let opening = now - 7 * day;
+        let opening = crate::funding_daily::day_start(now - daily::FILL_WINDOW_US);
         run(&config, now, None);
         run(&config, now, Some(opening));
         write_events(&exec, &[make(now, now - 1, 2)]);
@@ -10018,7 +10018,7 @@ mod tests {
         source.taker_fee_rate = Some(0.001);
         let config = app_config(vec![source]);
         let fill = |t| strategy_event_at(t, t, "BTCUSDT", 1, 1, 100., 1., "alpha");
-        write_events(&exec, &[fill(start), fill(start + 6 * day), fill(now - 1)]);
+        write_events(&exec, &[fill(start), fill(start + 11 * day), fill(now - 1)]);
         let add_report = |ts: i64, client: i64, maker: bool| {
             let mut opts = Options::default();
             opts.create_missing_column_families(true);
@@ -10071,13 +10071,13 @@ mod tests {
         };
         run(now, None);
         add_report(now + 1, now - 1, false);
-        run(now, Some(start + 5 * day));
-        add_report(now + 2, start + 6 * day, true);
-        run(now + 2 * day, Some(start + 5 * day));
+        run(now, Some(start + 10 * day));
+        add_report(now + 2, start + 11 * day, true);
+        run(now + 2 * day, Some(start + 10 * day));
         add_report(now + 3, now + 2, false);
-        run(now + 2 * day, Some(start + 7 * day));
+        run(now + 2 * day, Some(start + 12 * day));
         // The prior hot fill has moved behind the new opening.
-        add_report(now + 4, start + 6 * day, false);
+        add_report(now + 4, start + 11 * day, false);
         run(now + 2 * day, None);
         add_report(now + 5, start, false);
         run(now + 2 * day, None);
@@ -10321,6 +10321,34 @@ mod tests {
                     .zip(expected)
                     .all(|(a, b)| Arc::ptr_eq(&a.event, &b.event))
             );
+        }
+        // Cost analysis reads the same rows across that seam, without needing
+        // the complete account history. Compare with an unbounded scan.
+        let everything = load_nav_source_histories(&config, &[]).unwrap();
+        for begin in [
+            boundary - 6 * day - 5,
+            boundary - day,
+            boundary - 1,
+            boundary,
+            boundary + 7,
+        ] {
+            let rows = |history: &NavSourceHistory| {
+                history
+                    .events
+                    .iter()
+                    .filter(|e| {
+                        e.amount_update > 0.0 && e.event_ts_us >= begin && e.update_ts_us >= begin
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            let selected = first.fills_since(&config.sources[0], begin).unwrap();
+            let expected = rows(&everything["trade01"]);
+            assert!(!expected.is_empty());
+            assert_eq!(rows(&selected), expected);
+            if begin < boundary {
+                assert_eq!(selected.events.len(), expected.len());
+            }
         }
         let verify = |cache: &NavTimelineCache, cfg: &AppConfig| {
             let slots = [5, 2, 1, 0].map(|n| checkpoint_start(now) - n * CHECKPOINT_US);

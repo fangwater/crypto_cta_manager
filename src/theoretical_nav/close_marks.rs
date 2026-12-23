@@ -25,7 +25,7 @@ impl<'a> CloseMarks<'a> {
     ) -> Result<Self> {
         let first = start.div_euclid(MINUTE_US);
         let last_minute = end.div_euclid(MINUTE_US);
-        let block_minutes = if end.saturating_sub(start) > crate::nav::daily::MEMORY_WINDOW_US {
+        let block_minutes = if end.saturating_sub(start) > crate::nav::daily::RECENT_QUERY_US {
             crate::kline::DAY_US / MINUTE_US
         } else {
             last_minute - first + 1

@@ -1368,7 +1368,7 @@ pub(crate) async fn load_timeline_with_models(
         }),
         ..output.clone()
     };
-    let cache_curve = end.saturating_sub(start) <= crate::nav::daily::MEMORY_WINDOW_US;
+    let cache_curve = end.saturating_sub(start) <= crate::nav::daily::RECENT_QUERY_US;
     let closed_through =
         strategy_twap.then(|| range_end.min(as_of.div_euclid(MINUTE_US) * MINUTE_US));
     // A completed, fixed window need not queue behind an unrelated tail

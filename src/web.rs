@@ -2895,11 +2895,11 @@ async fn acquisition_cost(
         },
         None => unix_now_us() - crate::kline::DAY_US,
     };
-    let (histories, fee_rates, theoretical_fees, generated_at_us) = {
+    let (timelines, fee_rates, theoretical_fees, generated_at_us) = {
         let cache = state.cache.read().await;
         let cache = cache.report()?;
         (
-            Arc::clone(&cache.nav_histories),
+            Arc::clone(&cache.nav_timelines),
             Arc::clone(&cache.fee_rates),
             Arc::clone(&cache.theoretical_fees),
             cache.dashboard.generated_at_us,
@@ -2978,10 +2978,9 @@ async fn acquisition_cost(
             .iter()
             .filter(|s| s.enabled && history_ids.contains(&s.id))
             .map(|s| {
-                let h = histories.get(&s.id).context("source history unavailable")?;
                 Ok((
                     s.id.clone(),
-                    h.complete_for_window(s, start_received_at_us)?,
+                    timelines.fills_since(s, start_received_at_us)?,
                 ))
             })
             .collect()

@@ -392,7 +392,7 @@ pub(in crate::nav) fn build(
     daily: Arc<DailyFifoStore>,
     now: i64,
 ) -> Result<(NavTimelineCache, IncrementalSourceHistory, Stats)> {
-    let boundary = day_start(now - MEMORY_WINDOW_US);
+    let boundary = day_start(now - FILL_WINDOW_US);
     match restart::Resume::load(&daily, source, boundary) {
         Ok(Some(resume)) => match build_from(
             config.clone(),
@@ -436,7 +436,7 @@ fn build_from(
     now: i64,
     mut resume: Option<restart::Resume>,
 ) -> Result<(NavTimelineCache, IncrementalSourceHistory, Stats)> {
-    let boundary = day_start(now - MEMORY_WINDOW_US);
+    let boundary = day_start(now - FILL_WINDOW_US);
     let checkpoint_floor = oldest_checkpoint(now);
     let mut ordered = OrderedFills::open(&daily, source)?;
     let identity = std::fs::read(source.rocksdb_path.join("IDENTITY")).ok();
