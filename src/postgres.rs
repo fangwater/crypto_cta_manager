@@ -719,7 +719,7 @@ fn symbol_index_deltas<'a>(
         let entry = index
             .entry((event.symbol.as_str().to_owned(), event.venue_code))
             .or_insert_with(|| SourceSymbolIndex {
-                venue: event.venue.as_str().to_owned(),
+                venue: event.venue().into_owned(),
                 first_event_ts_us: event.event_ts_us,
                 first_fill_ts_us: None,
                 last_fill_ts_us: None,
@@ -816,7 +816,7 @@ mod tests {
             market_ts_us: 0,
             client_order_id: 0,
             venue_code,
-            venue: format!("venue-{venue_code}"),
+            venue: crate::model::venue_name(venue_code as u8),
             order_type_code: 1,
             order_type: "LIMIT".to_string(),
             side_code: 1,

@@ -686,9 +686,9 @@ pub async fn report_acquisition_cost(
                 _ => continue,
             };
             let allocations =
-                nav::paced::paced_allocations(&event.from_key_text, event.amount_update)?;
+                nav::paced::paced_allocations(&event.from_key_text.text(), event.amount_update)?;
             let single = allocations.is_none().then(|| nav::paced::PacedAllocation {
-                strategy: nav::strategy_from_from_key(&event.from_key_text),
+                strategy: nav::strategy_from_from_key(&event.from_key_text.text()),
                 quantity: event.amount_update,
                 generation_us: 0,
             });

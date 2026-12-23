@@ -75,6 +75,26 @@ impl AccountObservation {
     }
 }
 
+/// Resident part of one stored observation. Weeks of 15-second samples stay in
+/// memory for every account, so keep only what window scans read. Positions and
+/// margins of a single row are loaded from RocksDB by its observation time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Sample {
+    observed_at_ms: i64,
+    equity_at_ms: i64,
+    equity: f64,
+}
+
+impl From<&AccountObservation> for Sample {
+    fn from(row: &AccountObservation) -> Self {
+        Self {
+            observed_at_ms: row.observed_at_ms,
+            equity_at_ms: row.equity_at_ms,
+            equity: row.equity,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OverviewAlertSettings {
@@ -135,7 +155,7 @@ pub struct OverviewResponse {
 #[derive(Default)]
 struct State {
     latest: BTreeMap<String, AccountObservation>,
-    history: BTreeMap<String, Vec<AccountObservation>>,
+    history: BTreeMap<String, Vec<Sample>>,
     daily: BTreeMap<String, BTreeMap<i64, daily::DailyEquity>>,
     loading: bool,
 }
@@ -192,7 +212,7 @@ fn record_key(source: &str, timestamp: i64) -> Vec<u8> {
 
 // History is ordered by observation time. A valid equity payload can arrive
 // just after its timestamp, including on the other side of midnight.
-fn opening_sample(history: &[AccountObservation], day: i64) -> Option<&AccountObservation> {
+fn opening_sample(history: &[Sample], day: i64) -> Option<&Sample> {
     let lo = history.partition_point(|row| row.observed_at_ms < day - SAMPLE_FRESH_MS);
     let hi = history.partition_point(|row| row.observed_at_ms <= day + SAMPLE_FRESH_MS);
     history[lo..hi]
@@ -258,7 +278,7 @@ impl AccountOverview {
         let end = rows.partition_point(|row| {
             row.observed_at_ms <= through_ms.saturating_add(SAMPLE_FRESH_MS)
         });
-        rows[..end]
+        let observed_at_ms = rows[..end]
             .iter()
             .rev()
             .take_while(|row| row.observed_at_ms >= now.saturating_sub(max_age_ms))
@@ -266,8 +286,12 @@ impl AccountOverview {
                 row.equity_at_ms <= through_ms
                     && (0..=SAMPLE_FRESH_MS).contains(&(row.observed_at_ms - row.equity_at_ms))
                     && (0..=max_age_ms).contains(&(now - row.equity_at_ms))
-            })
-            .cloned()
+            })?
+            .observed_at_ms;
+        drop(state);
+        self.observation(source, observed_at_ms)
+            .inspect_err(|error| warn!(source_id = source, "account anchor unavailable: {error}"))
+            .ok()
     }
 
     pub fn open(db: ManagerDb) -> Result<Self> {
@@ -308,7 +332,28 @@ impl AccountOverview {
         Ok(())
     }
 
-    fn history(&self, source: &str, start: i64, end: i64) -> Result<Vec<AccountObservation>> {
+    /// The complete immutable row behind a resident sample.
+    fn observation(&self, source: &str, observed_at_ms: i64) -> Result<AccountObservation> {
+        let cf = self
+            .db
+            .db()
+            .cf_handle(CF)
+            .context("missing account observations")?;
+        let value = self
+            .db
+            .db()
+            .get_cf(&cf, record_key(source, observed_at_ms))?
+            .context("missing stored account observation")?;
+        let row: AccountObservation = serde_json::from_slice(&value)?;
+        row.validate()?;
+        ensure!(
+            row.source_id == source && row.observed_at_ms == observed_at_ms,
+            "account history identity mismatch"
+        );
+        Ok(row)
+    }
+
+    fn history(&self, source: &str, start: i64, end: i64) -> Result<Vec<Sample>> {
         let cf = self
             .db
             .db()
@@ -335,7 +380,7 @@ impl AccountOverview {
             if row.observed_at_ms > end {
                 break;
             }
-            rows.push(row);
+            rows.push(Sample::from(&row));
         }
         Ok(rows)
     }
@@ -443,8 +488,9 @@ impl AccountOverview {
                                     let index = history.partition_point(|entry| {
                                         entry.observed_at_ms < row.observed_at_ms
                                     });
-                                    if history.get(index) != Some(&row) {
-                                        history.insert(index, row.clone());
+                                    let sample = Sample::from(&row);
+                                    if history.get(index) != Some(&sample) {
+                                        history.insert(index, sample);
                                     }
                                     let keep = history.partition_point(|entry| {
                                         entry.observed_at_ms
@@ -518,13 +564,23 @@ impl AccountOverview {
             }
             let before_end = history.partition_point(|row| row.observed_at_ms <= end);
             let history = &history[..before_end];
-            let current = if selected.is_none() || selected == Some(day_start(now)) {
-                state.latest.get(&source.id).or_else(|| history.last())
+            let live = (selected.is_none() || selected == Some(day_start(now)))
+                .then(|| state.latest.get(&source.id))
+                .flatten();
+            let stored = if live.is_some() {
+                None
             } else {
                 history
                     .last()
-                    .filter(|row| row.observed_at_ms >= day_start(end))
+                    .filter(|row| {
+                        selected.is_none()
+                            || selected == Some(day_start(now))
+                            || row.observed_at_ms >= day_start(end)
+                    })
+                    .map(|row| self.observation(&source.id, row.observed_at_ms))
+                    .transpose()?
             };
+            let current = live.or(stored.as_ref());
             let mut row = make_row(source, current, history, end, now, alerts);
             if let Some(daily) = state.daily.get(&source.id) {
                 for boundary in daily.keys().filter(|ts| **ts <= day_start(now)) {
@@ -550,7 +606,7 @@ impl AccountOverview {
 fn make_row(
     source: &SourceConfig,
     current: Option<&AccountObservation>,
-    history: &[AccountObservation],
+    history: &[Sample],
     end: i64,
     queried_at: i64,
     alerts: &OverviewAlertSettings,
@@ -758,6 +814,18 @@ rocksdb_path = "/unused"
         )
         .unwrap()
     }
+    fn samples(rows: &[AccountObservation]) -> Vec<Sample> {
+        rows.iter().map(Sample::from).collect()
+    }
+    /// Seed both the durable rows and their resident samples, as sampling does.
+    fn seed(hub: &AccountOverview, source: &str, mut rows: Vec<AccountObservation>) {
+        for row in &mut rows {
+            row.source_id = source.into();
+            hub.append(row).unwrap();
+        }
+        let mut state = hub.state.write().unwrap();
+        state.history.insert(source.into(), samples(&rows));
+    }
     fn observation(ts: i64, equity: f64) -> AccountObservation {
         AccountObservation {
             source_id: "one".into(),
@@ -781,7 +849,7 @@ rocksdb_path = "/unused"
         let before = observation(day - SAMPLE_FRESH_MS - 1, 50.0);
         let mut late = observation(day - 1, 60.0);
         late.observed_at_ms = day + 1;
-        let rows = vec![before, late];
+        let rows = samples(&[before, late]);
         assert_eq!(opening_sample(&rows, day).unwrap().equity, 60.0);
         assert!(opening_sample(&rows[..1], day).is_none());
         let mut stale = observation(now - 400_000, 80.0);
@@ -791,11 +859,7 @@ rocksdb_path = "/unused"
             stale,
             observation(now, 90.0),
         ];
-        hub.state
-            .write()
-            .unwrap()
-            .history
-            .insert("one".into(), history);
+        seed(&hub, "one", history);
         assert!(hub.missing_opening("one", day + DAY_MS));
         assert!(
             hub.reconstruction_anchor("one", now - 100_000, DAY_MS)
@@ -949,7 +1013,7 @@ rocksdb_path = "/unused"
         let row = make_row(
             &source(),
             Some(&current),
-            &[yesterday],
+            &samples(&[yesterday]),
             now,
             now,
             &OverviewAlertSettings::default(),
@@ -975,7 +1039,7 @@ rocksdb_path = "/unused"
         let row = make_row(
             &source(),
             Some(&current),
-            &history,
+            &samples(&history),
             now,
             now,
             &OverviewAlertSettings::default(),
@@ -989,7 +1053,7 @@ rocksdb_path = "/unused"
         let row = make_row(
             &source(),
             Some(&current),
-            &[history[0].clone(), observation(next - 1, 120.0)],
+            &samples(&[history[0].clone(), observation(next - 1, 120.0)]),
             now,
             now,
             &OverviewAlertSettings::default(),
@@ -1011,7 +1075,7 @@ rocksdb_path = "/unused"
             let row = make_row(
                 &source(),
                 Some(&current),
-                &[observation(sample_at, 100.0)],
+                &samples(&[observation(sample_at, 100.0)]),
                 now,
                 now,
                 &OverviewAlertSettings::default(),
@@ -1055,7 +1119,7 @@ rocksdb_path = "/unused"
         let row = make_row(
             &source(),
             Some(&current),
-            &history,
+            &samples(&history),
             now,
             now,
             &OverviewAlertSettings::default(),
@@ -1064,7 +1128,7 @@ rocksdb_path = "/unused"
         let row = make_row(
             &source(),
             Some(&current),
-            &history[1..],
+            &samples(&history[1..]),
             now,
             now,
             &OverviewAlertSettings::default(),
@@ -1079,17 +1143,9 @@ rocksdb_path = "/unused"
         let today = day_start(now);
         let yesterday = observation(today - 1, 100.0);
         let current = observation(now, 110.0);
-        {
-            let mut state = hub.state.write().unwrap();
-            state
-                .history
-                .insert("one".into(), vec![yesterday, current.clone()]);
-            state.latest.insert("one".into(), current);
-            state.history.insert(
-                "hidden".into(),
-                vec![observation(today - 2 * DAY_MS, 999.0)],
-            );
-        }
+        seed(&hub, "one", vec![yesterday.clone(), current.clone()]);
+        hub.set_latest(current).unwrap();
+        seed(&hub, "hidden", vec![observation(today - 2 * DAY_MS, 999.0)]);
         let report = hub
             .report(
                 &[source()],
@@ -1099,6 +1155,9 @@ rocksdb_path = "/unused"
             .unwrap();
         assert_eq!(report.accounts.len(), 1);
         assert_eq!(report.accounts[0].equity, Some(100.0));
+        // Risk of a past day comes from its complete stored observation.
+        assert_eq!(report.accounts[0].long_position, yesterday.long_position);
+        assert_eq!(report.accounts[0].margin, yesterday.initial_margin);
         assert_eq!(
             report.dates,
             vec![date_label(today), date_label(today - DAY_MS)]
@@ -1166,14 +1225,19 @@ rocksdb_path = "/unused"
             ..row.clone()
         })
         .unwrap();
-        assert_eq!(hub.history("one", 0, 101).unwrap(), vec![row.clone()]);
+        assert_eq!(hub.history("one", 0, 101).unwrap(), samples(&[row.clone()]));
+        assert_eq!(hub.observation("one", 100).unwrap(), row);
+        assert!(hub.observation("one", 99).is_err());
+        // Resident rows must not grow back into complete observations.
+        assert_eq!(std::mem::size_of::<AccountObservation>(), 144);
+        assert_eq!(std::mem::size_of::<Sample>(), 24);
         drop(hub);
         assert_eq!(
             AccountOverview::open(db)
                 .unwrap()
                 .history("one", 0, 101)
                 .unwrap(),
-            vec![row]
+            samples(&[row])
         );
     }
 }

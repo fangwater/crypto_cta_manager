@@ -490,6 +490,11 @@ impl<'a> Decoder<'a> {
 }
 
 pub fn venue_name(value: u8) -> String {
+    venue_label(value).into_owned()
+}
+
+/// Known venue names borrow static text, so compact events can store the code only.
+pub(crate) fn venue_label(value: u8) -> std::borrow::Cow<'static, str> {
     match value {
         0 => "BinanceMargin",
         1 => "BinanceFutures",
@@ -513,9 +518,9 @@ pub fn venue_name(value: u8) -> String {
         67 => "DceFutures",
         68 => "CzceFutures",
         69 => "GfexFutures",
-        _ => return format!("UNKNOWN({value})"),
+        _ => return format!("UNKNOWN({value})").into(),
     }
-    .to_string()
+    .into()
 }
 
 /// `order_type_code` used by Exec for synthetic fills booked by the internal

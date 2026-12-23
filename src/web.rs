@@ -6880,24 +6880,27 @@ mod tests {
         ]
         .into_iter()
         .map(|(ts, side, price, qty)| {
-            Arc::new(nav::NavEvent {
-                record_key: ts.to_string().into(),
-                event_ts_us: ts,
-                create_ts_us: ts,
-                update_ts_us: ts,
-                signal_ts_us: ts,
-                symbol: "BTCUSDT".into(),
-                client_order_id: ts,
-                venue_code: 1,
-                venue: "BinanceFutures".into(),
-                order_type_code: 1,
-                side_code: side,
-                price,
-                amount_update: qty,
-                from_key_text: "batch_exec:alpha".into(),
-                fill_liquidity: None,
-                report_liquidity: None,
-            })
+            Arc::<nav::NavEvent>::new(
+                nav::NavEventFields {
+                    record_key: ts.to_string().into(),
+                    event_ts_us: ts,
+                    create_ts_us: ts,
+                    update_ts_us: ts,
+                    signal_ts_us: ts,
+                    symbol: "BTCUSDT".into(),
+                    client_order_id: ts,
+                    venue_code: 1,
+                    venue: "BinanceFutures".into(),
+                    order_type_code: 1,
+                    side_code: side,
+                    price,
+                    amount_update: qty,
+                    from_key_text: "batch_exec:alpha".into(),
+                    fill_liquidity: None,
+                    report_liquidity: None,
+                }
+                .into(),
+            )
         })
         .collect();
         let histories = Arc::new(BTreeMap::from([(

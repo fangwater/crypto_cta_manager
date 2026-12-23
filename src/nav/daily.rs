@@ -273,7 +273,7 @@ impl DailyFifoStore {
                                     .events
                                     .iter()
                                     .filter(|e| fifo_ts_us(e) >= day)
-                                    .map(|e| e.record_key.as_bytes().to_vec())
+                                    .map(|e| e.record_key().as_bytes().to_vec())
                                     .min()
                             })
                             .flatten()

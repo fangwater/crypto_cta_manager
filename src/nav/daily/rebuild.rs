@@ -106,7 +106,7 @@ impl OrderedFills {
         let mut key = vec![0];
         key.extend(signed_key(fifo_ts_us(event)));
         key.extend(signed_key(event.event_ts_us));
-        key.extend(event.record_key.as_bytes());
+        key.extend(event.record_key().as_bytes());
         // Only this process reads the disposable scratch DB. Compact tuples
         // avoid encoding field names on every fill and retain exact f64 bits.
         let value = rmp_serde::to_vec(event)?;
@@ -371,8 +371,8 @@ fn stage(
             let entry = seeds
                 .entry((mode, event.symbol.as_str().to_owned(), event.venue_code))
                 .or_insert_with(|| event.clone());
-            if (fifo_ts_us(&event), event.event_ts_us, &event.record_key)
-                < (fifo_ts_us(entry), entry.event_ts_us, &entry.record_key)
+            if (fifo_ts_us(&event), event.event_ts_us, event.record_key())
+                < (fifo_ts_us(entry), entry.event_ts_us, entry.record_key())
             {
                 *entry = event.clone();
             }
@@ -762,10 +762,7 @@ fn build_from(
         }
     }
     checkpoint(&mut cache, source, &daily, &cursors, now, boundary)?;
-    state
-        .history
-        .events
-        .sort_by(|a, b| a.record_key.cmp(&b.record_key));
+    state.history.events.sort_by(|a, b| a.cmp_record_key(b));
     state.history.retained_from_us = Some(boundary);
     Arc::make_mut(&mut cache.histories).insert(source.id.clone(), state.history.clone());
     if let Err(error) = restart::save(

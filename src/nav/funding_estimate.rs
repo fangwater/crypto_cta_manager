@@ -39,7 +39,8 @@ fn fingerprint_seed(prepared: &PreparedSourceEvents) -> Result<Sha256> {
 
 fn fingerprint_fill(hash: &mut Sha256, fill: &PreparedFill) {
     let e = &fill.event;
-    for text in [e.record_key.as_str(), e.symbol.as_str(), &e.from_key_text] {
+    let (key, owner) = (e.record_key(), e.from_key_text.text());
+    for text in [key.as_str(), e.symbol.as_str(), owner.as_ref()] {
         hash.update((text.len() as u64).to_be_bytes());
         hash.update(text.as_bytes());
     }
@@ -265,10 +266,10 @@ impl NavTimelineCache {
                     "receive_ts_us": e.event_ts_us,
                     "signed_qty": if fill.side == Side::Buy { e.amount_update } else { -e.amount_update },
                     "price": e.price,
-                    "record_key": e.record_key,
+                    "record_key": e.record_key(),
                     "client_order_id": e.client_order_id,
-                    "strategy": (!e.from_key_text.starts_with("paced_exec:")).then(||strategy_from_from_key(&e.from_key_text)),
-                    "allocations": paced::paced_allocations(&e.from_key_text,e.amount_update).ok().flatten(),
+                    "strategy": (!e.from_key_text.text().starts_with("paced_exec:")).then(||strategy_from_from_key(&e.from_key_text.text())),
+                    "allocations": paced::paced_allocations(&e.from_key_text.text(),e.amount_update).ok().flatten(),
                     "internal_cross": e.order_type_code == INTERNAL_CROSS_ORDER_TYPE_CODE,
                 }))
             })
@@ -687,24 +688,27 @@ mod tests {
         let snapshot = strategy.account_snapshot().unwrap();
         let event = |ts, side, qty, owner: &str, kind| {
             let ts = OFFSET + ts;
-            Arc::new(NavEvent {
-                record_key: format!("{ts}-{owner}").into(),
-                event_ts_us: ts,
-                create_ts_us: ts,
-                update_ts_us: ts,
-                signal_ts_us: ts,
-                symbol: "BTCUSDT".into(),
-                client_order_id: ts,
-                venue_code: perp_venue,
-                venue: crate::model::venue_name(perp_venue as u8).into(),
-                order_type_code: kind,
-                side_code: side,
-                price: 100.0,
-                amount_update: qty,
-                from_key_text: format!("batch_exec:{owner}").into(),
-                fill_liquidity: None,
-                report_liquidity: None,
-            })
+            Arc::<NavEvent>::new(
+                NavEventFields {
+                    record_key: format!("{ts}-{owner}").into(),
+                    event_ts_us: ts,
+                    create_ts_us: ts,
+                    update_ts_us: ts,
+                    signal_ts_us: ts,
+                    symbol: "BTCUSDT".into(),
+                    client_order_id: ts,
+                    venue_code: perp_venue,
+                    venue: crate::model::venue_name(perp_venue as u8).into(),
+                    order_type_code: kind,
+                    side_code: side,
+                    price: 100.0,
+                    amount_update: qty,
+                    from_key_text: format!("batch_exec:{owner}").into(),
+                    fill_liquidity: None,
+                    report_liquidity: None,
+                }
+                .into(),
+            )
         };
         let history = NavSourceHistory {
             events: vec![
@@ -922,8 +926,8 @@ mod tests {
         let mut histories = cache.histories.as_ref().clone();
         let history = histories.get_mut(id).unwrap();
         let mut late = history.events[0].as_ref().clone();
-        late.record_key = "late-second-day".into();
         late.event_ts_us = first_day + DAY_US + 1;
+        late.set_record_key("late-second-day".into());
         late.update_ts_us = late.event_ts_us;
         late.create_ts_us = late.event_ts_us;
         late.client_order_id = late.event_ts_us;

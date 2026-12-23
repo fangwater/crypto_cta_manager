@@ -762,24 +762,27 @@ mod tests {
         config.sources[0].maker_fee_rate = Some(0.001);
         config.sources[0].taker_fee_rate = Some(0.001);
         let event = |ts: i64, strategy: &str, side, price, qty| {
-            Arc::new(NavEvent {
-                record_key: ts.to_string().into(),
-                event_ts_us: ts,
-                create_ts_us: ts,
-                update_ts_us: ts,
-                signal_ts_us: ts,
-                symbol: "BTCUSDT".into(),
-                client_order_id: ts,
-                venue_code: 1,
-                venue: venue_name(1).into(),
-                order_type_code: 1,
-                side_code: side,
-                price,
-                amount_update: qty,
-                from_key_text: format!("batch_exec:{strategy}").into(),
-                fill_liquidity: None,
-                report_liquidity: None,
-            })
+            Arc::<NavEvent>::new(
+                NavEventFields {
+                    record_key: ts.to_string().into(),
+                    event_ts_us: ts,
+                    create_ts_us: ts,
+                    update_ts_us: ts,
+                    signal_ts_us: ts,
+                    symbol: "BTCUSDT".into(),
+                    client_order_id: ts,
+                    venue_code: 1,
+                    venue: venue_name(1).into(),
+                    order_type_code: 1,
+                    side_code: side,
+                    price,
+                    amount_update: qty,
+                    from_key_text: format!("batch_exec:{strategy}").into(),
+                    fill_liquidity: None,
+                    report_liquidity: None,
+                }
+                .into(),
+            )
         };
         let history = NavSourceHistory {
             events: vec![
@@ -902,7 +905,6 @@ mod tests {
         for event in histories.get_mut("alignment").unwrap().events.iter_mut() {
             let event = Arc::make_mut(event);
             event.venue_code = 3;
-            event.venue = venue_name(3).into();
         }
         let opening = PositionSnapshot {
             source_id: "alignment".into(),
@@ -1488,7 +1490,7 @@ mod tests {
         changed[1].positions[1].after_qty = -0.5;
         assert!(resolve(&changed).is_err());
         let mut late = (**histories["alignment"].events.front().unwrap()).clone();
-        late.record_key = "late".into();
+        late.set_record_key("late".into());
         late.update_ts_us = 15;
         late.amount_update = 0.5;
         histories
@@ -1611,6 +1613,7 @@ mod tests {
         assert!(
             histories["alignment"].events[1]
                 .from_key_text
+                .text()
                 .starts_with("exchange_forced_close:")
         );
     }
@@ -1683,7 +1686,7 @@ mod tests {
         // A late historical fill must still invalidate the audited before leg.
         let history = histories.get_mut("alignment").unwrap();
         let mut late = (**history.events.front().unwrap()).clone();
-        late.record_key = "late".into();
+        late.set_record_key("late".into());
         late.update_ts_us = 15;
         late.amount_update = 0.5;
         history.events.push_back(Arc::new(late));

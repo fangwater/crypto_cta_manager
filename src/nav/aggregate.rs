@@ -118,11 +118,8 @@ impl TimelineSourceState {
         hash.update([0, self.strategy_allocation_active as u8]);
         for f in batch {
             let e = &f.event;
-            for s in [
-                e.symbol.as_str(),
-                e.venue.as_str(),
-                e.from_key_text.as_ref(),
-            ] {
+            let (venue, owner) = (e.venue(), e.from_key_text.text());
+            for s in [e.symbol.as_str(), venue.as_ref(), owner.as_ref()] {
                 hash.update((s.len() as u64).to_be_bytes());
                 hash.update(s.as_bytes());
             }

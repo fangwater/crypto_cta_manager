@@ -36,8 +36,33 @@ pub type SourceStrategyPositionSnapshots = BTreeMap<String, StrategyPositionSnap
 
 /// Disposable analysis projection. Raw order records stay in Exec RocksDB;
 /// BBO payloads, status strings and unused timestamps need not stay in RAM.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Millions of recent fills are resident, so values implied by another field
+/// (receive key, venue name) are derived instead of stored.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct NavEvent {
+    // Present only when the key differs from the zero-padded `event_ts_us`.
+    logical_key: Option<Box<CompactString>>,
+    pub event_ts_us: i64,
+    pub create_ts_us: i64,
+    pub update_ts_us: i64,
+    pub signal_ts_us: i64,
+    pub symbol: event_text::Label,
+    pub client_order_id: i64,
+    pub price: f64,
+    pub amount_update: f64,
+    pub from_key_text: event_text::Owner,
+    pub venue_code: i16,
+    pub order_type_code: i16,
+    pub side_code: i16,
+    pub fill_liquidity: Option<crate::model::FillLiquidity>,
+    /// Joined role for a legacy fill; the complete exchange report is discarded.
+    pub report_liquidity: Option<crate::model::FillLiquidity>,
+}
+
+/// Complete field set in its persisted tuple order. Restart certificates embed
+/// it, so the layout must not follow changes to the resident struct.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct NavEventFields {
     pub record_key: CompactString,
     pub event_ts_us: i64,
     pub create_ts_us: i64,
@@ -46,18 +71,71 @@ pub(crate) struct NavEvent {
     pub symbol: event_text::Label,
     pub client_order_id: i64,
     pub venue_code: i16,
-    pub venue: event_text::Label,
+    pub venue: std::borrow::Cow<'static, str>,
     pub order_type_code: i16,
     pub side_code: i16,
     #[serde(with = "event_float_bits")]
     pub price: f64,
     #[serde(with = "event_float_bits")]
     pub amount_update: f64,
-    #[serde(deserialize_with = "event_text::deserialize_owner")]
-    pub from_key_text: Arc<str>,
+    pub from_key_text: event_text::Owner,
     pub fill_liquidity: Option<crate::model::FillLiquidity>,
-    /// Joined role for a legacy fill; the complete exchange report is discarded.
     pub report_liquidity: Option<crate::model::FillLiquidity>,
+}
+
+impl From<NavEventFields> for NavEvent {
+    fn from(fields: NavEventFields) -> Self {
+        let mut event = Self {
+            logical_key: None,
+            event_ts_us: fields.event_ts_us,
+            create_ts_us: fields.create_ts_us,
+            update_ts_us: fields.update_ts_us,
+            signal_ts_us: fields.signal_ts_us,
+            symbol: fields.symbol,
+            client_order_id: fields.client_order_id,
+            price: fields.price,
+            amount_update: fields.amount_update,
+            from_key_text: fields.from_key_text,
+            venue_code: fields.venue_code,
+            order_type_code: fields.order_type_code,
+            side_code: fields.side_code,
+            fill_liquidity: fields.fill_liquidity,
+            report_liquidity: fields.report_liquidity,
+        };
+        debug_assert_eq!(event.venue(), fields.venue);
+        event.set_record_key(fields.record_key);
+        event
+    }
+}
+
+impl Serialize for NavEvent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        NavEventFields {
+            record_key: self.record_key(),
+            event_ts_us: self.event_ts_us,
+            create_ts_us: self.create_ts_us,
+            update_ts_us: self.update_ts_us,
+            signal_ts_us: self.signal_ts_us,
+            symbol: self.symbol.clone(),
+            client_order_id: self.client_order_id,
+            venue_code: self.venue_code,
+            venue: self.venue(),
+            order_type_code: self.order_type_code,
+            side_code: self.side_code,
+            price: self.price,
+            amount_update: self.amount_update,
+            from_key_text: self.from_key_text.clone(),
+            fill_liquidity: self.fill_liquidity,
+            report_liquidity: self.report_liquidity,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for NavEvent {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        NavEventFields::deserialize(deserializer).map(Into::into)
+    }
 }
 
 // Scratch ordering must preserve factual IEEE values even in non-default builds.
@@ -71,7 +149,42 @@ mod event_float_bits {
     }
 }
 
+fn time_key(ts_us: i64) -> CompactString {
+    // Twenty digits fit inline, without an allocation.
+    compact_str::format_compact!("{ts_us:020}")
+}
+
 impl NavEvent {
+    pub(crate) fn record_key(&self) -> CompactString {
+        match &self.logical_key {
+            Some(key) => key.as_ref().clone(),
+            None => time_key(self.event_ts_us),
+        }
+    }
+
+    fn set_record_key(&mut self, key: CompactString) {
+        self.logical_key = (key != time_key(self.event_ts_us)).then(|| Box::new(key));
+    }
+
+    fn cmp_record_key(&self, other: &Self) -> Ordering {
+        if self.logical_key.is_none()
+            && other.logical_key.is_none()
+            && self.event_ts_us >= 0
+            && other.event_ts_us >= 0
+        {
+            // Zero-padded keys order exactly like their timestamps.
+            return self.event_ts_us.cmp(&other.event_ts_us);
+        }
+        self.record_key().cmp(&other.record_key())
+    }
+
+    pub(crate) fn venue(&self) -> std::borrow::Cow<'static, str> {
+        match u8::try_from(self.venue_code) {
+            Ok(code) => crate::model::venue_label(code),
+            Err(_) => self.venue_code.to_string().into(),
+        }
+    }
+
     fn liquidity_key(&self) -> LiquidityOrderKey {
         (
             self.symbol.as_str().into(),
@@ -83,7 +196,7 @@ impl NavEvent {
 
 impl From<UniformOrderEvent> for NavEvent {
     fn from(event: UniformOrderEvent) -> Self {
-        Self {
+        NavEventFields {
             record_key: event.record_key.into(),
             event_ts_us: event.event_ts_us,
             create_ts_us: event.create_ts_us,
@@ -97,10 +210,11 @@ impl From<UniformOrderEvent> for NavEvent {
             side_code: event.side_code,
             price: event.price,
             amount_update: event.amount_update,
-            from_key_text: event_text::owner(&event.from_key_text),
+            from_key_text: event.from_key_text.as_str().into(),
             fill_liquidity: event.fill_liquidity,
             report_liquidity: None,
         }
+        .into()
     }
 }
 
@@ -609,16 +723,17 @@ impl PreparedFill {
         self.initial_position_close = !strategy_allocation_active
             && initial_states
                 .contains_key(&(self.event.symbol.as_str().to_owned(), self.event.venue_code))
-            && is_system_position_close(&strategy_from_from_key(&self.event.from_key_text));
+            && is_system_position_close(&strategy_from_from_key(&self.event.from_key_text.text()));
     }
 
     fn allocations(&self) -> Result<impl Iterator<Item = (String, f64)>> {
-        let owners = paced::paced_allocations(&self.event.from_key_text, self.event.amount_update)?;
+        let owners =
+            paced::paced_allocations(&self.event.from_key_text.text(), self.event.amount_update)?;
         let single = owners.is_none().then(|| {
             let name = if self.initial_position_close {
                 INITIAL_POSITION_STRATEGY.to_string()
             } else {
-                strategy_from_from_key(&self.event.from_key_text)
+                strategy_from_from_key(&self.event.from_key_text.text())
             };
             (name, self.event.amount_update)
         });
@@ -796,11 +911,11 @@ impl TimelineEvent<'_> {
         }
     }
 
-    fn record_tie_breaker(&self) -> (i64, &str) {
+    fn record_tie_breaker(&self) -> (i64, CompactString) {
         match self {
-            Self::Bucket { batch, .. } => (batch[0].event.event_ts_us, &batch[0].event.record_key),
-            Self::Closing { .. } | Self::Snapshot { .. } => (i64::MIN, ""),
-            Self::Fill { fill, .. } => (fill.event.event_ts_us, &fill.event.record_key),
+            Self::Bucket { batch, .. } => (batch[0].event.event_ts_us, batch[0].event.record_key()),
+            Self::Closing { .. } | Self::Snapshot { .. } => (i64::MIN, CompactString::default()),
+            Self::Fill { fill, .. } => (fill.event.event_ts_us, fill.event.record_key()),
         }
     }
 }
@@ -950,11 +1065,11 @@ impl CachedTimelineSource {
                     (
                         fill.fill_ts_us(),
                         fill.event.event_ts_us,
-                        &fill.event.record_key,
+                        fill.event.record_key(),
                     ) < (
                         fifo_ts_us(reference),
                         reference.event_ts_us,
-                        &reference.record_key,
+                        reference.record_key(),
                     )
                 })
         }) {
@@ -1199,7 +1314,7 @@ fn fill_order(left: &PreparedFill, right: &PreparedFill) -> Ordering {
     left.fill_ts_us()
         .cmp(&right.fill_ts_us())
         .then_with(|| left.event.event_ts_us.cmp(&right.event.event_ts_us))
-        .then_with(|| left.event.record_key.cmp(&right.event.record_key))
+        .then_with(|| left.event.cmp_record_key(&right.event))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -1674,7 +1789,8 @@ impl TimelineSourceState {
             .with_context(|| {
                 format!(
                     "failed to apply source {} record {}",
-                    self.source_id, fill.event.record_key
+                    self.source_id,
+                    fill.event.record_key()
                 )
             })?;
 
@@ -1703,7 +1819,8 @@ impl TimelineSourceState {
                 .with_context(|| {
                     format!(
                         "failed to apply strategy attribution for source {} record {}",
-                        self.source_id, fill.event.record_key
+                        self.source_id,
+                        fill.event.record_key()
                     )
                 })?;
         }
@@ -1810,7 +1927,7 @@ impl VenueState {
     fn new(event: &NavEvent) -> Self {
         Self {
             venue_code: event.venue_code,
-            venue: event.venue.as_str().to_owned(),
+            venue: event.venue().into_owned(),
             fifo: QuantityFifo {
                 inverse: matches!(event.venue_code, 14 | 15),
                 ..Default::default()
@@ -1881,12 +1998,12 @@ impl VenueState {
         liquidity: LiquidityRole,
         fill_ts_us: i64,
     ) -> Result<()> {
-        if self.venue != event.venue.as_str() {
+        if self.venue != event.venue() {
             bail!(
                 "venue code {} changed name from {:?} to {:?}",
                 self.venue_code,
                 self.venue,
-                event.venue
+                event.venue()
             );
         }
         if !quantity.is_finite() || quantity <= 0.0 {
@@ -2189,7 +2306,7 @@ fn prepare_source_events<E: Into<Arc<NavEvent>>>(
         fifo_ts_us(left)
             .cmp(&fifo_ts_us(right))
             .then_with(|| left.event_ts_us.cmp(&right.event_ts_us))
-            .then_with(|| left.record_key.cmp(&right.record_key))
+            .then_with(|| left.cmp_record_key(right))
     });
 
     let order_event_count = u64::try_from(events.len()).context("order event count exceeds u64")?;
@@ -2218,7 +2335,7 @@ fn prepare_source_events<E: Into<Arc<NavEvent>>>(
             .entry((event.symbol.as_str().to_owned(), event.venue_code))
             .or_insert_with(|| FirstFillReference {
                 price: event.price,
-                venue: event.venue.as_str().to_owned(),
+                venue: event.venue().into_owned(),
                 event: event.clone(),
             });
         fill_events.push(PreparedFill {
@@ -2745,7 +2862,7 @@ impl IncrementalSourceHistory {
         self.has_legacy_fills = scan.legacy_fills;
         metadata.attach(&mut self.history);
 
-        new_events.sort_unstable_by(|a, b| a.record_key.cmp(&b.record_key));
+        new_events.sort_unstable_by(|a, b| a.cmp_record_key(b));
         for event in &mut new_events {
             if event.fill_liquidity.is_none()
                 && let Some(role) = roles.get(&event.liquidity_key())
@@ -2795,13 +2912,11 @@ impl IncrementalSourceHistory {
             .events
             .last()
             .zip(new_events.first())
-            .is_some_and(|(last, first)| first.record_key < last.record_key);
+            .is_some_and(|(last, first)| first.cmp_record_key(last).is_lt());
         let index_events = new_events.clone();
         self.history.events.extend(new_events);
         if out_of_order {
-            self.history
-                .events
-                .sort_by(|a, b| a.record_key.cmp(&b.record_key));
+            self.history.events.sort_by(|a, b| a.cmp_record_key(b));
         }
         for event in index_events {
             if event.fill_liquidity.is_none() && event.amount_update > 0.0 {
@@ -2920,7 +3035,8 @@ fn estimate_source_events_with_snapshot_and_liquidity<E: Into<Arc<NavEvent>>>(
             .with_context(|| {
                 format!(
                     "failed to apply source {} record {}",
-                    source.id, fill.event.record_key
+                    source.id,
+                    fill.event.record_key()
                 )
             })?;
         first_fill_ts_us.get_or_insert(fill.fill_ts_us());
@@ -2982,7 +3098,7 @@ fn validated_fill_side(source: &SourceConfig, event: &NavEvent) -> Result<Option
         bail!(
             "source {} record {} has invalid amount_update {}",
             source.id,
-            event.record_key,
+            event.record_key(),
             event.amount_update
         );
     }
@@ -2992,14 +3108,15 @@ fn validated_fill_side(source: &SourceConfig, event: &NavEvent) -> Result<Option
     validate_positive(event.price, "fill price").with_context(|| {
         format!(
             "source {} record {} cannot be applied",
-            source.id, event.record_key
+            source.id,
+            event.record_key()
         )
     })?;
     if event.symbol.trim().is_empty() {
         bail!(
             "source {} record {} has an empty symbol",
             source.id,
-            event.record_key
+            event.record_key()
         );
     }
     match event.side_code {
@@ -3008,7 +3125,7 @@ fn validated_fill_side(source: &SourceConfig, event: &NavEvent) -> Result<Option
         value => bail!(
             "source {} record {} has unsupported side code {}",
             source.id,
-            event.record_key,
+            event.record_key(),
             value
         ),
     }
@@ -3847,7 +3964,7 @@ fn replay_strategy_pnl<'a>(
         x.fill_ts_us()
             .cmp(&y.fill_ts_us())
             .then_with(|| selected[*a].id.cmp(&selected[*b].id))
-            .then_with(|| x.event.record_key.cmp(&y.event.record_key))
+            .then_with(|| x.event.cmp_record_key(&y.event))
     });
     for (index, fill) in fills {
         let is_strategy_fill = fill.allocations()?.any(|(fill_strategy, _)| {
@@ -3863,9 +3980,9 @@ fn replay_strategy_pnl<'a>(
                 execution_source_id: Some(selected[index].id.clone()),
                 row_kind: StrategyPnlRowKind::Fill,
                 ts_us: fill.fill_ts_us(),
-                record_key: Some(fill.event.record_key.as_str().to_owned()),
+                record_key: Some(fill.event.record_key().into()),
                 symbol: Some(fill.event.symbol.as_str().to_owned()),
-                venue: Some(fill.event.venue.as_str().to_owned()),
+                venue: Some(fill.event.venue().into_owned()),
                 totals: total(&runtimes).difference(baseline),
             });
         }
@@ -4797,7 +4914,7 @@ mod tests {
             market_ts_us: ts_us,
             client_order_id: ts_us,
             venue_code,
-            venue: format!("venue-{venue_code}"),
+            venue: crate::model::venue_name(venue_code as u8),
             order_type_code: 1,
             order_type: "LIMIT".to_string(),
             side_code,
@@ -4963,7 +5080,7 @@ mod tests {
         let original = store.refresh(&config).unwrap();
         let frozen = &original["trade01"];
         assert_eq!(frozen.events.len(), 1);
-        assert_eq!(frozen.events[0].record_key, fill.record_key);
+        assert_eq!(frozen.events[0].record_key(), fill.record_key);
         assert_eq!(frozen.events[0].event_ts_us, 100);
         assert_eq!(
             frozen.events[0].fill_liquidity,
@@ -5537,7 +5654,7 @@ mod tests {
         );
         let history = load_source_history(&source).unwrap();
         assert!(history.events.iter().any(|event| {
-            event.symbol.as_str() == "BTCUSDT" && event.venue.as_str() == "BinanceFutures"
+            event.symbol.as_str() == "BTCUSDT" && event.venue() == "BinanceFutures"
         }));
         assert_eq!(
             history.funding_symbols(),
@@ -8203,7 +8320,7 @@ mod tests {
         history
             .events
             .iter()
-            .map(|event| event.record_key.parse::<i64>().unwrap())
+            .map(|event| event.record_key().parse::<i64>().unwrap())
             .collect()
     }
 
@@ -8576,7 +8693,9 @@ mod tests {
         };
         assert_eq!(fill.fill_ts_us(), order.event_ts_us);
         let mut later = fill.clone();
-        Arc::make_mut(&mut later.event).record_key.push('a');
+        let mut key = fill.event.record_key();
+        key.push('a');
+        Arc::make_mut(&mut later.event).set_record_key(key);
         assert_eq!(fill_order(&fill, &later), Ordering::Less);
         Arc::make_mut(&mut later.event).update_ts_us = 42;
         assert_eq!(later.fill_ts_us(), 42);
@@ -8629,7 +8748,9 @@ mod tests {
         let report = cache.rebuild(request, true).unwrap();
         let elapsed = query.elapsed();
         assert_eq!(report.summary.fill_count, 200_000);
-        let digest = Sha256::digest(serde_json::to_vec(report.as_ref()).unwrap());
+        // The reference digest predates real venue names in this fixture.
+        let json = serde_json::to_string(report.as_ref()).unwrap();
+        let digest = Sha256::digest(json.replace("BinanceFutures", "venue-1"));
         assert_eq!(
             format!("{digest:x}"),
             "d0a381ceabfca41184f27fcbbcfa75949a4b168f7e275cd68e93174aeaea6ec0"
