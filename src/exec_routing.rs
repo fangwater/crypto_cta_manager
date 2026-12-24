@@ -57,6 +57,20 @@ pub(crate) fn validate_paced_targets(
     Ok(())
 }
 
+/// Dynamic durations stay inside BatchExec. Leaving Chase transfers position
+/// ownership between execution families and cannot follow every publication.
+pub(crate) fn validate_dynamic_paced(
+    minutes: Option<i32>,
+    base: &crate::order_config::OrderParameters,
+) -> Result<()> {
+    anyhow::ensure!(
+        minutes.is_none()
+            || base.algorithm.family() == crate::order_config::ExecutionFamily::BatchExec,
+        "paced_twap_minutes cannot be applied to a binding that uses a Chase template"
+    );
+    Ok(())
+}
+
 /// RapidX linear and native OKX unified Execs also own their USDT cash market.
 pub(crate) fn markets(source: &SourceConfig) -> Result<Vec<String>> {
     let values = crate::market_rules::source_values(source)?;

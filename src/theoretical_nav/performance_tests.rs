@@ -404,6 +404,7 @@ fn resident_target_index_benchmark() {
                 })
                 .collect(),
             symbol_order_strategy_overrides: BTreeMap::new(),
+            paced_twap_minutes: None,
             updated_at_us: 1,
         };
         let mut account =

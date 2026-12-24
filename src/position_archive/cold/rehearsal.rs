@@ -28,6 +28,7 @@ pub fn prepare(root: &Path) -> Result<serde_json::Value> {
                 TargetPosition::new(n as f64 / 17., 1).map_err(anyhow::Error::msg)?,
             )]),
             symbol_order_strategy_overrides: BTreeMap::new(),
+            paced_twap_minutes: None,
         };
         let msg = PositionUpdateMsg::from_strategy(
             ts,

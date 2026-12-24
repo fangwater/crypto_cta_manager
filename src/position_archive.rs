@@ -1063,6 +1063,7 @@ mod tests {
                 },
             )]),
             symbol_order_strategy_overrides: BTreeMap::new(),
+            paced_twap_minutes: None,
             updated_at_us,
         }
     }

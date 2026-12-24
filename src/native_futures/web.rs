@@ -1090,6 +1090,10 @@ fn validate_strategy(r: &SavePositionStrategyRequest) -> Result<()> {
         r.symbol_order_strategy_overrides.is_empty(),
         "native order-template overrides require a later execution integration"
     );
+    ensure!(
+        r.paced_twap_minutes.is_none(),
+        "native execution does not support paced_twap_minutes"
+    );
     for (market, target) in &r.targets {
         super::validate_market(market)?;
         ensure!(

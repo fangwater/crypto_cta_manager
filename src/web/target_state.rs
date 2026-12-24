@@ -407,10 +407,10 @@ impl Targets {
             let strategy = &entry.strategy;
             // UPDATE cannot resurrect deleted strategies; creation identity also
             // prevents an old queued update from touching a recreated name.
-            let result = tokio::time::timeout(Duration::from_secs(3), sqlx::query("UPDATE cta_position_strategies SET targets=$2, symbol_order_strategy_overrides=$3, updated_at_us=$4 WHERE strategy_name=$1 AND (extract(epoch FROM created_at)*1000000)::bigint=$5 AND updated_at_us <= $4")
+            let result = tokio::time::timeout(Duration::from_secs(3), sqlx::query("UPDATE cta_position_strategies SET targets=$2, symbol_order_strategy_overrides=$3, updated_at_us=$4, paced_twap_minutes=$6 WHERE strategy_name=$1 AND (extract(epoch FROM created_at)*1000000)::bigint=$5 AND updated_at_us <= $4")
                 .bind(&name).bind(serde_json::to_value(&strategy.targets)?)
                 .bind(serde_json::to_value(&strategy.symbol_order_strategy_overrides)?)
-                .bind(strategy.updated_at_us).bind(entry.created_at_us).execute(pool)).await
+                .bind(strategy.updated_at_us).bind(entry.created_at_us).bind(strategy.paced_twap_minutes).execute(pool)).await
                 .map_err(anyhow::Error::from).and_then(|r| r.map_err(anyhow::Error::from));
             if let Err(error) = result {
                 failure.get_or_insert(error);
@@ -520,12 +520,15 @@ pub(super) async fn publish(
         let Some(creator) = session_user else {
             return Ok(forbidden("login required to create a position strategy"));
         };
-        if let Err(message) = strategy_catalog::validate_targets(&request.targets).and_then(|_| {
-            strategy_catalog::validate_symbol_order_strategy_overrides(
-                &request.targets,
-                &request.symbol_order_strategy_overrides,
-            )
-        }) {
+        if let Err(message) = strategy_catalog::validate_targets(&request.targets)
+            .and_then(|_| {
+                strategy_catalog::validate_symbol_order_strategy_overrides(
+                    &request.targets,
+                    &request.symbol_order_strategy_overrides,
+                )
+            })
+            .and_then(|_| strategy_catalog::validate_paced_twap_minutes(request.paced_twap_minutes))
+        {
             return Ok(bad_request(message));
         }
         if let Err(message) = require_experimental_algorithm_token(
@@ -658,6 +661,7 @@ async fn dispatch(
                 order_parameters: &binding.order,
                 symbol_order_parameters: &binding.parameters,
                 targets: &binding.targets,
+                paced_twap_minutes: target.entry.strategy.paced_twap_minutes,
                 projection: account.target_projection.as_ref(),
             });
         }
@@ -830,7 +834,9 @@ impl<'a> Preparation<'a> {
         ) {
             return Err(forbidden(message));
         }
-        if let Err(message) = strategy_catalog::validate_targets(&request.targets) {
+        if let Err(message) = strategy_catalog::validate_targets(&request.targets)
+            .and_then(|_| strategy_catalog::validate_paced_twap_minutes(request.paced_twap_minutes))
+        {
             return Err(bad_request(message));
         }
         if let Err(message) = strategy_catalog::validate_symbol_order_strategy_overrides(
@@ -850,6 +856,7 @@ impl<'a> Preparation<'a> {
             strategy_name: request.strategy_name,
             targets: request.targets,
             symbol_order_strategy_overrides: request.symbol_order_strategy_overrides,
+            paced_twap_minutes: request.paced_twap_minutes,
             updated_at_us,
         };
         let mut bindings = Vec::new();
@@ -1068,6 +1075,7 @@ mod tests {
                     crate::order_config::TargetPosition::new(qty, 0).unwrap(),
                 )]),
                 symbol_order_strategy_overrides: BTreeMap::new(),
+                paced_twap_minutes: None,
                 updated_at_us: ts,
             },
             created_at_us: 7,
@@ -1100,6 +1108,7 @@ mod tests {
                         crate::order_config::TargetPosition::new(qty, 0).unwrap(),
                     )]),
                     symbol_order_strategy_overrides: BTreeMap::new(),
+                    paced_twap_minutes: None,
                 }),
             ),
         )

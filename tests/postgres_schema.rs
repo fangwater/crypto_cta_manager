@@ -1683,3 +1683,37 @@ async fn managed_account_alias_is_durable_without_creating_an_order_source() -> 
     assert_business_data(pool, &snapshot).await?;
     database.remove().await
 }
+
+#[tokio::test]
+#[ignore = "requires an isolated local PostgreSQL 16 test cluster"]
+async fn dynamic_paced_minutes_upgrade_and_roundtrip() -> Result<()> {
+    use crypto_cta_manager::strategy_catalog::{self, SavePositionStrategyRequest};
+    const UPGRADE: &str = include_str!("../scripts/apply_dynamic_paced_twap_schema.sql");
+    let db = TestDatabase::create().await?;
+    postgres::initialize(&db.pool).await?;
+    let mut request: SavePositionStrategyRequest =
+        serde_json::from_value(serde_json::json!({"strategy_name":"dynamic","targets":{}}))?;
+    strategy_catalog::upsert_position_strategy(&db.pool, &request, None, 1).await?;
+    sqlx::raw_sql("ALTER TABLE cta_position_strategies DROP COLUMN paced_twap_minutes")
+        .execute(&db.pool)
+        .await?;
+    for _ in 0..2 {
+        sqlx::raw_sql(UPGRADE).execute(&db.pool).await?;
+    }
+    for (version, minutes) in [(2, None), (3, Some(1)), (4, Some(60)), (5, None)] {
+        request.paced_twap_minutes = minutes;
+        strategy_catalog::upsert_position_strategy(&db.pool, &request, None, version).await?;
+        let stored = strategy_catalog::list_position_strategies(&db.pool).await?;
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].paced_twap_minutes, minutes);
+    }
+    let error = sqlx::query("UPDATE cta_position_strategies SET paced_twap_minutes = 61")
+        .execute(&db.pool)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.as_database_error().and_then(|e| e.constraint()),
+        Some("cta_position_strategies_paced_twap_minutes_check")
+    );
+    db.remove().await
+}

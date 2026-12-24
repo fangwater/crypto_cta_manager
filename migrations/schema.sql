@@ -200,6 +200,8 @@ CREATE TABLE cta_position_strategies (
     created_by_user_id bigint,
     publish_token_hash text,
     open_visibility boolean DEFAULT false NOT NULL,
+    paced_twap_minutes integer,
+    CONSTRAINT cta_position_strategies_paced_twap_minutes_check CHECK (((paced_twap_minutes >= 1) AND (paced_twap_minutes <= 60))),
     CONSTRAINT cta_position_strategies_pkey PRIMARY KEY (strategy_name),
     CONSTRAINT cta_position_strategies_symbol_order_strategy_overrides_check CHECK ((jsonb_typeof(symbol_order_strategy_overrides) = 'object'::text))
 );

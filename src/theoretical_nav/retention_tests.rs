@@ -48,6 +48,7 @@ async fn check_retention_replay(automatic: bool) {
             },
         )]),
         symbol_order_strategy_overrides: BTreeMap::new(),
+        paced_twap_minutes: None,
     };
     // Same-microsecond records, independent bindings/sources, repeated and tiny
     // target changes. Their exact cumulative addition order is significant.
@@ -311,6 +312,7 @@ async fn check_retained_month_curves(automatic: bool) {
             ),
         ]),
         symbol_order_strategy_overrides: BTreeMap::new(),
+        paced_twap_minutes: None,
     };
     let accounts = vec![published_account(&source, "alpha", 2.0)];
     archive

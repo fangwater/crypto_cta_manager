@@ -13,6 +13,7 @@ fn strategy(name: &str, qty: f64, at: i64) -> PositionStrategy {
         strategy_name: name.into(),
         targets: BTreeMap::from([("BTCUSDT".into(), TargetPosition::new(qty, 0).unwrap())]),
         symbol_order_strategy_overrides: BTreeMap::new(),
+        paced_twap_minutes: None,
         updated_at_us: at,
     }
 }

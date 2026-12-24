@@ -199,6 +199,11 @@ def normalize_position_payload(payload: Dict[str, Any], *, strict: bool = False)
         result["symbol_order_strategy_overrides"] = distinct_object(
             (normalize_symbol(symbol), value) for symbol, value in overrides.items()
         )
+    minutes = payload.get("paced_twap_minutes")
+    if minutes is not None:
+        if type(minutes) is not int or not 1 <= minutes <= 60:
+            raise ValueError("paced_twap_minutes must be an integer from 1 to 60")
+        result["paced_twap_minutes"] = minutes
     return result
 
 
@@ -210,7 +215,8 @@ def normalize_batch_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     strategies = []
     for item in items:
         if (not isinstance(item, dict)
-                or set(item) - {"strategy_name", "targets", "symbol_order_strategy_overrides"}
+                or set(item) - {"strategy_name", "targets", "symbol_order_strategy_overrides",
+                                "paced_twap_minutes"}
                 or not isinstance(item.get("strategy_name"), str)
                 or not isinstance(item.get("targets"), dict)):
             raise ValueError("each strategy requires strategy_name and an explicit targets object")
@@ -304,6 +310,11 @@ Manager writes Redis on a reconnecting long connection, confirms the value is
 readable, then notifies exec-pre-trade; the 30s Redis poll remains the fallback
 if notify is lost.
 The optional publish command only republishes one existing binding.
+
+Add "paced_twap_minutes": 1..60 beside targets to run every futures target of
+this push as Paced TWAP over that many minutes. Unfinished quantity restarts
+over the new duration when it changes. Send it on every push that needs it:
+omitting it returns to the bound order templates. Cash targets keep them.
 
 put-positions sends one {"strategies":[{"strategy_name":"A","targets":{"BTCUSDT":1}}, ...]}
 request for existing strategies. Use a shared token or MANAGER_PUBLISH_TOKENS

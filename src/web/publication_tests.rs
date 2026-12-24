@@ -17,6 +17,7 @@ async fn publish(state: WebState, user: AuthUser, name: &str, qty: f64) -> Respo
                 crate::order_config::TargetPosition::new(qty, 0).unwrap(),
             )]),
             symbol_order_strategy_overrides: BTreeMap::new(),
+            paced_twap_minutes: None,
         }),
     )
     .await

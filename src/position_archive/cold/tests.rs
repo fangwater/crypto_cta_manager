@@ -29,6 +29,7 @@ pub(super) fn records(
                 TargetPosition::new(i as f64 + 0.25, 1).unwrap(),
             )]),
             symbol_order_strategy_overrides: BTreeMap::new(),
+            paced_twap_minutes: None,
         };
         let mut m = PositionUpdateMsg::from_strategy(
             ts,

@@ -257,6 +257,8 @@ export interface PositionStrategy {
   strategy_name: string
   targets: Record<string, TargetPosition>
   symbol_order_strategy_overrides: Record<string, string>
+  /** Publication-scoped Paced TWAP duration; absent follows the order templates. */
+  paced_twap_minutes?: number | null
   updated_at_us: number
 }
 

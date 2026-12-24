@@ -186,6 +186,7 @@ fn compact_positions_and_pages_survive_rollover_and_retirement() {
         target: ArchivedTarget {
             strategy_name: String::new(),
             template_symbol: None,
+            paced_minutes: None,
             cleared: false,
         },
         binding_name: String::new(),
@@ -226,6 +227,7 @@ fn widen_after_retirement_and_keep_full_sequence_and_signal() {
         target: ArchivedTarget {
             strategy_name: "alpha".into(),
             template_symbol: None,
+            paced_minutes: None,
             cleared: false,
         },
         binding_name: String::new(),

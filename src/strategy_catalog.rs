@@ -20,6 +20,10 @@ pub struct PositionStrategy {
     pub targets: BTreeMap<String, TargetPosition>,
     #[serde(default)]
     pub symbol_order_strategy_overrides: BTreeMap<String, String>,
+    /// Publication-scoped duration: futures targets run Paced TWAP over this
+    /// many minutes. None follows the bound order templates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paced_twap_minutes: Option<i32>,
     pub updated_at_us: i64,
 }
 
@@ -77,6 +81,8 @@ pub struct SavePositionStrategyRequest {
     pub targets: BTreeMap<String, TargetPosition>,
     #[serde(default)]
     pub symbol_order_strategy_overrides: BTreeMap<String, String>,
+    #[serde(default)]
+    pub paced_twap_minutes: Option<i32>,
 }
 
 impl SavePositionStrategyRequest {
@@ -231,6 +237,17 @@ pub fn validate_symbol_order_strategy_overrides(
     Ok(())
 }
 
+pub const MAX_DYNAMIC_PACED_TWAP_MINUTES: i32 = 60;
+
+pub fn validate_paced_twap_minutes(minutes: Option<i32>) -> Result<(), String> {
+    if minutes.is_some_and(|m| !(1..=MAX_DYNAMIC_PACED_TWAP_MINUTES).contains(&m)) {
+        return Err(format!(
+            "paced_twap_minutes must be an integer from 1 to {MAX_DYNAMIC_PACED_TWAP_MINUTES}"
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_nonnegative_multiplier(value: f64, field: &str) -> Result<(), String> {
     if !value.is_finite() || value < 0.0 {
         return Err(format!("{field} must be finite and non-negative"));
@@ -292,6 +309,7 @@ impl PositionStrategy {
     pub fn validate(&self) -> Result<(), String> {
         validate_strategy_name(&self.strategy_name)?;
         validate_targets(&self.targets)?;
+        validate_paced_twap_minutes(self.paced_twap_minutes)?;
         validate_symbol_order_strategy_overrides(
             &self.targets,
             &self.symbol_order_strategy_overrides,
@@ -425,7 +443,7 @@ pub(crate) async fn list_bindings_for_position(
 pub async fn list_position_strategies(pool: &PgPool) -> Result<Vec<PositionStrategy>> {
     let rows = sqlx::query(
         r#"
-        SELECT strategy_name, targets, symbol_order_strategy_overrides, updated_at_us
+        SELECT strategy_name, targets, symbol_order_strategy_overrides, paced_twap_minutes, updated_at_us
         FROM cta_position_strategies
         ORDER BY strategy_name
         "#,
@@ -895,6 +913,8 @@ pub async fn upsert_position_strategy(
 ) -> Result<PositionStrategy> {
     validate_strategy_name(&request.strategy_name).map_err(|error| anyhow::anyhow!(error))?;
     validate_targets(&request.targets).map_err(|error| anyhow::anyhow!(error))?;
+    validate_paced_twap_minutes(request.paced_twap_minutes)
+        .map_err(|error| anyhow::anyhow!(error))?;
     validate_symbol_order_strategy_overrides(
         &request.targets,
         &request.symbol_order_strategy_overrides,
@@ -929,12 +949,14 @@ pub(crate) async fn store_position_strategy(
     sqlx::query(
         r#"
         INSERT INTO cta_position_strategies (
-            strategy_name, targets, symbol_order_strategy_overrides, created_by_user_id, updated_at_us
+            strategy_name, targets, symbol_order_strategy_overrides, created_by_user_id, updated_at_us,
+            paced_twap_minutes
         )
-        VALUES ($1, $2, $3, $4, $5)
+        VALUES ($1, $2, $3, $4, $5, $6)
         ON CONFLICT (strategy_name) DO UPDATE SET
             targets = EXCLUDED.targets,
             symbol_order_strategy_overrides = EXCLUDED.symbol_order_strategy_overrides,
+            paced_twap_minutes = EXCLUDED.paced_twap_minutes,
             updated_at_us = EXCLUDED.updated_at_us
         "#,
     )
@@ -943,6 +965,7 @@ pub(crate) async fn store_position_strategy(
     .bind(symbol_order_strategy_overrides)
     .bind(created_by_user_id)
     .bind(updated_at_us)
+    .bind(request.paced_twap_minutes)
     .execute(pool)
     .await
     .with_context(|| format!("failed to save position strategy {}", request.strategy_name))?;
@@ -950,6 +973,7 @@ pub(crate) async fn store_position_strategy(
         strategy_name: request.strategy_name.clone(),
         targets: request.targets.clone(),
         symbol_order_strategy_overrides: request.symbol_order_strategy_overrides.clone(),
+        paced_twap_minutes: request.paced_twap_minutes,
         updated_at_us,
     })
 }
@@ -962,10 +986,10 @@ pub(crate) async fn create_position_strategy(
     created_by_user_id: i64,
     updated_at_us: i64,
 ) -> Result<()> {
-    sqlx::query("INSERT INTO cta_position_strategies(strategy_name,targets,symbol_order_strategy_overrides,created_by_user_id,updated_at_us) VALUES ($1,$2,$3,$4,$5) ON CONFLICT(strategy_name) DO NOTHING")
+    sqlx::query("INSERT INTO cta_position_strategies(strategy_name,targets,symbol_order_strategy_overrides,created_by_user_id,updated_at_us,paced_twap_minutes) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT(strategy_name) DO NOTHING")
         .bind(&request.strategy_name).bind(serde_json::to_value(&request.targets)?)
         .bind(serde_json::to_value(&request.symbol_order_strategy_overrides)?)
-        .bind(created_by_user_id).bind(updated_at_us).execute(pool).await?;
+        .bind(created_by_user_id).bind(updated_at_us).bind(request.paced_twap_minutes).execute(pool).await?;
     Ok(())
 }
 
@@ -1353,6 +1377,7 @@ pub async fn load_binding_parts(
             p.strategy_name AS position_name,
             p.targets,
             p.symbol_order_strategy_overrides,
+            p.paced_twap_minutes,
             p.updated_at_us AS position_updated_at_us,
             o.strategy_name AS order_name,
             o.algorithm,
@@ -1392,6 +1417,7 @@ pub async fn load_binding_parts(
         symbol_order_strategy_overrides: serde_json::from_value(
             row.try_get("symbol_order_strategy_overrides")?,
         )?,
+        paced_twap_minutes: row.try_get("paced_twap_minutes")?,
         updated_at_us: row.try_get("position_updated_at_us")?,
     };
     let symbol_order_parameters =
@@ -1471,6 +1497,7 @@ fn decode_position_row(row: sqlx::postgres::PgRow) -> Result<PositionStrategy> {
         symbol_order_strategy_overrides: serde_json::from_value(
             row.try_get("symbol_order_strategy_overrides")?,
         )?,
+        paced_twap_minutes: row.try_get("paced_twap_minutes")?,
         updated_at_us: row.try_get("updated_at_us")?,
     })
 }

@@ -33,6 +33,7 @@ el01 的 27 个交易账户使用 [专用配置片段](../deploy/crypto_cta_mana
 
 | 当前下单模板 | 取值 |
 | --- | --- |
+| 推送附带 `paced_twap_minutes` | 合约目标使用该信号归档的分钟数，优先于下面各项 |
 | Paced TWAP | 只读模板实际的正整数 `twap_minutes`，忽略名字中的时长和手工映射 |
 | 其他模板 | 优先读取 `strategy_twap_minutes` 中精确的模板名，`rbf` 默认 5 分钟 |
 | 未显式指定的其他模板 | 解析独立时长片段，如 `1h_attemp4_h45_o2` 得到 60，`44min_attemp4_h45_o2` 得到 44，`algo_12m` 得到 12 |

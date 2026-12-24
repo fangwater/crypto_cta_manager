@@ -17,6 +17,7 @@ fn strategy(qty: f64, updated_at_us: i64) -> PositionStrategy {
             ("ETHUSDT".into(), TargetPosition::new(-2.5, 0).unwrap()),
         ]),
         symbol_order_strategy_overrides: BTreeMap::from([("BTCUSDT".into(), "maker".into())]),
+        paced_twap_minutes: None,
         updated_at_us,
     }
 }

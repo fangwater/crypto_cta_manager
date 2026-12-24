@@ -176,13 +176,21 @@ impl NavPlan {
             .get(&market.0)?
             .get(binding)
             .filter(|w| w.position == target.strategy_name)?;
-        Some(
+        Some(target.paced_minutes.unwrap_or_else(|| {
             window
                 .overrides
                 .get(target.template_symbol.as_ref().unwrap_or(&market.1))
                 .copied()
-                .unwrap_or(window.minutes),
-        )
+                .unwrap_or(window.minutes)
+        }))
+    }
+
+    /// Longest schedule any delta of this market can have.
+    pub(super) fn overlap_bound(&self, source: &str, paced: u32) -> ExecutionModel {
+        match self.models[source] {
+            ExecutionModel::StrategyTwap(n) => ExecutionModel::StrategyTwap(n.max(paced)),
+            model => model,
+        }
     }
 
     pub(super) fn model(&self, terms: &DeltaTerms) -> Result<ExecutionModel> {
@@ -316,6 +324,7 @@ mod tests {
             target: ArchivedTarget {
                 strategy_name: "current".into(),
                 template_symbol: Some("BTCUSDT".into()),
+                paced_minutes: None,
                 cleared: false,
             },
             fee_bits: None,
@@ -327,6 +336,18 @@ mod tests {
         );
         terms.target.template_symbol = None;
         assert_eq!(plan.model(&terms).unwrap(), ExecutionModel::StrategyTwap(5));
+        // A frozen publication duration wins over the current template, and
+        // widens the overlap search without touching other markets.
+        terms.target.paced_minutes = Some(37);
+        assert_eq!(
+            plan.model(&terms).unwrap(),
+            ExecutionModel::StrategyTwap(37)
+        );
+        assert_eq!(
+            plan.overlap_bound("selected", 97),
+            ExecutionModel::StrategyTwap(97)
+        );
+        assert_eq!(plan.overlap_bound("other", 97), ExecutionModel::Twap5m);
         terms.target.strategy_name = "former".into();
         assert!(plan.model(&terms).unwrap_err().is::<WindowError>());
     }
@@ -401,6 +422,7 @@ mod tests {
                 } else {
                     BTreeMap::new()
                 },
+                paced_twap_minutes: None,
             };
             let mut account = published_account(&source, name, 2.);
             account.theoretical_fee_rate = Some(0.001);
@@ -617,6 +639,7 @@ mod tests {
                     },
                 )]),
                 symbol_order_strategy_overrides: Default::default(),
+                paced_twap_minutes: None,
                 updated_at_us: at(i),
             };
             let mut account = published_account(&id, "a", if qty == 0. { 0. } else { 1. });

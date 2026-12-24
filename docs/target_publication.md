@@ -192,3 +192,27 @@ previous dependency on the first complete NAV build. Fee-setting saves queue a
 coalesced background analysis refresh; they do not wait for reconstruction while
 holding the publication configuration barrier. Corrected snapshot/allocation
 fingerprints are still validated by the same full build before any NAV is served.
+
+## 动态 Paced TWAP 时长
+
+单条和批量推送的每个策略都可附带 `paced_twap_minutes`，取 1 至 60 的整数。
+
+```json
+{"strategy_name": "CTA_A", "targets": {"BTCUSDT": 0.5}, "paced_twap_minutes": 15}
+```
+
+- 带上字段时，该策略所有启用绑定的合约目标都用 Paced TWAP 按该时长执行，优先于账户绑定模板和币种覆盖模板。
+  其余下单参数沿用模板，`signal=±1` 的立即 Taker 语义不变。现货没有穿价 CDF，仍按原模板执行。
+- 不带字段（或为 `null`）时恢复模板算法。字段属于当次推送，不沿用上一次的值。
+- 时长变化或从其他算法切入时，数量未变但尚未完成的币也从 Exec 收到本次推送起，按新时长重新排期。
+  时长和目标都未变的重复推送不重置计时。频繁更换时长会不断推迟完成时刻。
+- 绑定使用 Chase 模板时拒绝推送，因为 Chase 与 BatchExec 之间切换需要移交仓位归属。
+- 份数归零的清仓使用绑定模板。重新发布和改份数沿用策略当前的时长。
+- 时长随目标写入归档。分策略理论净值按归档时长回算，后续修改不影响历史信号。每次目标变化仍独立安排窗口，
+  理论曲线不模拟“剩余量重新排期”。
+
+Exec 所在主机必须运行对应合约市场的 `paced_cdf_pbs`。缺少该订阅时，Exec 会暂缓整条策略的配置和新目标，
+此时 Redis 发布仍会成功，日志出现 `BatchExec config deferred`。
+
+上线顺序：先发布支持重新计时的 Exec，再对 Manager 数据库执行 `scripts/apply_dynamic_paced_twap_schema.sql`，
+最后发布 Manager 及同版本的归档工具。CN Manager 共用目录表，升级其二进制前也要执行该脚本；国内执行端不支持此字段，会拒绝。

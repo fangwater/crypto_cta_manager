@@ -3483,6 +3483,8 @@ struct BatchPosition {
     targets: BTreeMap<String, crate::order_config::TargetPosition>,
     #[serde(default, deserialize_with = "publication::distinct_map")]
     symbol_order_strategy_overrides: BTreeMap<String, String>,
+    #[serde(default)]
+    paced_twap_minutes: Option<i32>,
 }
 
 async fn save_position_batch(
@@ -3502,6 +3504,7 @@ async fn save_position_batch(
             strategy_name: item.strategy_name,
             targets: item.targets,
             symbol_order_strategy_overrides: item.symbol_order_strategy_overrides,
+            paced_twap_minutes: item.paced_twap_minutes,
         })
         .collect();
     run_position_publish(
@@ -4948,6 +4951,14 @@ async fn save_account_binding(
         .find(|position| position.strategy_name == request.position_strategy_name)
     {
         if let Some(order) = selected_order {
+            if request.shares > 0.0
+                && let Err(error) = crate::exec_routing::validate_dynamic_paced(
+                    position.paced_twap_minutes,
+                    &order.order_parameters,
+                )
+            {
+                return Ok(bad_request(error.to_string()));
+            }
             let overrides = position
                 .symbol_order_strategy_overrides
                 .iter()
@@ -5218,6 +5229,7 @@ async fn preview_account_binding_targets(
             "proxy_enabled": source.target_proxy.is_some(), "projection": projection,
             "targets": runtime_targets,
             "symbol_order_strategy_overrides": template_overrides,
+            "paced_twap_minutes": position.paced_twap_minutes,
         })),
     )
         .into_response())
@@ -5410,31 +5422,37 @@ async fn publish_binding_with_projection(
                 message: error.to_string(),
             })?;
     }
-    let published = state
-        .redis_runtime
-        .publish_strategy(
-            source,
-            binding_name,
-            &order.order_parameters,
-            &symbol_order_parameters,
-            &targets,
-        )
-        .await
-        .map_err(|error| {
-            let message = error.to_string();
-            let status = if message.contains("reserved")
-                || message.contains("removal already requested")
-                || message.contains("already claimed")
-                || message.contains("still present")
-                || message.contains("must be")
-                || message.contains("invalid")
-            {
-                StatusCode::BAD_REQUEST
-            } else {
-                StatusCode::BAD_GATEWAY
-            };
-            PublishFailure { status, message }
-        })?;
+    let write = crate::redis_runtime::StrategyWrite {
+        source,
+        strategy_name: binding_name,
+        order_parameters: &order.order_parameters,
+        symbol_order_parameters: &symbol_order_parameters,
+        targets: &targets,
+        projection: None,
+        // A stop closes with the bound template instead of a long schedule.
+        paced_twap_minutes: position.paced_twap_minutes.filter(|_| shares > 0.0),
+    };
+    let published = async {
+        let plan = state.redis_runtime.prepare_publication(vec![write])?;
+        let mut views = state.redis_runtime.publish_prepared(plan).await?;
+        views.pop().context("missing Exec write confirmation")
+    }
+    .await
+    .map_err(|error| {
+        let message = error.to_string();
+        let status = if message.contains("reserved")
+            || message.contains("removal already requested")
+            || message.contains("already claimed")
+            || message.contains("still present")
+            || message.contains("must be")
+            || message.contains("invalid")
+        {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        PublishFailure { status, message }
+    })?;
     if let Some(updated_at_us) = published.updated_at_us {
         state
             .reload_notify
@@ -6598,6 +6616,7 @@ mod tests {
                 "BTCUSDT".to_string(),
                 "pov_order".to_string(),
             )]),
+            paced_twap_minutes: None,
         };
         let mut pov_parameters = crate::order_config::OrderParameters::default();
         pov_parameters.algorithm = crate::order_config::ExecutionAlgorithm::Pov;
@@ -6614,6 +6633,7 @@ mod tests {
             strategy_name: request.strategy_name.clone(),
             targets: request.targets.clone(),
             symbol_order_strategy_overrides: request.symbol_order_strategy_overrides.clone(),
+            paced_twap_minutes: None,
             updated_at_us: 1,
         };
         assert!(!changed_override_uses_experimental_algorithm(

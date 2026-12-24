@@ -207,6 +207,8 @@ fn strategy_pb(dict: &mut Strings, strategy: &PositionStrategy) -> pb::Strategy 
         updated_at_us: strategy.updated_at_us,
         targets: dict.targets(&strategy.targets),
         overrides: dict.pairs(&strategy.symbol_order_strategy_overrides),
+        // Validated as 1..=60 before admission and again on every decode.
+        paced_twap_minutes: strategy.paced_twap_minutes.unwrap_or(0) as u32,
     }
 }
 /// `projection_values = false` keeps only the durable mapping of a projection
@@ -483,6 +485,9 @@ pub fn decode_with(
         updated_at_us: strategy.updated_at_us,
         targets: targets(dict, strategy.targets)?,
         symbol_order_strategy_overrides: pairs(dict, strategy.overrides)?,
+        paced_twap_minutes: (strategy.paced_twap_minutes != 0)
+            .then(|| i32::try_from(strategy.paced_twap_minutes))
+            .transpose()?,
     };
     strategy.validate().map_err(anyhow::Error::msg)?;
     let accounts = if r.account_set.is_empty() {

@@ -38,6 +38,7 @@ fn strategy(ts: i64, qty: f64) -> PositionStrategy {
             },
         )]),
         symbol_order_strategy_overrides: BTreeMap::new(),
+        paced_twap_minutes: None,
     }
 }
 #[test]

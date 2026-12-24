@@ -69,6 +69,18 @@ class ManagerPublishClientTests(unittest.TestCase):
         self.assertEqual(body[1]["targets"]["ETHUSDT"], {"qty": "clear", "signal": -1})
         self.assertEqual(body[1]["symbol_order_strategy_overrides"], {"ETHUSDT": "paced"})
 
+    def test_dynamic_paced_minutes_are_optional_and_bounded(self) -> None:
+        item = {"strategy_name": "a", "targets": {"BTCUSDT": 1}}
+        self.assertNotIn("paced_twap_minutes", CLIENT.normalize_position_payload(item))
+        for minutes in [1, 37, 60]:
+            row = dict(item, paced_twap_minutes=minutes)
+            self.assertEqual(CLIENT.normalize_position_payload(row)["paced_twap_minutes"], minutes)
+            batch = CLIENT.normalize_batch_payload({"strategies": [row]})
+            self.assertEqual(batch["strategies"][0]["paced_twap_minutes"], minutes)
+        for minutes in [0, 61, 5.0, "5", True]:
+            with self.assertRaises(ValueError):
+                CLIENT.normalize_position_payload(dict(item, paced_twap_minutes=minutes))
+
     def test_preserves_explicit_clear(self) -> None:
         for target in ["clear", {"qty": "clear", "signal": -1}]:
             output = CLIENT.normalize_position_payload({"strategy_name": "CTA_A", "targets": {"BTCUSDT": target}})

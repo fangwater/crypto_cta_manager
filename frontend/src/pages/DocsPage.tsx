@@ -346,7 +346,8 @@ function buildChapters(gateway: string, native: boolean): Chapter[] {
   },
   "symbol_order_strategy_overrides": {
     "BTCUSDT": "fast_order"
-  }
+  },
+  "paced_twap_minutes": 15
 }`}</CodeBlock>
         <FieldRows
           rows={[
@@ -359,6 +360,11 @@ function buildChapters(gateway: string, native: boolean): Chapter[] {
             {
               field: 'signal',
               detail: '可省略，默认 0。只允许 -2/-1/0/1/2。±1 表示该品种本轮全部用 taker',
+            },
+            {
+              field: 'paced_twap_minutes',
+              detail:
+                '可省略，1–60 的整数。带上后，本次推送的合约目标全部改用 Paced TWAP 按该分钟数执行，优先于账户模板和 symbol 覆盖；现货仍按模板。每次推送都可更换，时长变化时未完成的量从本次推送起重新排期；不带则恢复模板算法',
             },
           ]}
         />

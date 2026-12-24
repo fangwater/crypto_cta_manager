@@ -145,6 +145,27 @@ export function PositionStrategyPage() {
                     setSelectedPosition({ ...selectedPosition, symbol_order_strategy_overrides })
                   }
                 />
+                <Label>
+                  动态 Paced TWAP 分钟数
+                  <Input
+                    type="number"
+                    min={1}
+                    max={60}
+                    step={1}
+                    placeholder="留空：按下单模板"
+                    value={selectedPosition.paced_twap_minutes ?? ''}
+                    onChange={(event) =>
+                      setSelectedPosition({
+                        ...selectedPosition,
+                        paced_twap_minutes:
+                          event.target.value === '' ? undefined : Number(event.target.value),
+                      })
+                    }
+                  />
+                </Label>
+                <FieldHint>
+                  填写后，本次推送的合约目标全部用 Paced TWAP 按该时长执行；时长变化时，未完成的量从推送时刻起重新排期。
+                </FieldHint>
                 {requiresExperimentalToken && (
                   <Label>
                     实验算法 Token

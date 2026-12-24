@@ -103,6 +103,7 @@ async fn check_json_migration(progressive: bool) {
                     ),
                 ]),
                 symbol_order_strategy_overrides: BTreeMap::new(),
+                paced_twap_minutes: None,
             };
             if i == 6 {
                 strategy.targets.get_mut("BTCUSDT").unwrap().clear = true;

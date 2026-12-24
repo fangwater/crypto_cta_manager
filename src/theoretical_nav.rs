@@ -212,6 +212,8 @@ struct MarketDeltaIndex {
     clears: VecDeque<usize>,
     retired_clear: Option<f64>,
     base_quantity: f64,
+    // Longest archived per-publication duration, bounding schedule overlap.
+    longest_paced: u32,
     positions: VecDeque<u32>,
     cumulative_quantity: VecDeque<f64>,
     retired_count: usize,
@@ -247,6 +249,8 @@ struct TargetQueryRevision {
 struct ArchivedTarget {
     strategy_name: String,
     template_symbol: Option<String>,
+    // Duration frozen with the publication; None follows the current template.
+    paced_minutes: Option<u32>,
     cleared: bool,
 }
 
@@ -610,6 +614,7 @@ impl TheoreticalTargetCache {
                             index.base_target = Some(ArchivedTarget {
                                 strategy_name: latest.position_strategy_name.clone(),
                                 template_symbol: None,
+                                paced_minutes: None,
                                 cleared: false,
                             });
                         }
@@ -847,7 +852,7 @@ impl TheoreticalTargetCache {
                                     // Completion is not monotone when adjacent
                                     // signals use different durations. Partition
                                     // on a conservative bound, then check each.
-                                    plan.models[&market.0]
+                                    plan.overlap_bound(&market.0, index.longest_paced)
                                         .execution_ts_us(values[offset(*position,base)].received_at_us)
                                         < start
                                 })
@@ -1043,10 +1048,18 @@ fn ingest_target(
                 } else {
                     None
                 };
+                // Cash markets kept their template, so only futures were paced.
+                let paced_minutes = message
+                    .strategy
+                    .paced_twap_minutes
+                    .filter(|_| separate && !venue.ends_with("-margin"))
+                    .map(u32::try_from)
+                    .transpose()?;
                 let terms = DeltaTerms {
                     target: ArchivedTarget {
                         strategy_name: next.position_strategy_name.clone(),
                         template_symbol,
+                        paced_minutes,
                         cleared: separate && !next.targets.contains_key(&symbol),
                     },
                     market: (
@@ -1079,6 +1092,7 @@ fn ingest_target(
                     Some(index) => index,
                     None => state.markets.entry(terms.market.clone()).or_default(),
                 };
+                index.longest_paced = index.longest_paced.max(paced_minutes.unwrap_or(0));
                 if terms.target.cleared {
                     index
                         .clears
@@ -2631,6 +2645,7 @@ mod tests {
             )
             .unwrap(),
             symbol_order_strategy_overrides: BTreeMap::new(),
+            paced_twap_minutes: None,
             updated_at_us: 1,
         };
         let original = crate::position_archive::published_account(&original_id, "shared", 3.0);
@@ -2705,6 +2720,7 @@ mod tests {
                 },
             )]),
             symbol_order_strategy_overrides: BTreeMap::new(),
+            paced_twap_minutes: None,
             updated_at_us: 1,
         };
         let mut account = crate::position_archive::published_account(id, "binding", 1.0);
@@ -2790,6 +2806,7 @@ mod tests {
                 })
                 .collect(),
             symbol_order_strategy_overrides: BTreeMap::new(),
+            paced_twap_minutes: None,
             updated_at_us: 1,
         };
         let mut account = crate::position_archive::published_account(&source, "mixed", 1.0);
@@ -2901,6 +2918,7 @@ mod tests {
                 },
             )]),
             symbol_order_strategy_overrides: BTreeMap::new(),
+            paced_twap_minutes: None,
             updated_at_us: 1,
         };
         let a = crate::position_archive::published_account(&first_source, "alpha", 2.0);
@@ -3053,6 +3071,7 @@ mod tests {
                 },
             )]),
             symbol_order_strategy_overrides: BTreeMap::new(),
+            paced_twap_minutes: None,
             updated_at_us: 1,
         };
         let end = now_us();
@@ -3314,6 +3333,7 @@ mod tests {
                 },
             )]),
             symbol_order_strategy_overrides: BTreeMap::new(),
+            paced_twap_minutes: None,
             updated_at_us: start,
         };
         let accounts = vec![crate::position_archive::published_account(
@@ -3883,6 +3903,7 @@ mod tests {
                 },
             )]),
             symbol_order_strategy_overrides: BTreeMap::new(),
+            paced_twap_minutes: None,
             updated_at_us: start,
         };
         archive
@@ -4775,6 +4796,7 @@ mod tests {
             strategy_name: "alpha".into(),
             targets: BTreeMap::new(),
             symbol_order_strategy_overrides: BTreeMap::new(),
+            paced_twap_minutes: None,
             updated_at_us: 1,
         };
         let base = now_us().div_euclid(MINUTE_US) * MINUTE_US - crate::kline::DAY_US;

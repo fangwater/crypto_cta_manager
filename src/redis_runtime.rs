@@ -270,6 +270,7 @@ impl RedisRuntime {
             symbol_order_parameters,
             targets,
             projection: None,
+            paced_twap_minutes: None,
         }])?;
         self.publish_prepared(publication)
             .await?

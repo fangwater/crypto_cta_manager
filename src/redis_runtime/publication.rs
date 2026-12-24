@@ -10,6 +10,17 @@ pub(crate) struct StrategyWrite<'a> {
     pub symbol_order_parameters: &'a BTreeMap<String, OrderParameters>,
     pub targets: &'a BTreeMap<String, TargetPosition>,
     pub projection: Option<&'a crate::target_proxy::TargetProjection>,
+    /// Publication-scoped duration. Futures markets run Paced TWAP over it;
+    /// cash markets have no contract CDF and keep their bound templates.
+    pub paced_twap_minutes: Option<i32>,
+}
+
+fn paced_over(parameters: &OrderParameters, minutes: i32) -> OrderParameters {
+    OrderParameters {
+        algorithm: ExecutionAlgorithm::PacedTwap,
+        twap_minutes: minutes,
+        ..parameters.clone()
+    }
 }
 
 impl StrategyWrite<'_> {
@@ -25,6 +36,9 @@ impl StrategyWrite<'_> {
         crate::order_config::validate_runtime_strategy_name(strategy_name)
             .map_err(anyhow::Error::msg)?;
         order_parameters.validate().map_err(anyhow::Error::msg)?;
+        crate::strategy_catalog::validate_paced_twap_minutes(self.paced_twap_minutes)
+            .map_err(anyhow::Error::msg)?;
+        crate::exec_routing::validate_dynamic_paced(self.paced_twap_minutes, order_parameters)?;
         crate::exec_routing::validate_grid_account(
             source,
             order_parameters,
@@ -71,6 +85,9 @@ impl StrategyWrite<'_> {
 
     fn encode(&self, venue: &str, updated_at_us: i64) -> Result<String> {
         let family = self.order_parameters.algorithm.family();
+        let minutes = self
+            .paced_twap_minutes
+            .filter(|_| !venue.ends_with("-margin"));
         let belongs = |symbol: &str| {
             crate::exec_routing::symbol_market(&self.source.venue, symbol)
                 .is_ok_and(|market| market == venue)
@@ -85,18 +102,24 @@ impl StrategyWrite<'_> {
             .symbol_order_parameters
             .iter()
             .filter(|(symbol, _)| belongs(symbol))
-            .map(|(symbol, p)| (symbol.clone(), p))
+            .map(|(symbol, p)| {
+                let selected = minutes.map_or_else(|| p.clone(), |m| paced_over(p, m));
+                (symbol.clone(), selected)
+            })
             .collect::<BTreeMap<_, _>>();
         // The cash namespace must also get an empty replacement to retire old targets.
-        let cash_base;
-        let order_parameters = if venue.ends_with("-margin")
+        let market_base;
+        let order_parameters = if let Some(minutes) = minutes {
+            market_base = paced_over(self.order_parameters, minutes);
+            &market_base
+        } else if venue.ends_with("-margin")
             && self.order_parameters.algorithm == ExecutionAlgorithm::PacedTwap
         {
-            cash_base = OrderParameters {
+            market_base = OrderParameters {
                 algorithm: ExecutionAlgorithm::Batch,
                 ..self.order_parameters.clone()
             };
-            &cash_base
+            &market_base
         } else {
             self.order_parameters
         };
@@ -297,7 +320,10 @@ impl<'a> Publication<'a> {
             .map(|task| OrderStrategyView {
                 source_id: task.source.id.clone(),
                 strategy_name: task.strategy_name.to_owned(),
-                order_parameters: task.order_parameters.clone(),
+                order_parameters: task.paced_twap_minutes.map_or_else(
+                    || task.order_parameters.clone(),
+                    |minutes| paced_over(task.order_parameters, minutes),
+                ),
                 symbol_overrides: BTreeMap::new(),
                 updated_at_us: Some(updated_at_us),
                 target_count: task.targets.len(),
@@ -483,6 +509,59 @@ impl RedisRuntime {
 mod tests {
     use super::*;
 
+    #[test]
+    fn dynamic_minutes_pace_futures_and_leave_cash_on_its_template() {
+        let config: crate::config::AppConfig =
+            toml::from_str(include_str!("../../config/cta-manager.example.toml")).unwrap();
+        let mut source = config.sources[0].clone();
+        source.venue = "okex-futures".into();
+        source.env_path = None;
+        let base = OrderParameters {
+            algorithm: ExecutionAlgorithm::Grid,
+            ..Default::default()
+        };
+        let overrides = BTreeMap::from([
+            ("BTCUSDT".to_string(), OrderParameters::default()),
+            ("ETH".to_string(), OrderParameters::default()),
+        ]);
+        let targets = ["BTC", "ETH", "BTCUSDT", "ETHUSDT"]
+            .map(|symbol| (symbol.to_string(), TargetPosition::new(1., -1).unwrap()))
+            .into();
+        let mut write = StrategyWrite {
+            source: &source,
+            strategy_name: "dynamic",
+            order_parameters: &base,
+            symbol_order_parameters: &overrides,
+            targets: &targets,
+            projection: None,
+            paced_twap_minutes: Some(37),
+        };
+        let encode = |write: &StrategyWrite<'_>, venue| -> serde_json::Value {
+            serde_json::from_str(&write.encode(venue, 7).unwrap()).unwrap()
+        };
+        let futures = encode(&write, "okex-futures");
+        assert_eq!(futures["algorithm"], "paced_twap");
+        assert_eq!(futures["twap_minutes"], 37);
+        assert!(futures["symbol_overrides"]["BTCUSDT"]["algorithm"].is_null());
+        assert_eq!(futures["targets"]["BTCUSDT"]["signal"], -1);
+        let cash = encode(&write, "okex-margin");
+        write.paced_twap_minutes = None;
+        assert_eq!(cash, encode(&write, "okex-margin"));
+        assert_eq!(cash["algorithm"], "grid");
+        let template = encode(&write, "okex-futures");
+        assert_eq!(template["algorithm"], "grid");
+        assert!(template.get("twap_minutes").is_none());
+        for minutes in [0, 61, -1] {
+            assert!(crate::strategy_catalog::validate_paced_twap_minutes(Some(minutes)).is_err());
+        }
+        let chase = OrderParameters {
+            algorithm: ExecutionAlgorithm::Chase,
+            ..Default::default()
+        };
+        assert!(crate::exec_routing::validate_dynamic_paced(Some(5), &chase).is_err());
+        assert!(crate::exec_routing::validate_dynamic_paced(None, &chase).is_ok());
+    }
+
     #[tokio::test]
     #[ignore = "requires EXEC_REDIS_TEST_SERVER_BIN pointing to an isolated redis-server binary"]
     async fn batch_guard_never_overwrites_an_index_changed_by_exec() {
@@ -532,6 +611,7 @@ mod tests {
                             symbol_order_parameters: &overrides,
                             targets: &targets,
                             projection: None,
+                            paced_twap_minutes: None,
                         })
                         .collect(),
                 )

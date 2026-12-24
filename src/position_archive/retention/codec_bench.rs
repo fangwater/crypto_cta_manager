@@ -231,6 +231,7 @@ impl TryFrom<Record> for PositionUpdateMsg {
                 strategy_name: s.name,
                 targets: unpack_targets(s.targets),
                 symbol_order_strategy_overrides: s.overrides,
+                paced_twap_minutes: None,
                 updated_at_us: s.updated_at_us,
             },
             factual_positions: r

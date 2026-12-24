@@ -425,6 +425,7 @@ export async function savePositionStrategy(
       strategy_name: body.strategy_name,
       targets: body.targets,
       symbol_order_strategy_overrides: body.symbol_order_strategy_overrides,
+      paced_twap_minutes: body.paced_twap_minutes ?? undefined,
     },
     headers: experimentalAlgorithmToken
       ? { 'X-Experimental-Algorithm-Token': experimentalAlgorithmToken }

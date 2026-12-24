@@ -255,6 +255,9 @@ async fn batch_rejects_malformed_or_over_capacity_without_accepting_a_prefix() {
         json!(vec![a.clone(); 65]),
         json!([a,{"strategy_name":"alpha"}]),
         json!([a,{"strategy_name":"alpha","targets":{},"typo":1}]),
+        json!([a,{"strategy_name":"alpha","targets":{},"paced_twap_minutes":0}]),
+        json!([a,{"strategy_name":"alpha","targets":{},"paced_twap_minutes":61}]),
+        json!([a,{"strategy_name":"alpha","targets":{},"paced_twap_minutes":2.5}]),
         json!([a,{"strategy_name":"alpha","targets":{"BTCUSDT":{"qty":1,"signal":3}}}]),
         json!([a,{"strategy_name":"alpha","targets":{"BTCUSDT":1,"btcusdt":2}}]),
         json!([a,{"strategy_name":"alpha","targets":{"BTCUSDT":1},"symbol_order_strategy_overrides":{"BTCUSDT":"missing"}}]),
@@ -547,4 +550,51 @@ async fn batch_shares_one_optional_viz_snapshot_without_leaking_hidden_accounts(
         assert_eq!(msg.factual_positions[0].snapshot_ts_ms, 12345);
     }
     viz.abort();
+}
+
+#[tokio::test]
+async fn every_publication_replaces_the_dynamic_duration_and_freezes_it_in_history() {
+    let (_dir, state, _, _, _) = crate::web::tests::timeline_test_state(90);
+    state
+        .targets
+        .install(catalog(), &state.position_archive)
+        .unwrap();
+    let http = Http::start(&state).await;
+    // Unchanged quantity: each switch must still be archived, repeats must not.
+    let sent = [json!(60), json!(5), json!(5), Value::Null, json!(1)];
+    for minutes in &sent {
+        let mut item = json!({"strategy_name":"alpha","targets":{"BTCUSDT":1}});
+        if !minutes.is_null() {
+            item["paced_twap_minutes"] = minutes.clone();
+        }
+        let response = http
+            .post(&json!({"strategies":[item]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let saved = response.json::<Value>().await.unwrap();
+        assert_eq!(saved["strategies"][0]["paced_twap_minutes"], *minutes);
+    }
+    state
+        .targets
+        .flush_archive(&state.position_archive)
+        .await
+        .unwrap();
+    let archived: Vec<_> = state
+        .position_archive
+        .scan_from(0)
+        .unwrap()
+        .iter()
+        .map(|m| m.strategy.paced_twap_minutes)
+        .collect();
+    assert_eq!(archived, [Some(60), Some(5), None, Some(1)]);
+    let recovered = Targets::default();
+    recovered
+        .install(catalog(), &state.position_archive)
+        .unwrap();
+    assert_eq!(
+        recovered.current("alpha").unwrap().paced_twap_minutes,
+        Some(1)
+    );
 }
