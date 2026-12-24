@@ -61,8 +61,10 @@ that target.
 
 ## Working Directory
 
-Work directly in `/home/fanghaizhou/crypto_cta_manager`. The local CN deployment
-uses its own runtime directory under `run/cn-futures` in this checkout. Make
+Work directly in `/home/fanghaizhou/crypto_cta_manager`. Since 2026-12-24 CN
+Manager runs in production only on 10.61.10.32, under
+`/mnt/data/fanghaizhou/crypto_cta_manager/run/cn-futures`; never start the copy
+in this checkout again (see `docs/cn_futures_pm2.md`). Make
 edits, run checks, and prepare deployments here. Do not create additional Git
 worktrees or alternate project checkouts unless the operator explicitly requests
 one. Preserve existing and concurrent edits; merge overlapping changes instead

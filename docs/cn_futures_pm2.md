@@ -7,6 +7,11 @@ Manager 与同步程序分别运行。两者使用 `mode = "cn_futures"`，共�
 
 ## 本机
 
+2026-12-24 起生产在 10.61.10.32（用户 `u171`），目录 `/mnt/data/fanghaizhou/crypto_cta_manager`，
+副本和数据在 `/mnt/data/fanghaizhou/cn-futures-manager`，用 `/mnt/data/fanghaizhou/market_replay_ops/start-manager.sh`
+启动；数据库在同一台机器的 PostgreSQL。172.16.30.38 只用于开发和构建，那里的 Manager、同步器和隧道不得再启动。
+总体说明见 market_replay 仓库的 `docs/cn_production_host.md`。以下是通用部署方法，路径按实际机器替换。
+
 源码位于 `/home/fanghaizhou/crypto_cta_manager`。从源码目录执行以下命令，CN
 运行目录为 `$PWD/run/cn-futures`，由 `CN_FUTURES_DEPLOY_ROOT` 指定。
 在运行目录下准备 `releases/<release>/bin/{cn_futures_web,sync-server}` 与
