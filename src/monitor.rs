@@ -30,7 +30,7 @@ pub mod disk;
 mod ledger_drift;
 mod marks;
 
-const RECENT_COLUMN_FAMILIES: [&str; 5] = [
+pub(crate) const RECENT_COLUMN_FAMILIES: [&str; 5] = [
     "uniform_orders",
     ORDER_UPDATES_CF,
     TRADE_UPDATES_CF,
@@ -814,7 +814,11 @@ async fn check_source(
             .chain([NATIVE_FILL_REPAIRS_CF])
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        scan_pool.read(&order_source.rocksdb_path, &families, |db| {
+        // Publish evidence only after the entire scan and its source identity
+        // have been validated. A failed page or replacement cannot clear a gap.
+        let mut watch = scan_watch.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = watch.clone();
+        let result = scan_pool.read(&order_source.rocksdb_path, &families, |db| {
             let records = latest_column_families(
                 db,
                 &RECENT_COLUMN_FAMILIES,
@@ -837,9 +841,11 @@ async fn check_source(
                 &records,
                 unix_time_us(),
                 Some(db),
-                &mut scan_watch.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut next,
             ))
-        })
+        })?;
+        *watch = next;
+        Ok::<_, anyhow::Error>(result)
     })
     .await
     {
@@ -1501,7 +1507,7 @@ impl FillCoverage {
 // Per-source, process-local evidence. A rolling read window can lose both
 // sides of a known gap before a later repair arrives. Retain only confirmed
 // shortfalls, bounded by the configured alert horizon.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct FillWatch {
     pending: Vec<crate::model::TradeUpdateEvent>,
     last: Option<MonitorIssue>,
@@ -2922,7 +2928,9 @@ mod tests {
         // The old caller supplied poll_started even after awaited disk/Redis I/O.
         let wrong = check_leverage_guard(&source, &raw, poll_started);
         assert!(wrong[0].key.contains("clock"));
-        assert!(!wrong[0].message.contains("180"));
+        // A microsecond timestamp in the clock diagnostic may contain "180".
+        assert!(wrong[0].message.contains("时间戳异常"));
+        assert!(!wrong[0].message.contains("超过 180 秒"));
         let actual = check_observed_leverage_guard(&source, &raw);
         assert_eq!(actual.len(), 1);
         assert!(actual[0].informational);

@@ -487,3 +487,203 @@ fn resident_secondary_cache_benchmark() {
         assert!(pool.cache.get_usage() <= MONITOR_CACHE_BYTES);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn monitor_wal_keeps_exact_rows_across_pages_seeks_and_replacements() -> Result<()> {
+    use crate::monitor::RECENT_COLUMN_FAMILIES;
+    use rocksdb::{Direction, IteratorMode, WriteBatch};
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("primary");
+    let db = primary(&path, &RECENT_COLUMN_FAMILIES);
+    let families = RECENT_COLUMN_FAMILIES.map(str::to_owned);
+    let pool = ReaderPool::monitor(&tmp.path().join("monitor"), &[&path])?;
+    let mut batch = WriteBatch::default();
+    for name in &families {
+        let cf = db.cf_handle(name).unwrap();
+        // Many compressible pages followed by incompressible and oversized rows.
+        for k in 0..2500u32 {
+            let mut value = format!("{name}-{k}").into_bytes();
+            value.resize(256, k as u8);
+            batch.put_cf(cf, k.to_be_bytes(), value);
+        }
+        let mut data = Vec::new();
+        let mut r = 1u64;
+        for k in 2500..=2502u32 {
+            for _ in 0..30000 {
+                r ^= r << 13;
+                r ^= r >> 7;
+                r ^= r << 17;
+                data.push(r as u8);
+            }
+            batch.put_cf(cf, k.to_be_bytes(), &data);
+        }
+        batch.put_cf(cf, 3000u32.to_be_bytes(), []);
+    }
+    db.write(batch)?;
+    let compare = |compact: bool| -> Result<()> {
+        pool.read(&path, &families, |reader| {
+            for name in &families {
+                let cf = db.cf_handle(name).unwrap();
+                let view = reader.cf_handle(name).unwrap();
+                let pivot = 1020u32.to_be_bytes();
+                for mode in [
+                    IteratorMode::Start,
+                    IteratorMode::End,
+                    IteratorMode::From(&pivot, Direction::Forward),
+                    IteratorMode::From(&pivot, Direction::Reverse),
+                ] {
+                    let mut actual = reader.iterator_cf(view, mode);
+                    for row in db.iterator_cf(cf, mode) {
+                        assert_eq!(actual.next().unwrap()?, row?);
+                    }
+                    assert!(actual.next().is_none());
+                }
+                assert_eq!(reader.get_cf(view, pivot)?, db.get_cf(cf, pivot)?);
+            }
+            if compact {
+                let mem = rocksdb::perf::get_memory_usage_stats(Some(&[reader]), None)?;
+                assert!(
+                    mem.mem_table_total < 3 * 1024 * 1024,
+                    "{}",
+                    mem.mem_table_total
+                );
+            }
+            Ok(())
+        })
+    };
+    compare(true)?;
+    for name in &families {
+        let cf = db.cf_handle(name).unwrap();
+        db.put_cf(cf, 1020u32.to_be_bytes(), b"late correction")?;
+        db.delete_cf(cf, 1019u32.to_be_bytes())?;
+        db.delete_range_cf(cf, 1050u32.to_be_bytes(), 1300u32.to_be_bytes())?;
+        db.put_cf(cf, 1100u32.to_be_bytes(), b"after range delete")?;
+        db.put_cf(cf, b"", b"first")?;
+    }
+    compare(false)?;
+    for name in &families {
+        let cf = db.cf_handle(name).unwrap();
+        db.flush_cf(cf)?;
+        db.compact_range_cf(cf, None::<&[u8]>, None::<&[u8]>);
+        db.put_cf(cf, 1020u32.to_be_bytes(), b"after flush")?;
+    }
+    compare(false)?;
+    assert_eq!(pool.opens.load(Ordering::Relaxed), 1);
+    let before = rows(&pool, &path, "uniform_orders");
+    drop(db);
+    let mut reopened = primary(&path, &RECENT_COLUMN_FAMILIES);
+    assert_eq!(rows(&pool, &path, "uniform_orders"), before);
+    reopened.drop_cf("uniform_orders")?;
+    reopened.create_cf("uniform_orders", &Options::default())?;
+    reopened.put_cf(
+        reopened.cf_handle("uniform_orders").unwrap(),
+        b"key",
+        b"new",
+    )?;
+    assert_eq!(
+        rows(&pool, &path, "uniform_orders"),
+        BTreeMap::from([(b"key".to_vec(), b"new".to_vec())])
+    );
+    assert_eq!(pool.opens.load(Ordering::Relaxed), 3);
+    Ok(())
+}
+
+/// Keep all primaries live and all writes in their WAL. Run once per mode in
+/// a fresh process with CTA_BENCH_WAL=plain or CTA_BENCH_WAL=packed.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "27 live unflushed synthetic databases, run separately"]
+fn monitor_wal_benchmark() -> Result<()> {
+    use crate::monitor::RECENT_COLUMN_FAMILIES;
+    use sha2::{Digest, Sha256};
+    let mode = std::env::var("CTA_BENCH_WAL").unwrap_or_else(|_| "packed".into());
+    assert!(matches!(mode.as_str(), "plain" | "packed"));
+    let tmp = tempfile::tempdir()?;
+    let mut pool = ReaderPool::monitor(&tmp.path().join("scratch"), &[])?;
+    pool.pack_monitor_wal = mode == "packed";
+    let families = RECENT_COLUMN_FAMILIES.map(str::to_owned);
+    let mut primaries = Vec::new();
+    for i in 0..27 {
+        let path = tmp.path().join(i.to_string());
+        let db = primary(&path, &RECENT_COLUMN_FAMILIES);
+        for (j, count) in [32000, 48000, 32000, 1200, 500].into_iter().enumerate() {
+            let cf = db.cf_handle(&families[j]).unwrap();
+            let mut batch = rocksdb::WriteBatch::default();
+            for k in 0..count {
+                let ts = 1_798_000_000_000_000_i64 + i * 100000000 + k * 1000;
+                let mut v = Vec::new();
+                for t in [ts, ts - k % 413, ts - k % 5311] {
+                    v.extend_from_slice(&t.to_le_bytes());
+                }
+                v.extend_from_slice(b"BTCUSDT");
+                v.extend_from_slice(&(ts * 173).to_le_bytes());
+                v.extend_from_slice(&(ts * 271).to_le_bytes());
+                v.extend_from_slice(&(1000. + (k % 97) as f64 / 10.).to_le_bytes());
+                v.extend_from_slice(&(0.01 + (k % 31) as f64 / 100.).to_le_bytes());
+                v.extend_from_slice(b"\x01\x01\x01FILLED");
+                if j == 0 {
+                    v.extend_from_slice(format!(r#"paced_exec:[["batch_exec:alpha",{ts},22,22],["batch_exec:beta",{ts},24,24]]"#).as_bytes());
+                    v.extend_from_slice(
+                        format!(
+                            r#"{{"ts":{ts},"symbol":"BTCUSDT","bid":{},"ask":{},"qty":{}}}"#,
+                            ts % 271,
+                            ts % 271 + 1,
+                            k % 1000
+                        )
+                        .as_bytes(),
+                    );
+                }
+                batch.put_cf(cf, format!("{ts:020}"), v);
+            }
+            db.write(batch)?;
+        }
+        primaries.push((path, db));
+    }
+    // Release free fixture-build pages before taking both measurements.
+    let anon = || {
+        #[cfg(target_env = "gnu")]
+        unsafe {
+            libc::malloc_trim(0);
+        }
+        crate::analysis::test_anon_kib() as i64
+    };
+    let before = anon();
+    for round in 0..6 {
+        let mut bytes = 0;
+        let mut hash = Sha256::new();
+        let start = Instant::now();
+        for (i, (path, db)) in primaries.iter().enumerate() {
+            db.put_cf(
+                db.cf_handle(&families[0]).unwrap(),
+                format!("{:020}", 1_799_000_000_000_000_i64 + round),
+                [i as u8; 128],
+            )?;
+            pool.read(path, &families, |reader| {
+                let stats = rocksdb::perf::get_memory_usage_stats(Some(&[reader]), None)?;
+                bytes += stats.mem_table_total;
+                let latest = crate::rocks_source::latest_column_families(
+                    reader,
+                    &RECENT_COLUMN_FAMILIES,
+                    2000,
+                )?;
+                for items in latest.values() {
+                    for item in items {
+                        hash.update(&item.key);
+                        hash.update(&item.value);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        let ms = start.elapsed().as_millis();
+        eprintln!(
+            "mode={mode} round={round} elapsed_ms={ms} anon_growth_kib={} memtable_kib={} sha256={:x}",
+            anon() - before,
+            bytes / 1024,
+            hash.finalize()
+        );
+    }
+    assert_eq!(pool.opens.load(Ordering::Relaxed), 27);
+    Ok(())
+}

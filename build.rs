@@ -1,4 +1,20 @@
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        let source = "src/rocks_source/secondary/monitor_memtable.cc";
+        println!("cargo:rerun-if-changed={source}");
+        let rocks = "vendor/librocksdb-sys/rocksdb";
+        cc::Build::new()
+            .cpp(true)
+            .std("c++20")
+            .define("NDEBUG", "1")
+            .define("ROCKSDB_PLATFORM_POSIX", "1")
+            .define("ROCKSDB_LIB_IO_POSIX", "1")
+            .include(rocks)
+            .include(format!("{rocks}/include"))
+            .include(std::env::var_os("DEP_LZ4_INCLUDE").expect("lz4 headers"))
+            .file(source)
+            .compile("cta_monitor_memtable");
+    }
     println!("cargo:rerun-if-changed=src/web/timeline.proto");
     prost_build::compile_protos(&["src/web/timeline.proto"], &["src/web"])
         .expect("compile the NAV browser Protobuf contract (requires protoc)");

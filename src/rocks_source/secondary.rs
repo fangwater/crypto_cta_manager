@@ -15,6 +15,31 @@ const MONITOR_CACHE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_READERS: usize = 32;
 const IDLE_RETENTION: Duration = Duration::from_secs(300);
 
+#[cfg(target_os = "linux")]
+mod packed {
+    use super::*;
+
+    unsafe extern "C" {
+        fn cta_register_monitor_memtable();
+        fn cta_take_monitor_decode_error() -> bool;
+    }
+
+    pub(super) fn options() -> Result<Options> {
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        // SAFETY: the factory is process-owned, registered once, and takes
+        // no pointers from Rust. Only explicitly selected CFs use this name.
+        REGISTER.call_once(|| unsafe { cta_register_monitor_memtable() });
+        let mut opts = Options::default();
+        opts.set_allow_concurrent_memtable_write(false);
+        Ok(opts.get_options_from_string("memtable_factory=CtaMonitorPacked")?)
+    }
+
+    pub(super) fn decode_failed() -> bool {
+        // SAFETY: synchronous iterators run on this same blocking thread.
+        unsafe { cta_take_monitor_decode_error() }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct SourceIdentity {
     device: u64,
@@ -102,6 +127,8 @@ struct Registry {
 
 pub(crate) struct ReaderPool {
     cache: Cache,
+    #[cfg(target_os = "linux")]
+    pack_monitor_wal: bool,
     registry: Mutex<Registry>,
     #[cfg(test)]
     opens: std::sync::atomic::AtomicUsize,
@@ -111,6 +138,8 @@ impl Default for ReaderPool {
     fn default() -> Self {
         Self {
             cache: Cache::new_lru_cache(WEB_CACHE_BYTES),
+            #[cfg(target_os = "linux")]
+            pack_monitor_wal: false,
             registry: Mutex::default(),
             #[cfg(test)]
             opens: Default::default(),
@@ -173,6 +202,10 @@ impl ReaderPool {
     pub(crate) fn monitor(root: &Path, protected: &[&Path]) -> Result<Self> {
         let mut pool = Self::new(root, protected)?;
         pool.cache = Cache::new_lru_cache(MONITOR_CACHE_BYTES);
+        #[cfg(target_os = "linux")]
+        {
+            pool.pack_monitor_wal = true;
+        }
         Ok(pool)
     }
 
@@ -289,10 +322,28 @@ impl ReaderPool {
         options.set_max_file_opening_threads(1);
         options.set_max_log_file_size(1024 * 1024);
         options.set_keep_log_file_num(2);
-        let descriptors = families.iter().map(|name| {
-            let cf = crate::manager_db::cached_options(Options::default(), &self.cache);
-            ColumnFamilyDescriptor::new(name, cf)
-        });
+        #[cfg(target_os = "linux")]
+        if self.pack_monitor_wal {
+            options.set_allow_concurrent_memtable_write(false);
+        }
+        let mut descriptors = Vec::with_capacity(families.len());
+        for name in &families {
+            let cf = Options::default();
+            #[cfg(target_os = "linux")]
+            let cf = if self.pack_monitor_wal
+                && crate::monitor::RECENT_COLUMN_FAMILIES.contains(&name.as_str())
+            {
+                packed::options()?
+            } else {
+                cf
+            };
+            let mut cf = crate::manager_db::cached_options(cf, &self.cache);
+            #[cfg(target_os = "linux")]
+            if self.pack_monitor_wal {
+                cf.set_arena_block_size(32 * 1024);
+            }
+            descriptors.push(ColumnFamilyDescriptor::new(name, cf));
+        }
         let started = Instant::now();
         let db = DB::open_cf_descriptors_as_secondary(
             &options,
@@ -379,6 +430,11 @@ impl ReaderPool {
             anyhow::bail!("source changed during secondary catch-up");
         }
         let result = scan(&reader.db);
+        #[cfg(target_os = "linux")]
+        if self.pack_monitor_wal && packed::decode_failed() {
+            *slot = None;
+            anyhow::bail!("invalid monitor secondary memory page");
+        }
         let unchanged = SourceIdentity::read(&primary)
             .is_ok_and(|current| current == reader.identity)
             && path.canonicalize().is_ok_and(|current| current == primary);

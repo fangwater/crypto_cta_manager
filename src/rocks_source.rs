@@ -199,8 +199,8 @@ pub(crate) fn latest_column_families(
             let (key, value) =
                 item.with_context(|| format!("failed while iterating newest {requested}"))?;
             records.push(RawRocksRecord {
-                key: key.to_vec(),
-                value: value.to_vec(),
+                key: key.into_vec(),
+                value: value.into_vec(),
             });
         }
         result.insert((*requested).to_string(), records);
