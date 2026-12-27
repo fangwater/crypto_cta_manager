@@ -52,7 +52,8 @@ position_stale_secs = 30
 execution_grace_secs = 30
 recent_order_records = 2000
 position_tolerance = 0.00000001
-position_residual_usdt = 50
+# BTCUSDT needs 50 USDT and a 0.001 step, so untradable tails can approach 100 USDT.
+position_residual_usdt = 100
 # cta_web publishes the FIFO quantities atomically. cta_monitor only reads them.
 manager_ledger_path = "/home/el01/crypto_cta_manager/run/manager-ledger.json"
 ledger_drift_usdt = 200

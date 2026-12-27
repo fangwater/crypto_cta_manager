@@ -336,6 +336,11 @@ fn run_market_subscription(
     }
 }
 
+/// Around a Paced target switch a parent can look overdue for a single poll.
+/// Require the condition to persist before alerting; it is grouped per account,
+/// so rotating strategies do not restart this clock.
+const PACED_OVERDUE_CONFIRM_SECS: u64 = 30;
+
 /// Optional second observation of an account incident or venue feed.
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -650,7 +655,9 @@ fn group_incidents(mut issues: Vec<MonitorIssue>) -> Vec<MonitorIssue> {
         .into_iter()
         .find(|prefix| item.key.starts_with(prefix))
         .filter(|prefix| {
-            !item.informational && (item.initial_delay_secs == 0 || *prefix == "orders:stale:")
+            !item.informational
+                && (item.initial_delay_secs == 0
+                    || matches!(*prefix, "orders:stale:" | "position:paced-overdue:"))
         }) {
             grouped
                 .entry(format!("{prefix}{}", item.source_id))
@@ -1889,7 +1896,8 @@ fn check_position(
         let count = details.len();
         let sample = details.into_iter().take(5).collect::<Vec<_>>().join("；");
         issues.push(issue("position", &format!("paced-overdue:{strategy}"), source,
-            format!("Paced TWAP 策略 {strategy} 有 {count} 个币种超过各自截止时间及 {} 秒宽限期，{sample}", monitor.execution_grace_secs)));
+            format!("Paced TWAP 策略 {strategy} 有 {count} 个币种超过各自截止时间及 {} 秒宽限期，{sample}", monitor.execution_grace_secs))
+            .with_initial_delay(PACED_OVERDUE_CONFIRM_SECS));
     }
     if let Some(configured) = configured {
         if snapshot.position_ready {
@@ -4205,7 +4213,28 @@ mod tests {
         let issues = check(&snapshot);
         assert_eq!(issues.len(), 1);
         assert!(issues[0].key.contains("paced-overdue:short_window"));
-        assert_eq!(issues[0].initial_delay_secs, 0);
+        assert_eq!(issues[0].initial_delay_secs, PACED_OVERDUE_CONFIRM_SECS);
+        // A one-poll overdue stays silent; a persistent one alerts, even when
+        // the overdue strategy changes between polls.
+        let late = |name: &str| {
+            group_incidents(vec![
+                issue(
+                    "position",
+                    &format!("paced-overdue:{name}"),
+                    &source,
+                    "late",
+                )
+                .with_initial_delay(PACED_OVERDUE_CONFIRM_SECS),
+            ])
+        };
+        let t = Instant::now();
+        let at = |secs| t + Duration::from_secs(secs);
+        let mut tracker = AlertTracker::default();
+        assert!(tracker.pending(&late("a"), at(0), 600).is_empty());
+        assert!(tracker.pending(&[], at(11), 600).is_empty());
+        assert!(tracker.pending(&late("a"), at(20), 600).is_empty());
+        assert!(tracker.pending(&late("b"), at(40), 600).is_empty());
+        assert_eq!(tracker.pending(&late("b"), at(50), 600).len(), 1);
         snapshot.rows[1].live_order_qty = Some(0.);
         snapshot.rows[1].remaining_batches = 0;
         snapshot.rows[0].execution_complete = true;
