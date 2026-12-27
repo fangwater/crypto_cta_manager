@@ -240,6 +240,7 @@ fn empty_source(
     cached.end_state = initial_timeline_state(source, &prepared)?;
     cached.prepared = prepared;
     let inputs = TimelineSourceInputs {
+        attribution: attribution::fingerprint(source),
         allocations: allocations.clone(),
         snapshot: snapshots.get(&source.id).cloned(),
         strategy: strategy.cloned(),
@@ -270,7 +271,7 @@ fn append(
         }
         if let Some(side) = validated_fill_side(source, event)? {
             let mut fill = PreparedFill {
-                event: event.clone(),
+                event: attribution::project(source, event)?,
                 side,
                 liquidity: liquidity_role_for_event(event, &Default::default()),
                 initial_position_close: false,

@@ -685,6 +685,8 @@ pub async fn report_acquisition_cost(
                 2 => -1.,
                 _ => continue,
             };
+            let projected = nav::attribution::project(source, event)?;
+            let event = &projected;
             let allocations =
                 nav::paced::paced_allocations(&event.from_key_text.text(), event.amount_update)?;
             let single = allocations.is_none().then(|| nav::paced::PacedAllocation {

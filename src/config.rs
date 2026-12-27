@@ -628,6 +628,7 @@ impl AppConfig {
         let config: Self = toml::from_str(&raw)
             .with_context(|| format!("failed to parse config {}", path.display()))?;
         config.validate()?;
+        crate::nav::attribution::configure(&config)?;
         Ok(config)
     }
 

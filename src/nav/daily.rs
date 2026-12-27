@@ -745,7 +745,9 @@ impl NavTimelineCache {
                 || previous.is_some_and(|p| {
                     [false, true].iter().any(|mode| {
                         p.inputs.get(&(source.id.clone(), *mode)).is_none_or(|i| {
-                            i.fees != source.nav_fee_rates().unwrap_or_else(|_| i.fees.clone())
+                            i.attribution != attribution::fingerprint(source)
+                                || i.fees
+                                    != source.nav_fee_rates().unwrap_or_else(|_| i.fees.clone())
                                 || i.snapshot != snapshots.get(&source.id).cloned()
                                 || i.strategy
                                     != mode

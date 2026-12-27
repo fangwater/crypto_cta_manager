@@ -21,6 +21,7 @@ use crate::snapshot::{PositionSnapshot, StrategyPositionSnapshot};
 
 mod aggregate;
 pub mod allocation;
+pub(crate) mod attribution;
 pub mod daily;
 mod event_text;
 mod funding_estimate;
@@ -1038,7 +1039,7 @@ impl CachedTimelineSource {
                 prepared.ignored_at_or_before_snapshot_event_count += 1;
             } else if let Some(side) = validated_fill_side(source, event)? {
                 let mut fill = PreparedFill {
-                    event: event.clone(),
+                    event: attribution::project(source, event)?,
                     side,
                     liquidity: liquidity_role_for_event(event, &history.liquidity_by_order),
                     initial_position_close: false,
@@ -1319,6 +1320,8 @@ fn fill_order(left: &PreparedFill, right: &PreparedFill) -> Ordering {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 struct TimelineSourceInputs {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attribution: Option<String>,
     allocations: Arc<Vec<allocation::AllocationSnapshot>>,
     snapshot: Option<PositionSnapshot>,
     strategy: Option<StrategyPositionSnapshot>,
@@ -1417,6 +1420,7 @@ impl NavTimelineCache {
                         .flatten();
                     let key = (source.id.clone(), *allocation);
                     let inputs = TimelineSourceInputs {
+                        attribution: attribution::fingerprint(source),
                         allocations: history.allocations.clone(),
                         snapshot: snapshots.get(&source.id).cloned(),
                         strategy: strategy.cloned(),
@@ -2339,7 +2343,7 @@ fn prepare_source_events<E: Into<Arc<NavEvent>>>(
                 event: event.clone(),
             });
         fill_events.push(PreparedFill {
-            event,
+            event: attribution::project(source, &event)?,
             side,
             liquidity,
             initial_position_close: false,
@@ -4569,11 +4573,12 @@ pub fn strategy_from_from_key(from_key: &str) -> String {
     else {
         return UNATTRIBUTED_STRATEGY.to_string();
     };
-    let valid = !strategy.is_empty()
-        && strategy.len() <= 256
-        && strategy
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    let valid = attribution::incident(strategy)
+        || !strategy.is_empty()
+            && strategy.len() <= 256
+            && strategy
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
     if valid {
         strategy.to_string()
     } else {
@@ -4596,6 +4601,7 @@ pub fn is_cta_strategy(strategy: &str) -> bool {
             | UNATTRIBUTED_STRATEGY
             | crate::bnb_auto::HEDGE_STRATEGY
     ) && !is_system_position_close(strategy)
+        && !attribution::incident(strategy)
 }
 
 fn strategy_window_totals<'a>(

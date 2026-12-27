@@ -312,7 +312,7 @@ pub(crate) struct UniformScan {
     pub legacy_fills: bool,
 }
 
-fn uniform_revision(db: &DB) -> Result<u64> {
+pub(crate) fn uniform_revision(db: &DB) -> Result<u64> {
     Ok(db
         .get(b"uniform_orders_revision")?
         .map(|value| {
@@ -357,6 +357,7 @@ pub(crate) fn visit_uniform_history(
         .collect::<Vec<_>>();
     secondary::read(path, &requested, |db| {
         let revision = uniform_revision(db)?;
+        crate::nav::attribution::check_view(path, revision)?;
         if options
             .revision
             .is_some_and(|expected| expected != revision)
