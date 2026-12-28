@@ -51,6 +51,21 @@ follows pre-settlement quantities. Factual account funding remains at account
 level. The incident appears as a separate series outside CTA totals. The
 manifest digest is included in the source-specific daily and restart inputs.
 
+Verify a long window after the reviewed fills leave the recent in-memory
+window. Compare a full replay with a query restored from a daily checkpoint
+and older Exec records. Run it with five-minute aggregation disabled, then
+enabled twice to exercise both cache creation and reuse. Use the same end
+time and minute marks for a short window. Check that each owner's closing
+quantity and exposure agree between windows, and that the owners' PnL sums
+to the account at every sample within floating-point tolerance. Window PnL
+itself can differ between the short and long windows.
+
+Historical reads use the same verified projection as recent fills before
+aggregation. For a source with an active manifest, the historical cache key
+also distinguishes spans built with projected owners from older spans that
+stored raw owners. No clearing of Manager data or edits to the manifest are
+needed when upgrading.
+
 A remaining difference against an Exec allocation is a separate reconciliation
 item. Never offset it by inventing fills, inferring missing owners, or applying
 a percentage split. Follow the ordinary complete signed-account and immutable

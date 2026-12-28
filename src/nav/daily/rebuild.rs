@@ -269,13 +269,7 @@ fn append(
             prepared.ignored_at_or_before_snapshot_event_count += 1;
             continue;
         }
-        if let Some(side) = validated_fill_side(source, event)? {
-            let mut fill = PreparedFill {
-                event: attribution::project(source, event)?,
-                side,
-                liquidity: liquidity_role_for_event(event, &Default::default()),
-                initial_position_close: false,
-            };
+        if let Some(mut fill) = PreparedFill::prepare(source, event, &Default::default())? {
             fill.attribute_initial_position(
                 prepared.strategy_allocation_active,
                 &prepared.initial_states,

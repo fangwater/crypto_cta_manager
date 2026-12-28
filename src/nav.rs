@@ -709,6 +709,24 @@ struct PreparedFill {
 }
 
 impl PreparedFill {
+    /// Apply the same verified ownership to every raw fill, including rows
+    /// reloaded from Exec after they leave the in-memory FIFO window.
+    fn prepare(
+        source: &SourceConfig,
+        event: &Arc<NavEvent>,
+        roles: &LiquidityByOrder,
+    ) -> Result<Option<Self>> {
+        let Some(side) = validated_fill_side(source, event)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            event: attribution::project(source, event)?,
+            side,
+            liquidity: liquidity_role_for_event(event, roles),
+            initial_position_close: false,
+        }))
+    }
+
     fn fill_ts_us(&self) -> i64 {
         fifo_ts_us(&self.event)
     }
@@ -1037,13 +1055,9 @@ impl CachedTimelineSource {
                 .is_some_and(|ts| fifo_ts_us(event) <= ts)
             {
                 prepared.ignored_at_or_before_snapshot_event_count += 1;
-            } else if let Some(side) = validated_fill_side(source, event)? {
-                let mut fill = PreparedFill {
-                    event: attribution::project(source, event)?,
-                    side,
-                    liquidity: liquidity_role_for_event(event, &history.liquidity_by_order),
-                    initial_position_close: false,
-                };
+            } else if let Some(mut fill) =
+                PreparedFill::prepare(source, event, &history.liquidity_by_order)?
+            {
                 fill.attribute_initial_position(
                     prepared.strategy_allocation_active,
                     &prepared.initial_states,
@@ -2328,13 +2342,12 @@ fn prepare_source_events<E: Into<Arc<NavEvent>>>(
                 .context("pre-snapshot event count overflowed u64")?;
             continue;
         }
-        let Some(side) = validated_fill_side(source, &event)? else {
+        let Some(fill) = PreparedFill::prepare(source, &event, liquidity_by_order)? else {
             ignored_non_fill_event_count = ignored_non_fill_event_count
                 .checked_add(1)
                 .context("ignored event count overflowed u64")?;
             continue;
         };
-        let liquidity = liquidity_role_for_event(&event, liquidity_by_order);
         first_fill_references
             .entry((event.symbol.as_str().to_owned(), event.venue_code))
             .or_insert_with(|| FirstFillReference {
@@ -2342,12 +2355,7 @@ fn prepare_source_events<E: Into<Arc<NavEvent>>>(
                 venue: event.venue().into_owned(),
                 event: event.clone(),
             });
-        fill_events.push(PreparedFill {
-            event: attribution::project(source, &event)?,
-            side,
-            liquidity,
-            initial_position_close: false,
-        });
+        fill_events.push(fill);
     }
 
     let mut initial_states = BTreeMap::<(String, i16), VenueState>::new();

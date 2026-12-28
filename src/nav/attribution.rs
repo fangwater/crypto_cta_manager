@@ -417,6 +417,113 @@ mod tests {
     }
 
     #[test]
+    fn seven_day_replay_preserves_verified_owners_across_the_recent_fill_boundary() -> Result<()> {
+        use crate::nav::tests::{app_config, strategy_event_at, write_events};
+
+        let dir = tempfile::tempdir()?;
+        let exec = dir.path().join("exec");
+        let day = crate::funding_daily::DAY_US;
+        let end = crate::funding_daily::day_start(1_790_000_000_000_000);
+        let start = end - 7 * day;
+        let id = "incident-replay-fixture";
+        let incident_name = "人工误操作_20261226";
+        let system = "system_position_close";
+        let order = |ts, side, name| strategy_event_at(ts, ts, "BTCUSDT", 1, side, 100., 1., name);
+        let mut buy = order(start + day, 1, "external");
+        buy.from_key_text = "external_account_fill:uuid".into();
+        buy.from_key = buy.from_key_text.as_bytes().to_vec();
+        buy.client_order_id = -1;
+        let close = order(start + day + 1, 2, system);
+        // The unlisted close in the recent tail must retain its original owner.
+        let recent = order(end - 1, 2, system);
+        write_events(&exec, &[buy.clone(), close.clone(), recent]);
+
+        // The process-wide overlay is bound to this fixture's unique source and path.
+        let entries = [buy, close]
+            .into_iter()
+            .map(|e| {
+                (
+                    e.event_ts_us,
+                    (
+                        NavEvent::from(e),
+                        format!("batch_exec:{incident_name}").into(),
+                    ),
+                )
+            })
+            .collect();
+        ACTIVE
+            .set(Overlay {
+                source: id.into(),
+                path: exec.clone(),
+                identity: std::fs::read_to_string(exec.join("IDENTITY"))?
+                    .trim()
+                    .into(),
+                digest: "test".into(),
+                revision: 0,
+                entries,
+            })
+            .map_err(|_| anyhow::anyhow!("unexpected test overlay"))?;
+
+        let config = app_config(vec![source_at(id, &exec, 0.0001)]);
+        let daily = daily::DailyFifoStore::open(crate::manager_db::ManagerDb::open(
+            &dir.path().join("manager"),
+        )?)?;
+        let mut cache = NavTimelineCache::refresh_daily(
+            config,
+            Arc::default(),
+            Arc::default(),
+            &BTreeMap::new(),
+            &mut NavHistoryStore::default(),
+            None,
+            Arc::new(daily),
+            end,
+        )?;
+        let request = NavTimelineRequest {
+            start_ts_us: Some(start),
+            end_ts_us: end,
+            selected_source_ids: vec![id.into()],
+            selected_symbols: vec![],
+            max_points: 3000,
+            tick_interval_us: Some(30 * crate::kline::MINUTE_US),
+        };
+        let one_day = cache.rebuild(
+            NavTimelineRequest {
+                start_ts_us: Some(end - day),
+                ..request.clone()
+            },
+            true,
+        )?;
+        let one_day_system = one_day
+            .strategy_points
+            .iter()
+            .find(|r| r.strategy == system)
+            .unwrap();
+        for aggregate in [false, true, true] {
+            if aggregate {
+                cache.config.dashboard.agg_trade_sources.insert(id.into());
+            }
+            let restored = cache.restore_timeline(&request, true, &[])?;
+            let report = restored.rebuild(request.clone(), true)?;
+            let row = |name: &str| {
+                report
+                    .strategy_points
+                    .iter()
+                    .find(|r| r.strategy == name)
+                    .unwrap()
+            };
+            assert_eq!(report.summary.fill_count, 3);
+            assert_eq!(row(incident_name).summary.fill_count, 2);
+            assert_eq!(row(incident_name).gross_position_value_quote, 0.);
+            assert_eq!(row(system).summary.fill_count, 1);
+            assert_eq!(
+                row(system).gross_position_value_quote,
+                one_day_system.gross_position_value_quote
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn only_reserved_incident_buckets_are_non_cta() {
         let name = "人工误操作_20261226";
         assert_eq!(strategy_from_from_key(&format!("batch_exec:{name}")), name);

@@ -984,7 +984,8 @@ impl NavTimelineCache {
                 current.source_identity == std::fs::read(source.rocksdb_path.join("IDENTITY")).ok(),
                 "Exec database changed; wait for dashboard refresh"
             );
-            let old = &self.sources[&(source.id.clone(), allocation)];
+            let source_key = (source.id.clone(), allocation);
+            let old = &self.sources[&source_key];
             // Funding counts nearby fills on both sides of midnight. Include
             // them for diagnostics while keeping the exact FIFO opening state.
             let opening = from.unwrap_or(i64::MIN);
@@ -1012,7 +1013,7 @@ impl NavTimelineCache {
                     .copied()
                     .filter(|t| window.contains(t))
                     .collect::<Vec<_>>();
-                let input = Sha256::new()
+                let mut input = Sha256::new()
                     .chain_update(b"cold-fifo-5m-v2")
                     .chain_update(generation)
                     .chain_update(DailyFifoStore::fingerprint(self, &source.id)?)
@@ -1025,6 +1026,11 @@ impl NavTimelineCache {
                         from_grid,
                         &cuts,
                     ))?);
+                // Older slots included the manifest digest but cached raw owners.
+                // Retire only those spans, leaving unaffected sources warm.
+                if self.inputs[&source_key].attribution.is_some() {
+                    input.update(b"projected-owners");
+                }
                 Some((Slot::history(&store.0, input), window, cuts))
             } else {
                 None
@@ -1064,13 +1070,9 @@ impl NavTimelineCache {
                     {
                         continue;
                     }
-                    if let Some(side) = validated_fill_side(source, &event)? {
-                        let mut fill = PreparedFill {
-                            side,
-                            liquidity: liquidity_role_for_event(&event, &cold.liquidity_by_order),
-                            event,
-                            initial_position_close: false,
-                        };
+                    if let Some(mut fill) =
+                        PreparedFill::prepare(source, &event, &cold.liquidity_by_order)?
+                    {
                         fill.attribute_initial_position(
                             prepared.strategy_allocation_active,
                             &prepared.initial_states,
@@ -1133,7 +1135,7 @@ impl NavTimelineCache {
                 replayed_fills: 0,
                 retained_from_us: from,
             };
-            sources.insert((source.id.clone(), allocation), Arc::new(built));
+            sources.insert(source_key, Arc::new(built));
         }
         Ok(Self {
             config,
