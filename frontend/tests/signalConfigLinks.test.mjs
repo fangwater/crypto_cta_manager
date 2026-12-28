@@ -2,6 +2,21 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { accountSignalConfigPath } from '../src/lib/signalConfigLinks.ts'
 
+test('RX02 opens Top6 from the account and its active binding only', () => {
+  const source = 'binance_exec_lgq_rx02_27'
+  const path = '/cta/cta-top6/config/'
+  assert.equal(accountSignalConfigPath(source), path)
+  assert.equal(accountSignalConfigPath(source, 'cta-top6-bn-pos'), path)
+  for (const interval of ['1min', '5min', '15min', '1h']) {
+    assert.equal(accountSignalConfigPath(source, `cta-prep03-bn-${interval}-pos`), undefined)
+  }
+  for (const other of ['rx02', 'binance_exec_trade05', 'binance_exec_trade08', 'binance_exec_rx01']) {
+    assert.equal(accountSignalConfigPath(other, 'cta-top6-bn-pos'), undefined)
+  }
+  assert.equal(accountSignalConfigPath('binance_exec_rx03', 'cta-prep02-bn-5min-pos'),
+    '/cta/cta-prep-binance-futures/config/?worker=cta-prep-binance-futures#prep02_binance-futures_5min')
+})
+
 test('domestic paper accounts open the panel of the instance publishing to them', () => {
   assert.equal(accountSignalConfigPath('cn-futures-paper01'), '/cta-cn-futures/cross-sectional/01/')
   assert.equal(accountSignalConfigPath('cn-futures-paper02'), '/cta-cn-futures/time-series/02/')

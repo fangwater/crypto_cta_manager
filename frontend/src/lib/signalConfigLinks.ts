@@ -46,6 +46,12 @@ export function accountSignalConfigPath(sourceId: string, strategyName?: string)
   const paper = PAPER_PANEL_BY_SOURCE[sourceId]
   if (paper) return paperSignalConfigPath(paper, strategyName)
 
+  if (sourceId === 'binance_exec_lgq_rx02_27') {
+    // Stopped Prep03 bindings remain visible for their execution history.
+    if (strategyName !== undefined && strategyName !== 'cta-top6-bn-pos') return undefined
+    return '/cta/cta-top6/config/'
+  }
+
   if (sourceId === 'cta_cross_spread_rx01') {
     let interval = '1min'
     if (strategyName !== undefined) {
