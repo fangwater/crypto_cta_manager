@@ -210,9 +210,6 @@ pub struct DatabaseConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DashboardConfig {
-    /// Host-enforced account visibility cap, including administrators. Normal
-    /// database grants still determine view/configure within this boundary.
-    pub source_viewers: BTreeMap<String, Vec<String>>,
     /// Live sources eligible for the Web switch, defaulting to per-binding TWAP.
     pub strategy_twap_sources: BTreeSet<String>,
     /// Persist disposable five-minute aggregates for these explicit Manager sources.
@@ -458,7 +455,6 @@ impl Default for FundingConfig {
 impl Default for DashboardConfig {
     fn default() -> Self {
         Self {
-            source_viewers: BTreeMap::new(),
             strategy_twap_sources: BTreeSet::new(),
             agg_trade_sources: BTreeSet::new(),
             strategy_twap_minutes: BTreeMap::from([("rbf".into(), 5)]),
@@ -674,19 +670,6 @@ impl AppConfig {
             }
         }
         self.dashboard.overview_export.validate(&self.sources)?;
-        for (source_id, viewers) in &self.dashboard.source_viewers {
-            anyhow::ensure!(
-                self.sources.iter().any(|source| &source.id == source_id)
-                    && !viewers.is_empty()
-                    && viewers.iter().all(|name| {
-                        (3..=64).contains(&name.len())
-                            && name.bytes().all(|c| {
-                                c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'@')
-                            })
-                    }),
-                "dashboard.source_viewers requires configured source IDs and nonempty valid usernames"
-            );
-        }
         for (name, minutes) in &self.dashboard.strategy_twap_minutes {
             anyhow::ensure!(
                 !name.trim().is_empty() && *minutes > 0,
@@ -707,9 +690,8 @@ impl AppConfig {
         }
         for source_id in &self.dashboard.grant_only_sources {
             anyhow::ensure!(
-                self.sources.iter().any(|source| &source.id == source_id)
-                    && !self.dashboard.source_viewers.contains_key(source_id),
-                "dashboard.grant_only_sources requires configured source IDs outside dashboard.source_viewers"
+                self.sources.iter().any(|source| &source.id == source_id),
+                "dashboard.grant_only_sources requires configured source IDs"
             );
         }
         for (username, names) in &self.dashboard.order_strategy_allowlists {
@@ -1315,35 +1297,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn source_visibility_requires_known_sources_and_named_viewers() {
-        let mut config = config_with_sources(vec![source("private", "/account/private")]);
-        config
-            .dashboard
-            .source_viewers
-            .insert("private".into(), vec!["lgq".into()]);
-        config.validate().unwrap();
-        for viewers in [vec![], vec![" lgq".into()], vec!["*".into()]] {
-            config
-                .dashboard
-                .source_viewers
-                .insert("private".into(), viewers);
-            assert!(config.validate().is_err());
-        }
-        config.dashboard.source_viewers = BTreeMap::from([("unknown".into(), vec!["lgq".into()])]);
-        assert!(config.validate().is_err());
+    fn host_viewer_lists_are_rejected() {
+        assert!(
+            toml::from_str::<DashboardConfig>("source_viewers = { private = [\"lgq\"] }").is_err()
+        );
+        assert!(
+            toml::from_str::<DashboardConfig>("nav_overview = { viewer_usernames = [\"lgq\"] }")
+                .is_err()
+        );
     }
 
     #[test]
-    fn grant_only_sources_must_exist_and_have_no_static_viewers() {
+    fn grant_only_sources_must_exist() {
         let mut config = config_with_sources(vec![source("private", "/account/private")]);
         config.dashboard.grant_only_sources.insert("private".into());
         config.validate().unwrap();
-        config
-            .dashboard
-            .source_viewers
-            .insert("private".into(), vec!["lgq".into()]);
-        assert!(config.validate().is_err());
-        config.dashboard.source_viewers.clear();
         config.dashboard.grant_only_sources.insert("unknown".into());
         assert!(config.validate().is_err());
     }

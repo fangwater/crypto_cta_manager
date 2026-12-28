@@ -17,9 +17,6 @@ pub struct Settings {
     pub refresh_secs: u64,
     pub request_timeout_secs: u64,
     pub stale_secs: u64,
-    /// Operator-defined visibility boundary, including administrators. When set,
-    /// this explicit allowlist grants these users access to this provider only.
-    pub viewer_usernames: Vec<String>,
     /// Upstream account IDs temporarily omitted from the monitoring overview.
     /// This changes neither the upstream collector nor its trading account.
     pub excluded_source_ids: BTreeSet<String>,
@@ -35,7 +32,6 @@ impl Default for Settings {
             refresh_secs: 15,
             request_timeout_secs: 10,
             stale_secs: 90,
-            viewer_usernames: vec![],
             excluded_source_ids: BTreeSet::new(),
         }
     }
@@ -81,12 +77,6 @@ impl Settings {
                 && url.query() == Some("source=")
         });
         ensure!(local_detail || remote_detail, "invalid overview detail URL");
-        ensure!(
-            self.viewer_usernames
-                .iter()
-                .all(|name| !name.trim().is_empty() && name.len() <= 128),
-            "invalid overview viewers"
-        );
         ensure!(
             (5..=300).contains(&self.refresh_secs)
                 && (1..=60).contains(&self.request_timeout_secs)
@@ -189,10 +179,6 @@ impl ExternalOverview {
             .filter(|row| !self.settings.excluded_source_ids.contains(&row.source_id))
             .map(|row| self.settings.source_id(&row.source_id))
             .collect()
-    }
-    pub fn user_allowed(&self, user: &AuthUser) -> bool {
-        self.settings.viewer_usernames.is_empty()
-            || self.settings.viewer_usernames.contains(&user.username)
     }
     pub fn owns(&self, source: &str) -> bool {
         source.starts_with(&format!("external:{}:", self.settings.provider_id))
@@ -354,10 +340,10 @@ impl ExternalOverview {
         alerts: &OverviewAlertSettings,
         report: &mut OverviewResponse,
     ) -> Result<()> {
-        if !self.settings.enabled || !self.user_allowed(user) {
+        if !self.settings.enabled {
             return Ok(());
         }
-        let allowed = if user.is_admin() || !self.settings.viewer_usernames.is_empty() {
+        let allowed = if user.is_admin() {
             None
         } else {
             Some(sqlx::query_scalar::<_,String>("SELECT v.source_id FROM cta_external_overview_viewers v JOIN cta_external_overview_accounts a USING(source_id) WHERE v.user_id=$1 AND a.provider_id=$2 AND a.enabled")
@@ -631,7 +617,6 @@ mod tests {
     async fn excluded_accounts_stay_out_of_latest_history_and_warmup() {
         let hub = ExternalOverview::new(Settings {
             enabled: true,
-            viewer_usernames: vec!["lgq".into()],
             excluded_source_ids: BTreeSet::from(["gate_fr_arb04".into(), "gate_fr_arb05".into()]),
             ..Default::default()
         });
@@ -662,7 +647,7 @@ mod tests {
         let user = AuthUser {
             user_id: 3,
             username: "lgq".into(),
-            role: "user".into(),
+            role: "admin".into(),
         };
         for selected in [None, Some(day), None] {
             let mut response = OverviewResponse {
@@ -688,10 +673,9 @@ mod tests {
         assert_eq!(upstream.accounts.len(), 3);
     }
     #[tokio::test]
-    async fn explicit_provider_viewers_exclude_admins_from_rows_dates_and_status() {
+    async fn administrators_see_provider_rows_dates_and_status() {
         let hub = ExternalOverview::new(Settings {
             enabled: true,
-            viewer_usernames: vec!["lgq".into()],
             ..Default::default()
         });
         let time = now_ms();
@@ -707,11 +691,7 @@ mod tests {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgresql://localhost/unused_external_test")
             .unwrap();
-        for (name, role, count) in [
-            ("prc", "admin", 0),
-            ("lgq", "user", 1),
-            ("other", "admin", 0),
-        ] {
+        for (name, role, count) in [("prc", "admin", 1), ("other", "admin", 1)] {
             let user = AuthUser {
                 user_id: 1,
                 username: name.into(),

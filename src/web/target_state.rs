@@ -712,12 +712,8 @@ async fn dispatch(
     }
     enrich(&state, &prepared, completions);
     let visible = session_user.map(|user| {
-        let configured = state.config.sources.iter().map(|s| s.id.clone()).collect();
-        let mut visible = auth::visible_source_boundary(
-            &configured,
-            &state.config.dashboard.source_viewers,
-            Some(&user.username),
-        );
+        let mut visible: BTreeSet<String> =
+            state.config.sources.iter().map(|s| s.id.clone()).collect();
         let grants = catalog.grant_only_viewers.get(&user.user_id);
         visible.retain(|source| {
             !state.targets.grant_only_sources.contains(source)

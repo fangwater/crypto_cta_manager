@@ -455,31 +455,25 @@ pub async fn user_view(pool: &PgPool, user: &AuthUser) -> Result<UserView> {
     })
 }
 
+/// CN Manager access: its host `source_viewers` boundary plus database grants.
+/// Crypto Manager has no host viewer lists and uses grants and roles only.
 pub async fn allowed_source_access(
     pool: &PgPool,
     user: &AuthUser,
     configured_source_ids: &BTreeSet<String>,
     source_viewers: &BTreeMap<String, Vec<String>>,
 ) -> Result<SourceAccess> {
-    allowed_source_access_with_grants(
-        pool,
-        user,
-        configured_source_ids,
-        source_viewers,
-        &BTreeSet::new(),
-    )
-    .await
+    let visible =
+        visible_source_boundary(configured_source_ids, source_viewers, Some(&user.username));
+    allowed_source_access_with_grants(pool, user, &visible, &BTreeSet::new()).await
 }
 
 pub(crate) async fn allowed_source_access_with_grants(
     pool: &PgPool,
     user: &AuthUser,
     configured_source_ids: &BTreeSet<String>,
-    source_viewers: &BTreeMap<String, Vec<String>>,
     grant_only_sources: &BTreeSet<String>,
 ) -> Result<SourceAccess> {
-    let configured_source_ids =
-        visible_source_boundary(configured_source_ids, source_viewers, Some(&user.username));
     let mut access = SourceAccess::default();
     if user.is_admin() {
         access.view = configured_source_ids
@@ -487,7 +481,7 @@ pub(crate) async fn allowed_source_access_with_grants(
             .cloned()
             .collect();
         access.configure = access.view.clone();
-        if access.view == configured_source_ids {
+        if &access.view == configured_source_ids {
             return Ok(access);
         }
     }
@@ -511,9 +505,8 @@ pub(crate) async fn allowed_source_access_with_grants(
     Ok(access)
 }
 
-/// An explicit host boundary cannot be widened by a database grant or role.
-/// Public symbol discovery may only include accounts without a boundary.
-pub fn visible_source_boundary(
+/// An explicit CN host boundary cannot be widened by a database grant or role.
+fn visible_source_boundary(
     configured: &BTreeSet<String>,
     viewers: &BTreeMap<String, Vec<String>>,
     username: Option<&str>,
@@ -944,14 +937,14 @@ mod tests {
                 .is_empty()
         );
         let grant_only = BTreeSet::from(["new-account".into()]);
+        let ungated = configured.clone();
         let configured = configured
             .union(&grant_only)
             .cloned()
             .collect::<BTreeSet<_>>();
         let access =
-            allowed_source_access_with_grants(&pool, &prc, &configured, &viewers, &grant_only)
-                .await?;
-        assert_eq!(access.view, scope);
+            allowed_source_access_with_grants(&pool, &prc, &configured, &grant_only).await?;
+        assert_eq!(access.view, ungated);
         set_source_grants(
             &pool,
             "new-account",
@@ -969,23 +962,19 @@ mod tests {
         )
         .await?;
         let access =
-            allowed_source_access_with_grants(&pool, &prc, &configured, &viewers, &grant_only)
-                .await?;
+            allowed_source_access_with_grants(&pool, &prc, &configured, &grant_only).await?;
         assert!(access.view.contains("new-account"));
-        assert_eq!(access.configure, scope);
+        assert_eq!(access.configure, ungated);
         let access =
-            allowed_source_access_with_grants(&pool, &lgq, &configured, &viewers, &grant_only)
-                .await?;
+            allowed_source_access_with_grants(&pool, &lgq, &configured, &grant_only).await?;
         assert!(access.view.contains("new-account"));
         assert!(!access.configure.contains("new-account"));
         set_source_grants(&pool, "new-account", &[], &configured).await?;
         let access =
-            allowed_source_access_with_grants(&pool, &prc, &configured, &viewers, &grant_only)
-                .await?;
-        assert_eq!(access.view, scope);
+            allowed_source_access_with_grants(&pool, &prc, &configured, &grant_only).await?;
+        assert_eq!(access.view, ungated);
         let access =
-            allowed_source_access_with_grants(&pool, &lgq, &configured, &viewers, &grant_only)
-                .await?;
+            allowed_source_access_with_grants(&pool, &lgq, &configured, &grant_only).await?;
         assert!(!access.view.contains("new-account"));
         crate::postgres::save_source_alias(&pool, "public", Some("  新账户  ")).await?;
         assert_eq!(

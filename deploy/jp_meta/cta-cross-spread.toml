@@ -3,10 +3,6 @@
 # independent empty stores. Old trade08 history/snapshots remain with trade08.
 # No position strategy, binding, or trading process is activated by this file.
 
-[dashboard.source_viewers]
-okex_exec_trade01 = ["lgq"]
-binance_exec_spread01 = ["lgq"]
-
 # One public account, displayed with its saved alias okex_binace_cross_1min.
 # The two source aliases below identify execution processes inside that account.
 # Both native streams feed one execution table at /manager/exec/?group=cross01.

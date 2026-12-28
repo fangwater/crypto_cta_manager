@@ -1,5 +1,8 @@
 # 账户别名与授权
 
+> 2026-12-28 起，Crypto Manager 已移除主机名单 `source_viewers` 与 `viewer_usernames`，
+> 可见范围只由角色和数据库授权决定。以下相关内容仅为历史记录。
+
 2026-10-28 已部署到 jp-meta，发布目录为
 `web-releases/account-alias-20261028T125243Z`。只重启 Manager，CPU 绑定保持 24；
 没有修改账户可见授权、主机 TOML 或交易服务。

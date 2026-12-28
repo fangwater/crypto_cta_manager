@@ -1066,7 +1066,6 @@ async fn manager_source_access(
         pool,
         user,
         configured,
-        &config.dashboard.source_viewers,
         &config.dashboard.grant_only_sources,
     )
     .await?;
@@ -1202,20 +1201,14 @@ fn source_id_from_path(path: &str) -> Option<&str> {
 }
 
 async fn session_user_view(state: &WebState, user: &AuthUser) -> Result<auth::UserView, ApiError> {
-    let configured = state
-        .config
-        .sources
-        .iter()
-        .map(|source| source.id.clone())
-        .collect();
-    let boundary = auth::visible_source_boundary(
-        &configured,
-        &state.config.dashboard.source_viewers,
-        Some(&user.username),
-    );
     let mut view = auth::user_view(&state.pool, user).await?;
-    view.source_grants
-        .retain(|grant| boundary.contains(&grant.source_id));
+    view.source_grants.retain(|grant| {
+        state
+            .config
+            .sources
+            .iter()
+            .any(|source| source.id == grant.source_id)
+    });
     Ok(view)
 }
 
@@ -1590,11 +1583,7 @@ async fn external_overview_access(
         NO_STORE,
         Json({
             let mut rows = vec![];
-            for provider in state
-                .external_overviews
-                .iter()
-                .filter(|p| p.user_allowed(&user))
-            {
+            for provider in state.external_overviews.iter() {
                 if let serde_json::Value::Array(accounts) = provider.access(&state.pool).await? {
                     rows.extend(accounts);
                 }
@@ -1650,11 +1639,7 @@ async fn save_external_overview_access(
     if !user.is_admin() {
         return Ok(forbidden("administrator permission required"));
     }
-    let Some(provider) = state
-        .external_overviews
-        .iter()
-        .find(|p| p.owns(&source_id) && p.user_allowed(&user))
-    else {
+    let Some(provider) = state.external_overviews.iter().find(|p| p.owns(&source_id)) else {
         return Ok(forbidden("external account access is restricted"));
     };
     match provider
@@ -1839,17 +1824,17 @@ async fn list_symbols(
                 Err(_) => return internal_error(),
             }
         }
+        // Account visibility comes only from roles and database grants, so an
+        // anonymous caller has none.
         None => {
-            let mut visible = auth::visible_source_boundary(
-                &configured,
-                &state.config.dashboard.source_viewers,
-                None,
+            return (
+                StatusCode::UNAUTHORIZED,
+                NO_STORE,
+                Json(ErrorResponse {
+                    error: "login required".into(),
+                }),
             )
-            .difference(&state.config.dashboard.grant_only_sources)
-            .cloned()
-            .collect();
-            crate::managed_accounts::scope_access(&state.config, &mut visible);
-            visible
+                .into_response();
         }
     };
     if selected_source_ids.iter().any(|id| !visible.contains(id)) {

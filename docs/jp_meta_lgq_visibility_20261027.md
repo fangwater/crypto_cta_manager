@@ -1,5 +1,8 @@
 # jp-meta 本地 CTA 可见范围与临时统计排除
 
+> 2026-12-28 起，Crypto Manager 已移除主机名单 `source_viewers` 与 `viewer_usernames`，
+> 可见范围只由角色和数据库授权决定。以下相关内容仅为历史记录。
+
 按 2026-10-27 操作员要求，以下来源仅允许 `lgq` 在 jp-meta Manager 查看，
 `prc` 即使是管理员也不能访问：
 

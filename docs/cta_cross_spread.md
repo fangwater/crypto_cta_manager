@@ -1,5 +1,8 @@
 # OKX / Binance Spread account
 
+> 2026-12-28 起，Crypto Manager 已移除主机名单 `source_viewers` 与 `viewer_usernames`，
+> 可见范围只由角色和数据库授权决定。以下相关内容仅为历史记录。
+
 2026-11-04: the public alias is `okex_binace_cross`, with the fixed-frequency
 suffix removed. Daily profit aggregates legs from the same Shanghai trading day;
 independent exchange update timestamps need not match to the millisecond. The

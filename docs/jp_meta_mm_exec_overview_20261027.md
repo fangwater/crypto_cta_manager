@@ -1,5 +1,8 @@
 # jp-meta MM / SG Exec 总览接入与 lgq 可见范围
 
+> 2026-12-28 起，Crypto Manager 已移除主机名单 `source_viewers` 与 `viewer_usernames`，
+> 可见范围只由角色和数据库授权决定。以下相关内容仅为历史记录。
+
 按 2026-10-27 操作员要求，在 jp-meta 总览加入 `okex_mm_alpha`、
 `bybit_mm_alpha` 和 SG `bybit_exec_trade01`，与现有 FR 一同仅向 `lgq` 展示。
 `prc` 当前为管理员，因此原来的“管理员可见全部外部账户”逻辑不足以满足

@@ -1195,20 +1195,21 @@ sides remain unknown, and partial leverage cannot establish a below-limit alert.
 By operator request on 2026-10-27, jp-meta also aggregates `okex_mm_alpha`,
 `bybit_mm_alpha` and SG's `bybit_exec_trade01` through independent HTTP summary
 providers. NAV retains MM's existing PnL model; SG owns its own Exec calculation.
-Provider `viewer_usernames = ["lgq"]` is an explicit visibility boundary for all
-these accounts and FR, including against administrator `prc`. Apply it before
-returning rows, totals, dates, provider status or access metadata. Never treat
-administrator status as an override to that host-defined boundary. The optional
+The optional
 CTA `/api/integrations/account-overview` requires its separate host-only Bearer
 token and an explicit export source list; never export external providers again.
-By operator request on 2026-10-27, jp-meta local sources `binance_exec_trade06`
-(`lgq_cta_RX01`), `binance_exec_trade07` (`lgq_cta_RX03`),
-`binance_exec_trade08` (`lgq_ltp_81857`) and `binance_exec_rx04_5m05`
-(`RX04 5min`) are also visible only to `lgq`, including against admin `prc`.
-`dashboard.source_viewers` caps ordinary database grants and administrator
-access on lists, source APIs, grant metadata and direct Exec gateway checks.
-Grant replacement must retain hidden-source grants. This visibility boundary
-does not change machine publishers or strategy publication authorization.
+By operator instruction on 2026-12-28, Crypto Manager has no host viewer lists:
+`dashboard.source_viewers` and provider `viewer_usernames` are removed. Account
+visibility comes only from roles and database grants
+(`cta_user_source_permissions`, `cta_external_overview_viewers`) edited on the
+权限管理 page without a restart. Administrators see every account except
+`grant_only_sources`, which still need an explicit grant. `/api/symbols` requires
+login. Before deploying this binary to a host, delete both keys from its live
+TOML (including an empty `[dashboard.source_viewers]` table); they are rejected
+as unknown fields. On jp-meta, `fanghaizhou` is the administrator and `prc` is an
+ordinary user with configure grants on trade01–04. CN Manager keeps its own
+independent `source_viewers` setting. Grant replacement must retain
+hidden-source grants.
 Gate `gate_fr_arb04` and `gate_fr_arb05` are temporarily excluded from the
 jp-meta monitoring overview using `dashboard.nav_overview.excluded_source_ids`;
 preserve upstream collection and history. Other accounts still require complete
