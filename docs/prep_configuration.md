@@ -17,16 +17,23 @@ identity and have no Top6 link.
 The RX01 account (`binance_exec_rx01`) and its `cta-perp01-bn-pos` binding
 open the read-only S41 monitor at `/cta/cta-perp01/config/`. Access requires
 RX01 configure permission. The 18 coefficients are the arithmetic means of
-each symbol's signed, volatility-scaled next-bar positions. The worker has no
-publisher in signal-only mode. The binding has zero shares and no allocation.
+each symbol's signed, volatility-scaled next-bar positions. The binding has zero
+shares and no allocation.
 
 RX03 (`binance_exec_rx03`) and its `cta-perp02-bn-pos` binding open
 `/cta/cta-perp02/config/`. The page and signal data require RX03 configure
 permission. Perp02 runs only the BTCUSDT (89), ETHUSDT (14) and SOLUSDT (37)
 factor lists from Perp01, with the same signs, weights and bar timing. Its
 market replay and signal files are independent. The RX03 binding has zero
-shares and retains the `lgq_grid_prep_rx03` order template. The worker has
-publication disabled and no sizing.
+shares and retains the `lgq_grid_prep_rx03` order template.
+
+Both workers publish full strategy templates to the local Manager through
+the jp-meta gateway. The initial template uses 1 USDT per unit of coefficient
+per symbol and a zero adjustment threshold. Base quantity uses the close of
+the latest completed bar at that symbol’s shortest factor interval. The
+read-only panels show publication status and the latest acknowledgement.
+Manager retains the templates and excludes zero-share bindings from Exec
+delivery. Check the template sizing before increasing shares.
 
 The cross-market Spread account `cta_cross_spread_rx01` remains separate.
 Routing checks the stable source ID and exact strategy name.
@@ -52,7 +59,7 @@ orders at 04:01 UTC. After reconfirming the result, the 13 stopped bindings
 were removed. Historical targets and fills retain their original identities.
 The private rule backup, checksum list and receipts are on jp-meta under
 `~/crypto_cta_manager/maintenance-backups/rx01-rx03-prep-20261228T0327Z/`.
-Both replacements are restricted to signal verification.
+The two replacement strategies publish while both accounts remain at zero shares.
 
 ## Spread configuration
 
