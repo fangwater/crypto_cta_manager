@@ -20,11 +20,33 @@ RX01 configure permission. The 18 coefficients are the arithmetic means of
 each symbol's signed, volatility-scaled next-bar positions. The worker has no
 publisher in signal-only mode. The binding has zero shares and no allocation.
 
-RX01 Prep01 (4 combinations, 259 factors) and RX03 Prep02 (9 combinations,
-197 factors) were archived and retired on 2026-12-28. The stopped bindings
-retain their historical names and no longer link to the signal editor. RX03
-has no replacement strategy. Route by the stable source ID and exact strategy
-name. The cross-market Spread account `cta_cross_spread_rx01` remains separate.
+The cross-market Spread account `cta_cross_spread_rx01` remains separate.
+Routing checks the stable source ID and exact strategy name.
+
+## RX01 and RX03 retirement on 2026-12-28 UTC
+
+| Account | Retired rule set | Combinations | Factor rows | Remaining bindings |
+| --- | --- | ---: | ---: | --- |
+| RX01 | Prep01, single pool | 4 | 259 | Perp01 at zero shares |
+| RX03 | Prep02, top-5, top-20 and last-20 | 9 | 197 | None |
+
+The 13 combinations were archived before disabling publication. Saving zero
+shares kept the original strategy names for the exit. RX01 used the existing
+finite-requote grid for the exit. Two RX03 strategies used the zero-tolerance
+CTaker template to reduce AXS and XRP below the grid tolerance. After Exec
+reported no outstanding work, the remaining Binance USDT perpetual quantities
+were closed on RapidX by explicit symbol. All 42 final reduce-only orders were
+verified by order ID and filled quantity. Account-level closes have no inferred
+strategy attribution.
+
+Both accounts showed zero exchange positions, open orders and conditional
+orders at 04:01 UTC. After reconfirming the result, the 13 stopped bindings
+were removed. Historical targets and fills retain their original identities.
+The private rule backup, checksum list and receipts are on jp-meta under
+`~/crypto_cta_manager/maintenance-backups/rx01-rx03-prep-20261228T0327Z/`.
+The replacement has no live sizing or automatic publication.
+
+## Spread configuration
 
 Spread uses `/cta/cta-prep-binance-futures/config/` with `?worker=cta-factor-spread` and hash
 `okex-futures_binance-futures_<frequency>`. Its account button opens 1min;
