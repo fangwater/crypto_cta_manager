@@ -1,10 +1,21 @@
-# Prep and Spread configuration navigation
+# Prep, Spread and Top6 configuration navigation
 
-Last updated: 2026-11-10 UTC.
+Updated 2026-12-28 UTC.
 
 The Manager account card, account overview and strategy binding cards expose a
-“信号配置” link for accounts with configure access. Account links select 1min;
-each strategy link selects its own frequency.
+“信号配置” link for accounts with configure access.
+
+On jp-meta, `binance_exec_lgq_rx02_27` and its `cta-top6-bn-pos` binding open
+`/cta/cta-top6/config/` on the current gateway. The panel requires configure
+access to RX02, independently of Prep and Spread. It displays the six symbols,
+factor contributions and publishing status. The Top6 process reloads the
+publishing switch, notional per symbol and minimum adjustment amount. Pausing
+publication leaves existing targets in effect. Use the binding's “停止并清仓”
+action to send zero targets. The four stopped Prep03 bindings retain historical
+identity and have no Top6 link.
+
+For Prep and Spread, account links select 1min and strategy links select their
+own frequency.
 
 | Stable Exec source | Prep group | Frequencies |
 | --- | --- | --- |
@@ -12,7 +23,7 @@ each strategy link selects its own frequency.
 | `binance_exec_rx03` | `prep02` | 1min, 5min, 15min |
 | `cta_cross_spread_rx01` (combined account `okex_binace_cross`) | `spread01` | 1min, 5min, 15min, 1h |
 
-Links use the current gateway origin and the shared editor at
+Prep links use the current gateway origin and the shared editor at
 `/cta/cta-prep-binance-futures/config/?worker=cta-prep-binance-futures`.
 Prep01 hash names are `binance-futures_<frequency>`; Prep02 hash names are
 `prep02_binance-futures_<frequency>`. Account labels and retired gateway slots
