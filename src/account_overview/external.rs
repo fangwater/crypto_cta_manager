@@ -514,9 +514,13 @@ impl ExternalOverview {
     }
 }
 
+/// Independent hosts' clocks differ slightly, so a fast fetch may carry a
+/// timestamp just ahead of the local clock.
+const MAX_CLOCK_SKEW_MS: i64 = 5_000;
+
 fn validate_report(report: &Upstream, time: i64, date: Option<&str>) -> Result<()> {
     ensure!(
-        (0..=120_000).contains(&(time - report.generated_at_ms)),
+        (-MAX_CLOCK_SKEW_MS..=120_000).contains(&(time - report.generated_at_ms)),
         "external report time is stale or future"
     );
     ensure!(
@@ -740,6 +744,10 @@ mod tests {
         assert!(validate_report(&r, 1000, None).is_err());
         r.accounts.pop();
         assert!(validate_report(&r, 200000, None).is_err());
+        assert!(validate_report(&r, 940, None).is_ok());
+        r.generated_at_ms = 1000 + MAX_CLOCK_SKEW_MS + 1;
+        assert!(validate_report(&r, 1000, None).is_err());
+        r.generated_at_ms = 1000;
         r.accounts[0].equity = Some(f64::NAN);
         assert!(validate_report(&r, 1000, None).is_err());
         r.accounts[0].equity = Some(100.0);

@@ -31,9 +31,11 @@ el01 cta_web -> 127.0.0.1:18211 -> SSH 隧道 -> jp-meta 127.0.0.1:18201
 - el01 数据库已显式执行 `scripts/apply_external_overview_schema.sql`。
 - 导出接口把 Exec 合约标签（如 `binance-futures`）转换为汇总约定的交易所名
   （`binance`）；原样导出会被接收端校验拒绝整份报告。
-- el01 仍运行动态 Paced（`5c07142`）之前的 Manager，数据库没有
-  `paced_twap_minutes` 列。在显式执行对应表结构维护之前，不要把 `main` 的
-  `cta_web` 部署到 el01，否则启动失败。本次接入不更换 el01 程序。
+- el01 于同日执行 `scripts/apply_dynamic_paced_twap_schema.sql` 后升级到当前
+  `main`；此前缺少 `paced_twap_minutes` 列会使新程序启动失败。el01 多数 Exec
+  尚未验证支持按次指定的 Paced 分钟数，发布时不要填写。
+- 两台主机时钟相差约 60 毫秒，接收端允许报告时间最多超前 5 秒，否则快速
+  返回的报告会被当作未来数据拒绝，页面在实时与过期之间跳变。
 
 隧道中断时，el01 保留最后一次成功的数据并标记过期，不影响本机账户、目标
 发布或交易。
