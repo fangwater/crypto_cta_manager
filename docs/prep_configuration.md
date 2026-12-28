@@ -20,6 +20,14 @@ RX01 configure permission. The 18 coefficients are the arithmetic means of
 each symbol's signed, volatility-scaled next-bar positions. The worker has no
 publisher in signal-only mode. The binding has zero shares and no allocation.
 
+RX03 (`binance_exec_rx03`) and its `cta-perp02-bn-pos` binding open
+`/cta/cta-perp02/config/`. The page and signal data require RX03 configure
+permission. Perp02 runs only the BTCUSDT (89), ETHUSDT (14) and SOLUSDT (37)
+factor lists from Perp01, with the same signs, weights and bar timing. Its
+market replay and signal files are independent. The RX03 binding has zero
+shares and retains the `lgq_grid_prep_rx03` order template. The worker has
+publication disabled and no sizing.
+
 The cross-market Spread account `cta_cross_spread_rx01` remains separate.
 Routing checks the stable source ID and exact strategy name.
 
@@ -28,7 +36,7 @@ Routing checks the stable source ID and exact strategy name.
 | Account | Retired rule set | Combinations | Factor rows | Remaining bindings |
 | --- | --- | ---: | ---: | --- |
 | RX01 | Prep01, single pool | 4 | 259 | Perp01 at zero shares |
-| RX03 | Prep02, top-5, top-20 and last-20 | 9 | 197 | None |
+| RX03 | Prep02, top-5, top-20 and last-20 | 9 | 197 | Perp02 at zero shares |
 
 The 13 combinations were archived before disabling publication. Saving zero
 shares kept the original strategy names for the exit. RX01 used the existing
@@ -44,7 +52,7 @@ orders at 04:01 UTC. After reconfirming the result, the 13 stopped bindings
 were removed. Historical targets and fills retain their original identities.
 The private rule backup, checksum list and receipts are on jp-meta under
 `~/crypto_cta_manager/maintenance-backups/rx01-rx03-prep-20261228T0327Z/`.
-The replacement has no live sizing or automatic publication.
+Both replacements are restricted to signal verification.
 
 ## Spread configuration
 

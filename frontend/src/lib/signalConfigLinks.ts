@@ -46,6 +46,11 @@ export function accountSignalConfigPath(sourceId: string, strategyName?: string)
     return '/cta/cta-perp01/config/'
   }
 
+  if (sourceId === 'binance_exec_rx03') {
+    if (strategyName !== undefined && strategyName !== 'cta-perp02-bn-pos') return undefined
+    return '/cta/cta-perp02/config/'
+  }
+
   if (sourceId === 'binance_exec_lgq_rx02_27') {
     // Stopped Prep03 bindings remain visible for their execution history.
     if (strategyName !== undefined && strategyName !== 'cta-top6-bn-pos') return undefined

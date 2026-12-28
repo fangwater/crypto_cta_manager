@@ -15,12 +15,25 @@ test('RX02 opens Top6 from the account and its active binding only', () => {
   }
 })
 
+test('RX03 opens Perp02 only for its account and matching strategy', () => {
+  const source = 'binance_exec_rx03'
+  const strategy = 'cta-perp02-bn-pos'
+  const path = '/cta/cta-perp02/config/'
+  assert.equal(accountSignalConfigPath(source), path)
+  assert.equal(accountSignalConfigPath(source, strategy), path)
+  for (const other of ['rx03', 'binance_exec_trade07', 'binance_exec_rx01', 'binance_exec_lgq_rx02_27', 'cta_cross_spread_rx01']) {
+    assert.equal(accountSignalConfigPath(other, strategy), undefined)
+  }
+  for (const name of ['cta-perp01-bn-pos', 'cta-top6-bn-pos', 'cta-perp02-bn-pos-old']) {
+    assert.equal(accountSignalConfigPath(source, name), undefined)
+  }
+})
+
 test('RX01 shows Perp01 only and retired RX01/RX03 bindings have no editor', () => {
   const path = '/cta/cta-perp01/config/'
   const strategy = 'cta-perp01-bn-pos'
   assert.equal(accountSignalConfigPath('binance_exec_rx01'), path)
   assert.equal(accountSignalConfigPath('binance_exec_rx01', strategy), path)
-  assert.equal(accountSignalConfigPath('binance_exec_rx03'), undefined)
   for (const source of ['binance_exec_rx03', 'binance_exec_trade06', 'binance_exec_lgq_rx02_27', 'cta_cross_spread_rx01']) {
     assert.equal(accountSignalConfigPath(source, strategy), undefined)
   }
