@@ -2,42 +2,31 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { accountSignalConfigPath } from '../src/lib/signalConfigLinks.ts'
 
-test('RX02 opens Top6 from the account and its active binding only', () => {
-  const source = 'binance_exec_lgq_rx02_27'
-  const path = '/cta/cta-top6/config/'
-  assert.equal(accountSignalConfigPath(source), path)
-  assert.equal(accountSignalConfigPath(source, 'cta-top6-bn-pos'), path)
-  for (const interval of ['1min', '5min', '15min', '1h']) {
-    assert.equal(accountSignalConfigPath(source, `cta-prep03-bn-${interval}-pos`), undefined)
-  }
-  for (const other of ['rx02', 'binance_exec_trade05', 'binance_exec_trade08', 'binance_exec_rx01']) {
-    assert.equal(accountSignalConfigPath(other, 'cta-top6-bn-pos'), undefined)
-  }
-})
-
-test('RX03 opens Perp02 only for its account and matching strategy', () => {
-  const source = 'binance_exec_rx03'
-  const strategy = 'cta-perp02-bn-pos'
-  const path = '/cta/cta-perp02/config/'
-  assert.equal(accountSignalConfigPath(source), path)
-  assert.equal(accountSignalConfigPath(source, strategy), path)
-  for (const other of ['rx03', 'binance_exec_trade07', 'binance_exec_rx01', 'binance_exec_lgq_rx02_27', 'cta_cross_spread_rx01']) {
-    assert.equal(accountSignalConfigPath(other, strategy), undefined)
-  }
-  for (const name of ['cta-perp01-bn-pos', 'cta-top6-bn-pos', 'cta-perp02-bn-pos-old']) {
-    assert.equal(accountSignalConfigPath(source, name), undefined)
+test('Perp configuration follows the exact source and active strategy', () => {
+  const mappings = [
+    ['binance_exec_rx01', 'cta-perp-s41-bn-pos', 's41'],
+    ['binance_exec_lgq_rx02_27', 'cta-top6-bn-pos', 'top6'],
+    ['binance_exec_rx03', 'cta-perp-s41-btc-eth-sol-bnb-bn-pos', 's41-btc-eth-sol-bnb'],
+  ]
+  for (const [source, strategy, profile] of mappings) {
+    const path = `/cta/cta-perp-${profile}/config/`
+    assert.equal(accountSignalConfigPath(source), path)
+    assert.equal(accountSignalConfigPath(source, strategy), path)
+    for (const [other, cross] of mappings) {
+      if (other !== source) assert.equal(accountSignalConfigPath(source, cross), undefined)
+    }
+    for (const retired of ['cta-perp01-bn-pos', 'cta-perp02-bn-pos', strategy + '-old']) {
+      assert.equal(accountSignalConfigPath(source, retired), undefined)
+    }
+    for (const other of ['rx02', 'binance_exec_trade05', 'binance_exec_trade06', 'binance_exec_trade07', 'cta_cross_spread_rx01']) {
+      assert.equal(accountSignalConfigPath(other, strategy), undefined)
+    }
   }
 })
 
-test('RX01 shows Perp01 only and retired RX01/RX03 bindings have no editor', () => {
-  const path = '/cta/cta-perp01/config/'
-  const strategy = 'cta-perp01-bn-pos'
-  assert.equal(accountSignalConfigPath('binance_exec_rx01'), path)
-  assert.equal(accountSignalConfigPath('binance_exec_rx01', strategy), path)
-  for (const source of ['binance_exec_rx03', 'binance_exec_trade06', 'binance_exec_lgq_rx02_27', 'cta_cross_spread_rx01']) {
-    assert.equal(accountSignalConfigPath(source, strategy), undefined)
-  }
+test('retired Prep and Spread keep their historical routing boundaries', () => {
   for (const period of ['1min', '5min', '15min', '1h']) {
+    assert.equal(accountSignalConfigPath('binance_exec_lgq_rx02_27', `cta-prep03-bn-${period}-pos`), undefined)
     assert.equal(accountSignalConfigPath('binance_exec_rx01', `cta-prep01-bn-${period}-pos`), undefined)
     for (const pool of ['', 'top-5-', 'top-20-', 'last-20-']) {
       assert.equal(accountSignalConfigPath('binance_exec_rx03', `cta-${pool}prep02-bn-${period}-pos`), undefined)

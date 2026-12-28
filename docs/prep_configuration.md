@@ -5,35 +5,33 @@ Updated 2026-12-28 UTC.
 The Manager account card, account overview and strategy binding cards expose a
 “信号配置” link for accounts with configure access.
 
-On jp-meta, `binance_exec_lgq_rx02_27` and its `cta-top6-bn-pos` binding open
-`/cta/cta-top6/config/` on the current gateway. The panel requires configure
-access to RX02, independently of Prep and Spread. It displays the six symbols,
-factor contributions and publishing status. The Top6 process reloads the
-publishing switch, notional per symbol and minimum adjustment amount. Pausing
-publication leaves existing targets in effect. Use the binding's “停止并清仓”
-action to send zero targets. The four stopped Prep03 bindings retain historical
-identity and have no Top6 link.
+## Perp strategy configuration on jp-meta
 
-The RX01 account (`binance_exec_rx01`) and its `cta-perp01-bn-pos` binding
-open the read-only S41 monitor at `/cta/cta-perp01/config/`. Access requires
-RX01 configure permission. The 18 coefficients are the arithmetic means of
-each symbol's signed, volatility-scaled next-bar positions. The binding has zero
-shares and no allocation.
+All three profiles use the same editable CTA 配置中心 and the same Perp
+backend. A configure grant for the specific source is required for the page,
+status, validation and writes. Routing requires the exact source and current
+publisher. The historical numbered Perp entries have no editor.
 
-RX03 (`binance_exec_rx03`) and its `cta-perp02-bn-pos` binding open
-`/cta/cta-perp02/config/`. The page and signal data require RX03 configure
-permission. Perp02 runs only the BTCUSDT (89), ETHUSDT (14) and SOLUSDT (37)
-factor lists from Perp01, with the same signs, weights and bar timing. Its
-market replay and signal files are independent. The RX03 binding has zero
-shares and retains the `lgq_grid_prep_rx03` order template.
+| Account | Publisher | Symbols | Factors | Shares | Configuration |
+| --- | --- | ---: | ---: | ---: | --- |
+| RX01 | `cta-perp-s41-bn-pos` | 18 | 220 | 0 | `/cta/cta-perp-s41/config/` |
+| RX02 | `cta-top6-bn-pos` | 6 | 117 | 1 | `/cta/cta-perp-top6/config/` |
+| RX03 | `cta-perp-s41-btc-eth-sol-bnb-bn-pos` | 4 | 149 | 0 | `/cta/cta-perp-s41-btc-eth-sol-bnb/config/` |
 
-Both workers publish full strategy templates to the local Manager through
-the jp-meta gateway. The initial template uses 1 USDT per unit of coefficient
-per symbol and a zero adjustment threshold. Base quantity uses the close of
-the latest completed bar at that symbol’s shortest factor interval. The
-read-only panels show publication status and the latest acknowledgement.
-Manager retains the templates and excludes zero-share bindings from Exec
-delivery. Check the template sizing before increasing shares.
+RX02 retains its live Top6 ID, 1,000 USDT per symbol and 20 USDT adjustment
+threshold. The two S41 portfolios use independent settings and persist
+separate holdings, minutes, delivery records and edits. RX03 uses the same
+BTC (89), ETH (14), SOL (37) and BNB (9) definitions as the full S41 book.
+Each symbol averages its active, signed and volatility-scaled next-bar targets.
+Each S41 template starts at 1 USDT per unit of coefficient per symbol with a
+zero adjustment threshold, using the latest close at its shortest active
+interval. Check the amount before increasing shares. Zero-share bindings
+retain the Manager template without delivering a target to Exec.
+
+The editor saves the current frequency's factor choices and signs. The switch,
+notional and adjustment threshold apply across frequencies for this profile.
+Pausing publication leaves the previous template in effect. Account shares
+remain in Manager. Historical records retain their original identifiers.
 
 The cross-market Spread account `cta_cross_spread_rx01` remains separate.
 Routing checks the stable source ID and exact strategy name.
@@ -42,8 +40,8 @@ Routing checks the stable source ID and exact strategy name.
 
 | Account | Retired rule set | Combinations | Factor rows | Remaining bindings |
 | --- | --- | ---: | ---: | --- |
-| RX01 | Prep01, single pool | 4 | 259 | Perp01 at zero shares |
-| RX03 | Prep02, top-5, top-20 and last-20 | 9 | 197 | Perp02 at zero shares |
+| RX01 | Prep01, single pool | 4 | 259 | Perp S41 at zero shares |
+| RX03 | Prep02, top-5, top-20 and last-20 | 9 | 197 | Perp S41 (BTC, ETH, SOL, BNB) at zero shares |
 
 The 13 combinations were archived before disabling publication. Saving zero
 shares kept the original strategy names for the exit. RX01 used the existing

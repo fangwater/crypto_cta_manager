@@ -41,6 +41,18 @@ deployment procedure.
 
 ## Crypto and CN Manager frontend
 
+Keep Crypto Manager’s “信号配置” links connected to the existing editable
+CTA 配置中心 for the account's active strategy. Reuse its layout, controls,
+validation and save workflow when changing strategies or publishers. Never
+replace this editor with a separate read-only page or a signal preview.
+Zero shares and signal verification do not change the editing workflow.
+Verify account permissions and the active configuration's read, validate,
+save and reload paths before reporting a switch complete.
+Use descriptive Perp profile names (Top6, S41 or S41 with its symbol subset).
+Keep one Perp implementation and one editor. Isolate each profile's account,
+authorization, configuration, publication and position history. Never assign
+a retired publisher's history to a new profile.
+
 Crypto CTA Manager owns the frontend and its browser API contract. CN Manager
 uses the same frontend entry point, pages, navigation, layouts and interactions.
 Implement domestic adaptations in the CN backend under `src/native_futures/`.

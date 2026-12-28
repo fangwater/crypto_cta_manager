@@ -37,24 +37,20 @@ function paperSignalConfigPath(panel: PaperPanel, strategyName?: string) {
   return product === panel.root ? base : `${base}products/${product}/`
 }
 
+const PERP_BY_SOURCE = new Map([
+  ['binance_exec_rx01', { profile: 's41', strategy: 'cta-perp-s41-bn-pos' }],
+  ['binance_exec_lgq_rx02_27', { profile: 'top6', strategy: 'cta-top6-bn-pos' }],
+  ['binance_exec_rx03', { profile: 's41-btc-eth-sol-bnb', strategy: 'cta-perp-s41-btc-eth-sol-bnb-bn-pos' }],
+])
+
 export function accountSignalConfigPath(sourceId: string, strategyName?: string) {
   const paper = PAPER_PANEL_BY_SOURCE[sourceId]
   if (paper) return paperSignalConfigPath(paper, strategyName)
 
-  if (sourceId === 'binance_exec_rx01') {
-    if (strategyName !== undefined && strategyName !== 'cta-perp01-bn-pos') return undefined
-    return '/cta/cta-perp01/config/'
-  }
-
-  if (sourceId === 'binance_exec_rx03') {
-    if (strategyName !== undefined && strategyName !== 'cta-perp02-bn-pos') return undefined
-    return '/cta/cta-perp02/config/'
-  }
-
-  if (sourceId === 'binance_exec_lgq_rx02_27') {
-    // Stopped Prep03 bindings remain visible for their execution history.
-    if (strategyName !== undefined && strategyName !== 'cta-top6-bn-pos') return undefined
-    return '/cta/cta-top6/config/'
+  const perp = PERP_BY_SOURCE.get(sourceId)
+  if (perp) {
+    if (strategyName !== undefined && strategyName !== perp.strategy) return undefined
+    return `/cta/cta-perp-${perp.profile}/config/`
   }
 
   if (sourceId === 'cta_cross_spread_rx01') {
