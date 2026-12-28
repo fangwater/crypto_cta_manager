@@ -100,13 +100,25 @@ pub(crate) async fn timeline(
         Err(error) => return unavailable(&error.to_string()),
     };
     let assemble = async {
-        let prices = prices(market, &selected, start_us, end_us).await?;
+        // Replay the prefix off the HTTP runtime, then reuse its exact gross
+        // lots and open costs after the provider caps the end of the window.
+        let anchor = anchor.clone();
+        let (anchor, fills, opening, active) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let opening = inventory_ledgers(&anchor, &fills, start_us.saturating_sub(1), Some(&selected))?;
+            let window = fills.iter().filter(|f| {
+                f.key_us > anchor.trades_key && (start_us..=end_us).contains(&f.received_us)
+                    && selected.contains(&(f.venue.clone(), f.symbol.clone()))
+            });
+            let active = priced_markets(&opening, window);
+            Ok((anchor, fills, opening, active))
+        }).await??;
+        let prices = prices(market, &active, start_us, end_us).await?;
         let end_us = covered_end(&prices, end_us);
         ensure!(end_us >= start_us, "分钟行情尚未覆盖所选起点；请稍后重试");
         let fills: Vec<_> = fills.into_iter().filter(|f| f.received_us <= end_us).collect();
         // Every traded contract, not only fills without counter fees: the rate
         // model is also shown beside actual fees for comparison.
-        let traded: Vec<_> = selected
+        let traded: Vec<_> = active
             .into_iter()
             .filter(|(venue, symbol)| {
                 fills.iter().any(|f| {
@@ -128,7 +140,6 @@ pub(crate) async fn timeline(
                 }
             }
         }
-        let anchor = anchor.clone();
         let symbols = symbols.to_vec();
         tokio::task::spawn_blocking(move || build_selected(Inputs {
             anchor: &anchor,
@@ -139,7 +150,7 @@ pub(crate) async fn timeline(
             end_us,
             source_through_us: through_us,
             max_points,
-        }, &symbols, curves, interval_us)).await?
+        }, &symbols, curves, interval_us, opening)).await?
     }.await;
     match assemble {
         Ok(report) => report,

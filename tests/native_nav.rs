@@ -34,6 +34,11 @@ impl CnFuturesMarket for Market {
         r: Request<GetMinuteBarsRequest>,
     ) -> Result<Response<GetMinuteBarsResponse>, Status> {
         let r = r.into_inner();
+        if r.contract == "IC2612" {
+            return Err(Status::not_found(
+                "CFFEX IC2612: no rows in the requested range",
+            ));
+        }
         let bars = (-1..4)
             .filter_map(|i| {
                 let open = BASE / 1000 + i * 60_000;
@@ -138,6 +143,7 @@ async fn rates(
 /// `strategy` one microsecond later.
 fn trade(
     db: &rocksdb::DB,
+    market: &str,
     seq: i64,
     side: Side,
     offset: Offset,
@@ -148,7 +154,7 @@ fn trade(
     commission: Option<f64>,
 ) {
     let order = fixture::Order::new(
-        "SHFE:cu2612",
+        market,
         trading_day,
         "ctp:1:2",
         &seq.to_string(),
@@ -560,6 +566,7 @@ async fn native_nav_http_preserves_gross_anchor_permissions_fee_history_and_trad
     .await?;
     trade(
         &db,
+        "SHFE:cu2612",
         12,
         Side::Buy,
         Offset::Open,
@@ -571,6 +578,7 @@ async fn native_nav_http_preserves_gross_anchor_permissions_fee_history_and_trad
     );
     trade(
         &db,
+        "SHFE:cu2612",
         14,
         Side::Sell,
         Offset::CloseToday,
@@ -760,6 +768,57 @@ async fn native_nav_http_preserves_gross_anchor_permissions_fee_history_and_trad
         terminal(&rebased.curves[0], wire::Metric::NavAfterFee),
         97.0
     );
+    // An unregistered contract was opened and closed before the window.
+    // Its feed always returns NOT_FOUND. Both views still mark the copper
+    // hedge, and must reject any window which includes the missing IC trade.
+    for (seq, side, offset, price, seconds) in [
+        (15, Side::Buy, Offset::Open, 6000., 130),
+        (16, Side::Sell, Offset::CloseToday, 6100., 140),
+    ] {
+        trade(
+            &db,
+            "CFFEX:IC2612",
+            seq,
+            side,
+            offset,
+            price,
+            BASE + seconds * 1_000_000,
+            "20261117",
+            "alpha",
+            Some(1.),
+        );
+    }
+    for path in ["account-timeline", "timeline"] {
+        let query = |start| {
+            browser_timeline(
+                &client,
+                &base,
+                path,
+                &reader_cookie,
+                "symbols",
+                start,
+                end,
+                None,
+            )
+        };
+        let flat = decode_timeline(query(BASE + 150_000_000).await?).await?;
+        let expired = flat
+            .curves
+            .iter()
+            .find(|c| c.key == "CFFEX:IC2612")
+            .unwrap();
+        assert_eq!(terminal(expired, wire::Metric::NavAfterFee), 0.);
+        assert_eq!(terminal(expired, wire::Metric::GrossPosition), 0.);
+        assert_eq!(
+            terminal(&flat.curves[0], wire::Metric::GrossPosition),
+            2200.
+        );
+        assert_eq!(terminal(&flat.curves[0], wire::Metric::TradingFee), 0.);
+        assert_eq!(
+            query(BASE + 130_000_000).await?.status(),
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
     let stored = client
         .get(&snapshots)
         .header("Cookie", &cookie)
@@ -790,6 +849,7 @@ async fn native_nav_http_preserves_gross_anchor_permissions_fee_history_and_trad
     // Its share names a strategy outside the roster, so strategy NAV stops too.
     trade(
         &db,
+        "SHFE:cu2612",
         18,
         Side::Buy,
         Offset::Open,

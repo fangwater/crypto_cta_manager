@@ -192,12 +192,13 @@ impl Position {
     pub fn quantity(&self) -> i64 {
         self.fifo.iter().map(|lot| lot.lots).sum()
     }
-    pub(crate) fn apply(
+    /// Match the same FIFO lots when rebuilding an opening inventory. Only
+    /// fills inside the valuation window need a multiplier for realization.
+    pub(super) fn apply_lots(
         &mut self,
         mut lots: i64,
         price: f64,
-        multiplier: f64,
-        fee: Option<f64>,
+        multiplier: Option<f64>,
     ) -> Result<()> {
         validate_lots(lots)?;
         ensure!(
@@ -214,8 +215,12 @@ impl Position {
                 break;
             }
             let matched = front.lots.abs().min(lots.abs());
-            self.realized_cny +=
-                matched as f64 * (price - front.price) * front.lots.signum() as f64 * multiplier;
+            if let Some(multiplier) = multiplier {
+                self.realized_cny += matched as f64
+                    * (price - front.price)
+                    * front.lots.signum() as f64
+                    * multiplier;
+            }
             front.lots -= matched * front.lots.signum();
             lots -= matched * lots.signum();
             if front.lots == 0 {
@@ -225,6 +230,16 @@ impl Position {
         if lots != 0 {
             self.fifo.push_back(Lot { lots, price });
         }
+        Ok(())
+    }
+    pub(crate) fn apply(
+        &mut self,
+        lots: i64,
+        price: f64,
+        multiplier: f64,
+        fee: Option<f64>,
+    ) -> Result<()> {
+        self.apply_lots(lots, price, Some(multiplier))?;
         match fee {
             Some(fee) => {
                 ensure!(fee.is_finite(), "invalid actual fee");

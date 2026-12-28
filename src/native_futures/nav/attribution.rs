@@ -284,10 +284,7 @@ impl Replay {
         })?;
         ensure!(start >= self.anchor.snapshot_us, "所选起点早于策略归因快照");
         self.traded = traded;
-        let selected = select_markets(&self.available(end), symbols)?;
-        self.moves = moves;
-        self.positions.retain(|(_, key), _| selected.contains(key));
-        Ok(())
+        self.prepare_window(moves, start, end, symbols)
     }
 
     /// A paper account's Manager-simulated moves stand in for Exec's records.
@@ -323,9 +320,31 @@ impl Replay {
             }
         }
         self.traded = traded;
+        self.prepare_window(moves, start, end, symbols)
+    }
+
+    /// Carry FIFO costs into the window independently for every strategy.
+    /// Closed contracts stay in the picker via `traded` and `markets`, but do
+    /// not require quotes after expiry. A move exactly at start is in-window.
+    fn prepare_window(
+        &mut self,
+        mut moves: Vec<Move>,
+        start: i64,
+        end: i64,
+        symbols: &[String],
+    ) -> Result<()> {
         let selected = select_markets(&self.available(end), symbols)?;
-        self.moves = moves;
         self.positions.retain(|(_, key), _| selected.contains(key));
+        let first = moves.partition_point(|mv| mv.at < start);
+        for mv in moves.drain(..first) {
+            self.positions
+                .entry((mv.strategy, mv.market))
+                .or_default()
+                .apply_lots(mv.lots, mv.price, None)?;
+        }
+        self.positions
+            .retain(|_, position| !position.fifo.is_empty());
+        self.moves = moves;
         Ok(())
     }
 
@@ -469,7 +488,7 @@ fn frame(
         };
         let quantity = position.quantity();
         if quantity != 0 {
-            let feed = &prices[market];
+            let feed = prices.get(market).context("缺少策略持仓合约行情")?;
             let mark = match marks.entry(market) {
                 std::collections::btree_map::Entry::Occupied(slot) => *slot.get(),
                 std::collections::btree_map::Entry::Vacant(slot) => {
@@ -515,13 +534,13 @@ fn apply(
     mv: &Move,
     multiplier: f64,
     rates: Option<&Vec<AccountRates>>,
-    window: Option<&mut WindowFees>,
+    window: &mut WindowFees,
 ) -> Result<()> {
     let position = positions
         .entry((mv.strategy.clone(), mv.market.clone()))
         .or_default();
-    // Crosses carry no fee; fees before the window are outside its totals.
-    let Some((fill, window)) = mv.fill.as_ref().zip(window) else {
+    // Crosses carry no fee.
+    let Some(fill) = mv.fill.as_ref() else {
         return position.apply(mv.lots, mv.price, multiplier, Some(0.0));
     };
     let estimated = fill.estimated_fee(multiplier, rates.map(Vec::as_slice))?;
@@ -662,11 +681,6 @@ impl Replay {
             self.anchor.snapshot_us <= start && start <= end && end <= through,
             "strategy NAV window not covered"
         );
-        let first = self.moves.partition_point(|mv| mv.at < start);
-        for mv in &self.moves[..first] {
-            let multiplier = self.multiplier(&mv.market, prices)?;
-            apply(&mut self.positions, mv, multiplier, None, None)?;
-        }
         let baseline = frame(&self.positions, prices, start)?;
         let mut activity: BTreeMap<String, BTreeSet<Market>> = BTreeMap::new();
         for ((name, market), position) in &self.positions {
@@ -677,14 +691,14 @@ impl Replay {
                     .insert(market.clone());
             }
         }
-        for mv in &self.moves[first..] {
+        for mv in &self.moves {
             activity
                 .entry(mv.strategy.clone())
                 .or_default()
                 .insert(mv.market.clone());
         }
 
-        let ticks = evaluation_times(start, end, self.moves[first..].iter().map(|mv| mv.at));
+        let ticks = evaluation_times(start, end, self.moves.iter().map(|mv| mv.at));
         let active_cells = activity
             .values()
             .map(BTreeSet::len)
@@ -731,7 +745,7 @@ impl Replay {
         if start < end {
             curves.add(start, &baseline, &baseline, &fees, max_points)?;
         }
-        let mut next = first;
+        let mut next = 0;
         let mut terminal = None;
         for tick in ticks {
             while let Some(mv) = self.moves.get(next).filter(|mv| mv.at <= tick) {
@@ -741,7 +755,7 @@ impl Replay {
                     mv,
                     multiplier,
                     rates.get(&mv.market),
-                    Some(&mut fees),
+                    &mut fees,
                 )?;
                 next += 1;
             }
@@ -1330,6 +1344,130 @@ mod tests {
             .unwrap();
         assert!(replay.moves.iter().all(|mv| mv.market == key));
         assert_eq!(replay.moves.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn closed_unregistered_contract_needs_no_minutes_or_multiplier_after_expiry() {
+        let temp = tempfile::tempdir().unwrap();
+        let (db, source, mut replay) = fixture(temp.path(), |_| {});
+        let expired = "CFFEX:IC2612";
+        for (t, side, offset) in [
+            (1, Side::Buy, Offset::Open),
+            (2, Side::Sell, Offset::CloseToday),
+        ] {
+            let at = BASE + t;
+            let order = fixture::Order::new(
+                expired,
+                DAY,
+                "ctp:1:2",
+                &t.to_string(),
+                side,
+                offset,
+                1,
+                101.,
+            );
+            fixture::put_order(
+                &db,
+                at,
+                &order.share(
+                    &fill(&t.to_string()),
+                    "alpha",
+                    1,
+                    Some(2.),
+                    fixture::FILLED,
+                    at,
+                ),
+            );
+        }
+        let start = BASE + 3;
+        let end = start + MINUTE_US;
+        let symbols = [expired.to_string()];
+        replay
+            .read_records(&source, &db, start, end, &symbols)
+            .unwrap();
+        let (prices, covered) = replay.price_window(None, start, end).await.unwrap();
+        assert_eq!(covered, end);
+        assert!(prices.is_empty());
+        assert_eq!(replay.fee_shares().count(), 0);
+        let result = replay
+            .timeline(
+                prices,
+                None,
+                service::Query {
+                    start_us: start,
+                    end_us: end,
+                    through_us: end,
+                    max_points: 50,
+                    symbols: &symbols,
+                    curves: Curves::Markets,
+                    interval_us: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.report.selected_symbols, symbols);
+        let points = &result.report.markets[0].points;
+        assert_eq!(
+            points.iter().map(|p| p.timestamp_us).collect::<Vec<_>>(),
+            [start, BASE + MINUTE_US, end]
+        );
+        assert!(points.iter().all(|p| p.nav_after_fees_cny == Some(0.0)));
+        assert_eq!(result.report.summary.unwrap().nav_after_fees_cny, Some(0.0));
+    }
+
+    #[tokio::test]
+    async fn opposite_strategies_still_require_marks_and_start_move_keeps_its_fifo_cost() {
+        let temp = tempfile::tempdir().unwrap();
+        let (db, source, mut replay) = fixture(temp.path(), |_| {});
+        let start = BASE + MINUTE_US;
+        for (at, side, name, price) in [
+            (BASE + 10, Side::Buy, "alpha", 100.),
+            (BASE + 11, Side::Sell, "beta", 100.),
+            (start, Side::Sell, "alpha", 108.),
+        ] {
+            fixture::put_order(
+                &db,
+                at,
+                &fixture::cross_leg(M, DAY, at - 1, 0, side, name, 1, price, at),
+            );
+        }
+        replay
+            .read_records(&source, &db, start - 1, start - 1, &[])
+            .unwrap();
+        assert!(
+            replay
+                .price_window(None, start - 1, start - 1)
+                .await
+                .is_err()
+        );
+        assert_eq!(replay.positions.len(), 2);
+        // Use a fresh replay of the same cross, with the close exactly at the start.
+        let end = start + MINUTE_US;
+        replay.positions.clear();
+        replay.read_records(&source, &db, start, end, &[]).unwrap();
+        assert_eq!(replay.moves.len(), 1);
+        let key = market_key(M).unwrap();
+        let prices = BTreeMap::from([(
+            key.clone(),
+            MarketPrices {
+                multiplier: 10.,
+                closes: BTreeMap::from([(start, 105.), (end, 106.)]),
+                ..Default::default()
+            },
+        )]);
+        let selected = BTreeSet::from([key]);
+        let result = replay
+            .build(
+                &prices,
+                &BTreeMap::new(),
+                &selected,
+                &selected,
+                (start, end, end, 80, Curves::None, None),
+            )
+            .unwrap();
+        let s = result.report.summary.unwrap();
+        assert_eq!((s.realized_cny, s.floating_cny), (80., -60.));
+        assert_eq!(s.nav_after_fees_cny, Some(20.));
     }
 
     #[test]

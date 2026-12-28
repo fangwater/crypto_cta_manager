@@ -257,7 +257,9 @@ impl MarketLedger {
             &mut self.short
         }
     }
-    fn apply(&mut self, fill: &Fill) -> Result<()> {
+    /// Update gross FIFO inventory and return the matched price difference in
+    /// lot units. Opening inventory needs no monetary PnL from earlier closes.
+    fn match_lots(&mut self, fill: &Fill) -> Result<f64> {
         if fill.offset == Offset::Open {
             self.position(fill.side)
                 .iter()
@@ -270,7 +272,7 @@ impl MarketLedger {
                 lots: fill.lots,
                 price: fill.price,
             });
-            return Ok(());
+            return Ok(0.0);
         }
         let held = fill.side.opposite();
         let eligible = |lot: &Lot| match fill.offset {
@@ -308,6 +310,10 @@ impl MarketLedger {
             remaining -= qty;
         }
         self.position_mut(held).retain(|p| p.lots > 0);
+        Ok(realized)
+    }
+    fn apply(&mut self, fill: &Fill) -> Result<()> {
+        let realized = self.match_lots(fill)?;
         self.realized += realized * self.multiplier;
         ensure!(self.realized.is_finite(), "native realized PnL overflow");
         Ok(())
@@ -369,31 +375,47 @@ pub(crate) fn inventory(
     fills: &[Fill],
     at_us: i64,
 ) -> Result<BTreeMap<Market, (i64, i64)>> {
+    Ok(inventory_ledgers(anchor, fills, at_us, None)?
+        .into_iter()
+        .map(|(key, ledger)| (key, ledger.quantities()))
+        .filter(|(_, (long, short))| *long != 0 || *short != 0)
+        .collect())
+}
+
+fn inventory_ledgers(
+    anchor: &Anchor,
+    fills: &[Fill],
+    at_us: i64,
+    selected: Option<&BTreeSet<Market>>,
+) -> Result<BTreeMap<Market, MarketLedger>> {
     anchor.validate()?;
     let mut ledgers: BTreeMap<Market, MarketLedger> = BTreeMap::new();
     for p in &anchor.positions {
-        ledgers
-            .entry((p.venue.clone(), p.symbol.clone()))
-            .or_default()
-            .seed(p, &anchor.trading_day);
+        let key = (p.venue.clone(), p.symbol.clone());
+        if selected.is_some_and(|set| !set.contains(&key)) {
+            continue;
+        }
+        let ledger = ledgers.entry(key).or_default();
+        ensure!(
+            ledger.multiplier == 0.0 || ledger.multiplier == p.contract_multiplier,
+            "conflicting initial contract multiplier"
+        );
+        ledger.multiplier = p.contract_multiplier;
+        ledger.seed(p, &anchor.trading_day);
     }
     for fill in after_anchor(anchor, fills, at_us) {
         ensure!(
             fill.source_id == anchor.source_id && fill.trading_day >= anchor.trading_day,
             "成交属于其他账户或早于起始快照的交易日"
         );
-        let ledger = ledgers
-            .entry((fill.venue.clone(), fill.symbol.clone()))
-            .or_default();
-        // Lots only; realized amounts are not used here.
-        ledger.multiplier = 1.0;
-        ledger.apply(fill)?;
+        let key = (fill.venue.clone(), fill.symbol.clone());
+        if selected.is_some_and(|set| !set.contains(&key)) {
+            continue;
+        }
+        ensure!(fill.lots > 0, "invalid native inventory fill quantity");
+        ledgers.entry(key).or_default().match_lots(fill)?;
     }
-    Ok(ledgers
-        .into_iter()
-        .map(|(key, ledger)| (key, ledger.quantities()))
-        .filter(|(_, (long, short))| *long != 0 || *short != 0)
-        .collect())
+    Ok(ledgers)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -860,7 +882,13 @@ impl Sampler {
 }
 
 pub fn build(input: Inputs<'_>) -> Result<Report> {
-    build_selected(input, &[], Curves::None, None)
+    let opening = inventory_ledgers(
+        input.anchor,
+        input.fills,
+        input.start_us.saturating_sub(1),
+        None,
+    )?;
+    build_selected(input, &[], Curves::None, None, opening)
 }
 
 fn available_markets(anchor: &Anchor, fills: &[Fill], end_us: i64) -> BTreeSet<Market> {
@@ -877,11 +905,26 @@ fn available_markets(anchor: &Anchor, fills: &[Fill], end_us: i64) -> BTreeSet<M
         .collect()
 }
 
+/// Both sides of an opening hedge need valuation even when the net is flat.
+/// Keep in-window round trips too, including fills exactly at either endpoint.
+fn priced_markets<'a>(
+    opening: &BTreeMap<Market, MarketLedger>,
+    window: impl Iterator<Item = &'a Fill>,
+) -> BTreeSet<Market> {
+    opening
+        .iter()
+        .filter(|(_, ledger)| !ledger.long.is_empty() || !ledger.short.is_empty())
+        .map(|(key, _)| key.clone())
+        .chain(window.map(|f| (f.venue.clone(), f.symbol.clone())))
+        .collect()
+}
+
 fn build_selected(
     input: Inputs<'_>,
     requested: &[String],
     curves: Curves,
     interval_us: Option<i64>,
+    mut ledgers: BTreeMap<Market, MarketLedger>,
 ) -> Result<Report> {
     let Inputs {
         anchor,
@@ -895,7 +938,6 @@ fn build_selected(
     } = input;
     let available = available_markets(anchor, fills, end_us);
     let selected = select_markets(&available, requested)?;
-    anchor.validate()?;
     ensure!(
         start_us >= anchor.snapshot_us
             && start_us <= end_us
@@ -903,26 +945,6 @@ fn build_selected(
             && (2..=5000).contains(&max_points),
         "invalid native NAV window or execution history has not covered its end"
     );
-    let mut ledgers: BTreeMap<(String, String), MarketLedger> = BTreeMap::new();
-    for p in &anchor.positions {
-        let key = (p.venue.clone(), p.symbol.clone());
-        if !selected.contains(&key) {
-            continue;
-        }
-        ensure!(
-            prices
-                .get(&key)
-                .is_some_and(|v| v.multiplier == p.contract_multiplier),
-            "起始持仓乘数与计价行情冲突或缺少行情"
-        );
-        let ledger = ledgers.entry(key).or_default();
-        ensure!(
-            ledger.multiplier == 0.0 || ledger.multiplier == p.contract_multiplier,
-            "conflicting initial contract multiplier"
-        );
-        ledger.multiplier = p.contract_multiplier;
-        ledger.seed(p, &anchor.trading_day);
-    }
     let mut ordered = after_anchor(anchor, fills, end_us);
     let mut identities = BTreeSet::new();
     for fill in &ordered {
@@ -947,13 +969,15 @@ fn build_selected(
                 )),
             "invalid or duplicate native NAV fill"
         );
-        let key = (fill.venue.clone(), fill.symbol.clone());
-        if !selected.contains(&key) {
-            continue;
-        }
+    }
+    ordered.retain(|fill| {
+        fill.received_us >= start_us
+            && selected.contains(&(fill.venue.clone(), fill.symbol.clone()))
+    });
+    for key in priced_markets(&ledgers, ordered.iter().copied()) {
         let multiplier = prices
             .get(&key)
-            .context("缺少成交合约的已验证乘数和行情")?
+            .context("缺少持仓或成交合约的已验证乘数和行情")?
             .multiplier;
         ensure!(
             multiplier.is_finite() && multiplier > 0.0,
@@ -966,16 +990,7 @@ fn build_selected(
         );
         ledger.multiplier = multiplier;
     }
-    ordered.retain(|fill| selected.contains(&(fill.venue.clone(), fill.symbol.clone())));
     let mut next = 0;
-    while next < ordered.len() && ordered[next].received_us < start_us {
-        let fill = ordered[next];
-        ledgers
-            .get_mut(&(fill.venue.clone(), fill.symbol.clone()))
-            .unwrap()
-            .apply(fill)?;
-        next += 1;
-    }
     let initial = valuation(&ledgers, prices, start_us)?;
     let initial_lots: BTreeMap<_, _> = ledgers
         .iter()

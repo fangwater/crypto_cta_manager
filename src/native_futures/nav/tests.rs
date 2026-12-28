@@ -207,6 +207,93 @@ fn earlier_fills_establish_baseline_without_charging_old_fees_again() {
     near(r.summary.unwrap().nav_after_fees_cny.unwrap(), 50.0);
     assert_eq!(r.fees.fill_count, 0);
 }
+
+#[tokio::test]
+async fn flat_history_needs_no_marks_but_preserves_the_contract_and_validates_the_prefix() {
+    let mut a = anchor();
+    a.positions.push(position(Side::Buy, 0, 1, 100.0));
+    let close = fill(2, Side::Sell, Offset::CloseYesterday, 1, 123.0, at() - 1);
+    let query = || service::Query {
+        start_us: at(),
+        end_us: at() + MINUTE_US,
+        through_us: at() + MINUTE_US,
+        max_points: 50,
+        symbols: &[],
+        curves: Curves::Markets,
+        interval_us: None,
+    };
+    let r = service::timeline(&a, vec![close.clone()], None, None, query()).await;
+    assert!(r.ready, "{:?}", r.reason);
+    assert_eq!(r.available_symbols, ["SHFE:cu2612"]);
+    assert_eq!(r.markets[0].points.len(), 2);
+    assert_eq!(r.fees.fill_count, 0);
+    assert_eq!(r.summary.unwrap().nav_after_fees_cny, Some(0.0));
+
+    // A bad historical close cannot disappear just because net quantity is zero.
+    let mut wrong_day = close.clone();
+    wrong_day.offset = Offset::CloseToday;
+    assert!(
+        !service::timeline(&a, vec![wrong_day], None, None, query())
+            .await
+            .ready
+    );
+    let mut on_boundary = close.clone();
+    on_boundary.received_us = at();
+    assert!(
+        !service::timeline(&a, vec![on_boundary], None, None, query())
+            .await
+            .ready
+    );
+    let reopen = fill(3, Side::Buy, Offset::Open, 1, 105.0, at());
+    let exit = fill(
+        4,
+        Side::Sell,
+        Offset::CloseToday,
+        1,
+        106.0,
+        at() + MINUTE_US,
+    );
+    assert!(
+        !service::timeline(&a, vec![close, reopen, exit], None, None, query())
+            .await
+            .ready
+    );
+    a.positions.push(position(Side::Sell, 0, 1, 100.0));
+    assert!(
+        !service::timeline(&a, vec![], None, None, query())
+            .await
+            .ready
+    );
+}
+
+#[test]
+fn mixed_history_prices_only_open_lots_and_checks_their_multiplier() {
+    let mut a = anchor();
+    a.positions.push(position(Side::Buy, 0, 1, 100.0));
+    let mut old = fill(2, Side::Buy, Offset::Open, 1, 6000., at() - 3);
+    old.venue = "CFFEX".into();
+    old.symbol = "IC2612".into();
+    let exit = Fill {
+        key_us: 3,
+        trade_id: "old-close".into(),
+        received_us: at() - 2,
+        side: Side::Sell,
+        offset: Offset::CloseToday,
+        price: 6100.,
+        ..old.clone()
+    };
+    let close = fill(4, Side::Sell, Offset::CloseYesterday, 1, 110., at());
+    let fills = [old, exit, close];
+    let mut p = prices();
+    let r = report(&a, &fills, &p, &BTreeMap::new()).unwrap();
+    assert_eq!(r.markets.len(), 2);
+    assert_eq!(r.fees.fill_count, 1);
+    let s = r.summary.unwrap();
+    assert_eq!((s.realized_cny, s.floating_cny), (100., -50.));
+    p.values_mut().next().unwrap().multiplier = 5.;
+    assert!(report(&a, &fills, &p, &BTreeMap::new()).is_err());
+}
+
 #[test]
 fn exact_start_fills_belong_to_window_and_zero_duration_keeps_terminal_execution() {
     let a = anchor();
@@ -339,6 +426,7 @@ fn complete_endpoints_do_not_hide_a_missing_active_minute() {
         &[],
         super::Curves::None,
         Some(15 * 60_000_000),
+        inventory_ledgers(&a, &[], at() - 1, None).unwrap(),
     );
     assert!(result.is_err());
 }
