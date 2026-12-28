@@ -1,4 +1,4 @@
-# Prep, Spread and Top6 configuration navigation
+# Signal configuration navigation
 
 Updated 2026-12-28 UTC.
 
@@ -14,22 +14,19 @@ publication leaves existing targets in effect. Use the binding's “停止并清
 action to send zero targets. The four stopped Prep03 bindings retain historical
 identity and have no Top6 link.
 
-For Prep and Spread, account links select 1min and strategy links select their
-own frequency.
+The RX01 account (`binance_exec_rx01`) and its `cta-perp01-bn-pos` binding
+open the read-only S41 monitor at `/cta/cta-perp01/config/`. Access requires
+RX01 configure permission. The 18 coefficients are the arithmetic means of
+each symbol's signed, volatility-scaled next-bar positions. The worker has no
+publisher in signal-only mode. The binding has zero shares and no allocation.
 
-| Stable Exec source | Prep group | Frequencies |
-| --- | --- | --- |
-| `binance_exec_rx01` | `prep01` | 1min, 5min, 15min |
-| `binance_exec_rx03` | `prep02` | 1min, 5min, 15min |
-| `cta_cross_spread_rx01` (combined account `okex_binace_cross`) | `spread01` | 1min, 5min, 15min, 1h |
+RX01 Prep01 (4 combinations, 259 factors) and RX03 Prep02 (9 combinations,
+197 factors) were archived and retired on 2026-12-28. The stopped bindings
+retain their historical names and no longer link to the signal editor. RX03
+has no replacement strategy. Route by the stable source ID and exact strategy
+name. The cross-market Spread account `cta_cross_spread_rx01` remains separate.
 
-Prep links use the current gateway origin and the shared editor at
-`/cta/cta-prep-binance-futures/config/?worker=cta-prep-binance-futures`.
-Prep01 hash names are `binance-futures_<frequency>`; Prep02 hash names are
-`prep02_binance-futures_<frequency>`. Account labels and retired gateway slots
-must not determine the destination.
-
-Spread uses the same editor with `?worker=cta-factor-spread` and hash
+Spread uses `/cta/cta-prep-binance-futures/config/` with `?worker=cta-factor-spread` and hash
 `okex-futures_binance-futures_<frequency>`. Its account button opens 1min;
 the four `cta-spread01-okx-bn-<frequency>-pos` strategies open their own tabs.
 Navigation uses the public combined account identity on both execution-market

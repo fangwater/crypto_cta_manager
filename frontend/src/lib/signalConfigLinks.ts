@@ -1,9 +1,4 @@
 // Exec identities are stable; account labels and gateway slots can be reused.
-const PREP_GROUP_BY_SOURCE: Readonly<Record<string, string>> = {
-  binance_exec_rx01: 'prep01',
-  binance_exec_rx03: 'prep02',
-}
-
 // Domestic accounts follow the instance that publishes to them on the public
 // panel /cta-cn-futures/<kind>/<NN>/. Cross-sectional members are
 // `<group>-<portfolio>-<product>` (one group per portfolio); time-series
@@ -46,6 +41,11 @@ export function accountSignalConfigPath(sourceId: string, strategyName?: string)
   const paper = PAPER_PANEL_BY_SOURCE[sourceId]
   if (paper) return paperSignalConfigPath(paper, strategyName)
 
+  if (sourceId === 'binance_exec_rx01') {
+    if (strategyName !== undefined && strategyName !== 'cta-perp01-bn-pos') return undefined
+    return '/cta/cta-perp01/config/'
+  }
+
   if (sourceId === 'binance_exec_lgq_rx02_27') {
     // Stopped Prep03 bindings remain visible for their execution history.
     if (strategyName !== undefined && strategyName !== 'cta-top6-bn-pos') return undefined
@@ -62,15 +62,5 @@ export function accountSignalConfigPath(sourceId: string, strategyName?: string)
     return `/cta/cta-prep-binance-futures/config/?worker=cta-factor-spread#okex-futures_binance-futures_${interval}`
   }
 
-  const group = PREP_GROUP_BY_SOURCE[sourceId]
-  if (!group) return undefined
-
-  let interval = '1min'
-  if (strategyName !== undefined) {
-    const match = /^cta-(prep01|prep02)-bn-(1min|5min|15min)-pos$/.exec(strategyName)
-    if (!match || match[1] !== group) return undefined
-    interval = match[2]
-  }
-  const combination = `${group === 'prep01' ? '' : `${group}_`}binance-futures_${interval}`
-  return `/cta/cta-prep-binance-futures/config/?worker=cta-prep-binance-futures#${combination}`
+  return undefined
 }

@@ -13,8 +13,25 @@ test('RX02 opens Top6 from the account and its active binding only', () => {
   for (const other of ['rx02', 'binance_exec_trade05', 'binance_exec_trade08', 'binance_exec_rx01']) {
     assert.equal(accountSignalConfigPath(other, 'cta-top6-bn-pos'), undefined)
   }
-  assert.equal(accountSignalConfigPath('binance_exec_rx03', 'cta-prep02-bn-5min-pos'),
-    '/cta/cta-prep-binance-futures/config/?worker=cta-prep-binance-futures#prep02_binance-futures_5min')
+})
+
+test('RX01 shows Perp01 only and retired RX01/RX03 bindings have no editor', () => {
+  const path = '/cta/cta-perp01/config/'
+  const strategy = 'cta-perp01-bn-pos'
+  assert.equal(accountSignalConfigPath('binance_exec_rx01'), path)
+  assert.equal(accountSignalConfigPath('binance_exec_rx01', strategy), path)
+  assert.equal(accountSignalConfigPath('binance_exec_rx03'), undefined)
+  for (const source of ['binance_exec_rx03', 'binance_exec_trade06', 'binance_exec_lgq_rx02_27', 'cta_cross_spread_rx01']) {
+    assert.equal(accountSignalConfigPath(source, strategy), undefined)
+  }
+  for (const period of ['1min', '5min', '15min', '1h']) {
+    assert.equal(accountSignalConfigPath('binance_exec_rx01', `cta-prep01-bn-${period}-pos`), undefined)
+    for (const pool of ['', 'top-5-', 'top-20-', 'last-20-']) {
+      assert.equal(accountSignalConfigPath('binance_exec_rx03', `cta-${pool}prep02-bn-${period}-pos`), undefined)
+    }
+    assert.equal(accountSignalConfigPath('cta_cross_spread_rx01', `cta-spread01-okx-bn-${period}-pos`),
+      `/cta/cta-prep-binance-futures/config/?worker=cta-factor-spread#okex-futures_binance-futures_${period}`)
+  }
 })
 
 test('domestic paper accounts open the panel of the instance publishing to them', () => {
