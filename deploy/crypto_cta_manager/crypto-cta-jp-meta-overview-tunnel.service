@@ -1,0 +1,17 @@
+[Unit]
+Description=Encrypted read-only path from el01 Manager to the jp-meta Manager API
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# JP_META_SSH_TARGET (user@host) stays on the host, mode 0600.
+EnvironmentFile=%h/.config/crypto-cta-manager/jp-meta-overview-tunnel.env
+ExecStart=/usr/bin/ssh -NT -F /dev/null -i %h/.ssh/jp_meta_overview_ed25519 -b 154.197.32.10 -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=%h/.ssh/known_hosts_jp_meta_overview -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10 -L 127.0.0.1:18211:127.0.0.1:18201 ${JP_META_SSH_TARGET}
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

@@ -87,6 +87,7 @@ impl OverviewExport {
         let mut report = overview.report(&self.sources, selected, alerts)?;
         let time = now_ms();
         for row in &mut report.accounts {
+            row.venue = exchange_name(&row.venue).into();
             row.collection_status = Some(
                 if selected.is_some_and(|day| day < day_start(time)) {
                     if row.equity.is_some() {
@@ -111,9 +112,31 @@ impl OverviewExport {
     }
 }
 
+/// The overview contract names exchanges; Exec venue labels stay on this host.
+fn exchange_name(venue: &str) -> &str {
+    match venue {
+        "binance-futures" => "binance",
+        "bybit-futures" => "bybit",
+        "okex-futures" => "okx",
+        "bitget-futures" => "bitget",
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn export_names_exchanges_accepted_by_overview_consumers() {
+        for (venue, exchange) in [
+            ("binance-futures", "binance"),
+            ("bybit-futures", "bybit"),
+            ("okex-futures", "okx"),
+            ("bitget-futures", "bitget"),
+        ] {
+            assert_eq!(exchange_name(venue), exchange);
+        }
+    }
     #[test]
     fn export_requires_separate_token_and_explicit_enabled_sources() {
         let export = OverviewExport {
