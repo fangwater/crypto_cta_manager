@@ -666,7 +666,7 @@ pub(crate) fn validate_treasury_ip(source: &SourceConfig, ip: IpAddr) -> Result<
     Ok(())
 }
 
-fn load_account_ips(source: &SourceConfig) -> Result<Vec<IpAddr>> {
+pub(crate) fn load_account_ips(source: &SourceConfig) -> Result<Vec<IpAddr>> {
     load_source_ips(source, true, crate::kline::default_route_local_ip)
 }
 

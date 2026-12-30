@@ -3,6 +3,7 @@
 /.cache/
 /.cargo/config.toml
 /frontend/dist
+/frontend/dist-offline
 /frontend/node_modules
 /frontend/*.tsbuildinfo
 __pycache__/

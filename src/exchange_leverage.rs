@@ -733,6 +733,33 @@ async fn get_okx_symbol_leverage(
     })
 }
 
+/// USD-M REST base for the official trade-history export. Only native STANDARD
+/// accounts: Portfolio Margin uses a different, unverified export route.
+pub(crate) fn binance_trade_export_base(source: &SourceConfig) -> Result<String> {
+    anyhow::ensure!(
+        source.venue == "binance-futures",
+        "trade export supports Binance USD-M only"
+    );
+    let credentials = load_source_credentials(source)?;
+    anyhow::ensure!(
+        credentials.account_mode == AccountMode::Standard,
+        "trade export supports BINANCE_ACCOUNT_MODE=STANDARD only"
+    );
+    Ok(credentials.fapi_url.trim_end_matches('/').to_string())
+}
+
+/// Signed GET for the official trade-history export endpoints.
+pub(crate) async fn binance_trade_export_get(
+    client: &Client,
+    source: &SourceConfig,
+    path: &str,
+    params: BTreeMap<String, String>,
+) -> Result<reqwest::Response> {
+    let base = binance_trade_export_base(source)?;
+    let credentials = load_source_credentials(source)?;
+    binance_signed_response(client, &credentials, &base, path, params).await
+}
+
 fn load_source_credentials(source: &SourceConfig) -> Result<ExchangeCredentials> {
     let env_path = source.env_path();
     let values = parse_env_file(&env_path).with_context(|| {

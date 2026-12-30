@@ -28,6 +28,7 @@ mod funding_estimate;
 pub mod minute_marks;
 pub mod paced;
 mod sampling;
+mod segments;
 use minute_marks::MinuteMarks;
 
 pub type VenueMarkOverrides = BTreeMap<(String, i16), f64>;

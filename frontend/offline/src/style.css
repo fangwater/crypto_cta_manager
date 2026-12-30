@@ -1,0 +1,8 @@
+@import '../../src/index.css';
+@import '../../src/nav-dashboard.css';
+/* Shared components live outside this app's root, where Tailwind does not look. */
+@source '../../src/components/ui';
+
+/* Fewer columns than the online table, so every one fits the page width. */
+.strategy-table { min-width: 1080px; }
+.strategy-table th, .strategy-table td { padding-inline: 10px; }

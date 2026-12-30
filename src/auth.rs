@@ -139,7 +139,7 @@ fn validate_password(password: &str) -> Result<()> {
     Ok(())
 }
 
-fn hash_password(password: &str) -> Result<String> {
+pub(crate) fn hash_password(password: &str) -> Result<String> {
     validate_password(password)?;
     let mut salt = [0_u8; 16];
     File::open("/dev/urandom")
@@ -154,7 +154,7 @@ fn hash_password(password: &str) -> Result<String> {
     ))
 }
 
-fn verify_password(password: &str, encoded_hash: &str) -> bool {
+pub(crate) fn verify_password(password: &str, encoded_hash: &str) -> bool {
     let Some((algorithm, iterations, salt, expected)) =
         encoded_hash.split_once('$').and_then(|(algorithm, rest)| {
             let (iterations, rest) = rest.split_once('$')?;
@@ -328,7 +328,7 @@ pub async fn has_users(pool: &PgPool) -> Result<bool> {
         .context("failed to inspect authentication setup")
 }
 
-fn new_session_token() -> String {
+pub(crate) fn new_session_token() -> String {
     let mut bytes = [0_u8; 32];
     File::open("/dev/urandom")
         .expect("operating-system random source must be available")
