@@ -1379,7 +1379,7 @@ function NavPage() {
                     )
                   })}
                 </div>
-                <p className="chart-notice">按「分合约」中选中的合约汇总；全商品为化工、黑色、有色、油脂、贵金属、橡胶、硅之和，表外品种计入其他。</p>
+                <p className="chart-notice">按「分合约」中选中的合约汇总；全商品为能源、化工、黑色、有色、油脂、橡胶之和，表外品种计入其他。</p>
               </aside>
             ) : (
               <aside className="symbol-curve-picker" aria-label="分策略曲线选择">
