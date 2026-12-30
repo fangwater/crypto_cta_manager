@@ -12,6 +12,8 @@ set -uo pipefail
 export PATH=/usr/bin:/bin
 exec_host=${OFFLINE_EXEC_HOST:-cta_exec}
 nav_host=${OFFLINE_NAV_HOST:-crypto_nav_dev}
+funding_ip=${OFFLINE_FUNDING_IP:-154.197.32.10}
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 state=${XDG_STATE_HOME:-$HOME/.local/state}/offline-nav-sync
 umask 077
 mkdir -p "$state"
@@ -19,7 +21,8 @@ exec 9>"$state/lock"
 flock -n 9 || { (($#)) && echo "$(date '+%F %T') another sync is running"; exit 0; }
 ssh=(ssh -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
 file=$state/export.jsonl.gz
-trap 'rm -f "$file"' EXIT
+rates=$state/funding.json
+trap 'rm -f "$file" "$rates"' EXIT
 
 nav() { "${ssh[@]}" "$nav_host" "cd offline_nav_manager && bin/offline_nav $1 --data \$PWD/data ${*:2}"; }
 sources=("$@")
@@ -30,6 +33,20 @@ fi
 for source in "${sources[@]}"; do
   [[ $source =~ ^[A-Za-z0-9_-]+$ ]] || { echo "unsafe source id" >&2; exit 2; }
 done
+
+# Funding rates of the month that has no public file yet: once a day per symbol,
+# unsigned, from the address the online Manager already uses for them.
+recent_funding() {
+  local pending
+  pending=$("${ssh[@]}" "$nav_host" "cat offline_nav_manager/data/funding/$1.pending") || return
+  [[ -n $pending ]] || return 0
+  [[ $pending =~ ^[0-9A-Z:\ ]+$ ]] || return
+  "${ssh[@]}" "$exec_host" "timeout 1200 python3 -I - $funding_ip $pending" \
+    <"$here/offline_recent_funding.py" >"$rates" || return
+  "${ssh[@]}" "$nav_host" "cd offline_nav_manager &&
+    python3 -I bin/offline_fetch_marks.py --data \$PWD/data --source $1 --recent-funding" <"$rates" || return
+  echo "funding rates updated for $(wc -w <<<"$pending") symbols"
+}
 
 sync_one() {
   local source=$1 held
@@ -45,6 +62,7 @@ sync_one() {
   "${ssh[@]}" "$nav_host" "cd offline_nav_manager && f=inbox/sync-$source.jsonl.gz &&
     bin/offline_nav import --data \$PWD/data \$f | cut -c1-160; r=\${PIPESTATUS[0]}; rm -f \$f; [ \$r = 0 ] &&
     timeout 1800 python3 -I bin/offline_fetch_marks.py --data \$PWD/data --source $source" || return
+  recent_funding "$source" || return
   echo "sent $(stat -c %s "$file") bytes"
 }
 

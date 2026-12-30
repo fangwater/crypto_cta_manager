@@ -21,7 +21,7 @@
 ```text
 /home/fanghaizhou/offline_nav_manager/
   bin/    offline_nav, offline_fetch_marks.py, start.sh
-  data/   accounts/<source_id>/{current,gen-*}   history/<source_id>/   marks/<合约>/<UTC 日序号>.f64
+  data/   accounts/<source_id>/{current,gen-*}   history/<source_id>/   marks/<合约>/<UTC 日序号>.f64   funding/<合约>.json
   web/    离线前端        inbox/  导出文件        logs/
 ```
 
@@ -93,7 +93,23 @@ bin/offline_nav report --data $PWD/data --source SOURCE_ID
 - 分钟价来自 `data.binance.vision`（校验 SHA-256），不占账户或交易 IP 的接口权重。
   文件隔天以上才发布，且不一定按日期顺序，所以净值截止到所有在交易币种都连续有数据的最后一个 UTC 日。
 - 缺少仍有持仓的分钟价时直接报错，不用其他价格代替。
-- 目前不含资金费和理论净值；仅支持 Binance U 本位、没有策略期初快照的账户。
+- 目前不含理论净值；资金费为估算；仅支持 Binance U 本位、没有策略期初快照的账户。
+
+## 估算资金费
+
+口径与线上估算相同：结算整点前的持仓 × 公开费率 × 结算标记价，正数为收入，按策略和合约拆分；不使用账号流水。
+页面净值固定计入；已实现、浮动盈亏和接口中的净值各列都不含它。
+
+- 完整月份：data.binance.vision 的 `fundingRate` 月文件，标记价取 1 小时标记价 K 线在结算整点的开盘价
+  （与接口的 `markPrice` 抽查一致）；月文件缺少的日期（如 2026-06-29）改用日文件补。
+- 当月还没有文件，且开发机和离线机连不上交易所，由 `scripts/offline_recent_funding.py` 在 el01 经
+  `154.197.32.10`（线上 Manager 查询公开费率的同一地址）取：不签名，每 3 秒一个请求，每个合约约每天一次，
+  遇到拒绝立即停止，不在 el01 留文件。
+- 保存在 `data/funding/<合约>.json`，每次结算一行，重复获取会覆盖同一行。费率未取全的合约在页面列出，
+  只计入已知部分。
+
+2026-12-30 与线上保留的 dzynova 实际资金费核对（2026-09-24 至 11-04，13 个合约、1,430 笔）：全部对应，
+实际 −653.99，估算 −654.00，逐笔误差绝对值合计 0.02。线上当前页面用的也是估算。
 
 ## 计算速度
 

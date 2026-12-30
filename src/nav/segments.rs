@@ -110,6 +110,42 @@ impl NavTimelineCache {
     }
 }
 
+impl NavTimelineCache {
+    /// [`Self::estimate_funding_records`] over consecutive pieces in parallel.
+    /// Settlements are independent, so the pieces' records simply follow.
+    pub fn estimate_funding_parallel(
+        &self,
+        report: &NavTimelineReport,
+        allocation: bool,
+        rates: &BTreeMap<String, Arc<Vec<crate::funding_rates::FundingRate>>>,
+    ) -> Result<crate::funding_rates::FundingEstimateRecords> {
+        let scope = |(from, to)| NavTimelineReport {
+            start_ts_us: from,
+            end_ts_us: to,
+            selected_source_ids: report.selected_source_ids.clone(),
+            selected_symbols: report.selected_symbols.clone(),
+            ..Default::default()
+        };
+        let pieces = split(report.start_ts_us, report.end_ts_us, NAV_TICK_INTERVAL_US);
+        let measured = crate::analysis::run(|| {
+            pieces
+                .into_par_iter()
+                .with_max_len(1)
+                .map(|piece| self.estimate_funding_records(&scope(piece), allocation, rates))
+                .collect::<Result<Vec<_>>>()
+        })?;
+        let mut all = crate::funding_rates::FundingEstimateRecords::default();
+        for piece in measured {
+            all.records.extend(piece.records);
+            all.skipped_settlements += piece.skipped_settlements;
+            for (symbol, count) in piece.skipped_by_symbol {
+                *all.skipped_by_symbol.entry(symbol).or_default() += count;
+            }
+        }
+        Ok(all)
+    }
+}
+
 fn join(
     pieces: Vec<NavTimelineReport>,
     start: i64,

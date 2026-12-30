@@ -86,6 +86,14 @@ fn write_marks(root: &Path) {
     }
 }
 
+fn write_rates(root: &Path, symbol: &str, through: i64, rows: &[(i64, f64, Option<f64>)]) {
+    fs::create_dir_all(root).unwrap();
+    let from = rows.first().map_or(T0, |row| row.0) / 1000;
+    let rows: Vec<_> = rows.iter().map(|r| (r.0 / 1000 + 3, r.1, r.2)).collect();
+    let file = serde_json::json!({ "from_ms": from, "through_ms": through / 1000, "rows": rows });
+    fs::write(root.join(format!("{symbol}.json")), file.to_string()).unwrap();
+}
+
 fn exported(store: &Path, exported_at_us: i64) -> Vec<u8> {
     exported_after(store, exported_at_us, None)
 }
@@ -282,6 +290,80 @@ fn parallel_pieces_equal_one_sequential_replay() {
         }
     }
     assert_eq!(complete, 2);
+}
+
+#[test]
+fn funding_uses_the_position_before_each_settlement_and_joins_across_the_snapshot() {
+    const HOUR: i64 = 60 * MINUTE;
+    let hour = T0 / HOUR * HOUR;
+    let at = |ts: i64| (ts - T0) / MINUTE;
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live");
+    // 2 BTC by "a", then "b" sells 3; both before the second settlement.
+    write_store(
+        &live,
+        &[
+            (at(hour + HOUR) - 9, "BTCUSDC", 1, 100.0, 2.0, "a", false),
+            (at(hour + 2 * HOUR) - 9, "BTCUSDC", 2, 104.0, 3.0, "b", true),
+            (at(hour + 3 * HOUR) - 9, "ETHUSDC", 1, 10.0, 1.0, "a", true),
+        ],
+    );
+    let data = dir.path().join("data");
+    import(&data, exported(&live, T0 + 400 * MINUTE).as_slice()).unwrap();
+    write_marks(&data.join("marks"));
+    let marks = Marks::new(data.join("marks"));
+    let (account, cache) = load(&current(&data, "acct_1").unwrap().unwrap()).unwrap();
+    let end = hour + 4 * HOUR;
+    let root = data.join("funding");
+    let btc = [
+        (hour + HOUR, 0.001, Some(100.0)),
+        (hour + 2 * HOUR, 0.002, Some(200.0)),
+    ];
+    let eth = [
+        (hour - HOUR, 0.01, Some(10.0)),
+        (hour + HOUR, 0.01, Some(10.0)),
+    ];
+    write_rates(&root, "BTCUSDC", end, &btc);
+    write_rates(&root, "ETHUSDC", end, &eth);
+    let line = timeline(&cache, &marks, "acct_1", None, end, false).unwrap();
+    // Paid 2 × 100 × 0.001, received 1 × 200 × 0.002; ETH: the opening 4 pay 0.4.
+    let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-12, "{a} {b}");
+    near(line.funding, -0.2 + 0.4 - 0.4);
+    assert!(line.funding_missing.is_empty());
+    near(line.points[0][6], 0.0);
+    near(line.points.last().unwrap()[6], line.funding);
+    let of = |name: &str| line.strategies.iter().find(|s| s.name == name).unwrap();
+    near(of("a").funding, -0.2 - 0.8);
+    near(of("b").funding, 1.2);
+    near(
+        line.strategies.iter().map(|s| s.funding).sum(),
+        line.funding,
+    );
+    near(line.symbols.iter().map(|s| s.funding).sum(), line.funding);
+    // Unknown marks, a stale file and an absent file are reported, not guessed.
+    write_rates(&root, "BTCUSDC", end, &[btc[0], (btc[1].0, 0.002, None)]);
+    write_rates(&root, "ETHUSDC", end - HOUR, &eth);
+    let line = timeline(&cache, &marks, "acct_1", None, end, false).unwrap();
+    near(line.funding, -0.6);
+    assert_eq!(line.funding_missing.len(), 2);
+    fs::remove_file(root.join("BTCUSDC.json")).unwrap();
+    let line = timeline(&cache, &marks, "acct_1", None, end, false).unwrap();
+    near(line.funding, -0.4);
+    // Exported history before the snapshot: 1 ETH held, 3 more bought.
+    write_rates(&root, "BTCUSDC", end, &btc);
+    write_rates(&root, "ETHUSDC", end, &eth);
+    let trades = [(at(hour - HOUR) - 9, "ETHUSDC", true, 9.5, 3.0)];
+    let start = T0 - 400 * MINUTE;
+    history::import(&data, "acct_1", start, csv(&trades).as_bytes(), |_, _| {
+        Ok(Some(8.0))
+    })
+    .unwrap();
+    let (old, old_cache) = load(&history::dir(&data, "acct_1").unwrap()).unwrap();
+    let old = Some((&old, &old_cache));
+    let all = joined((&account, &cache), old, &marks, None, end).unwrap();
+    near(all.funding, -0.2 - 0.4);
+    near(all.points.last().unwrap()[6], all.funding);
+    near(all.strategies.iter().map(|s| s.funding).sum(), all.funding);
 }
 
 #[test]

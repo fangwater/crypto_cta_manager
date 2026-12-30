@@ -1,4 +1,4 @@
-import { Activity, CalendarRange, Coins, Database, LoaderCircle, RefreshCw, Sigma, WalletCards } from 'lucide-react'
+import { Activity, CalendarRange, Coins, Database, HandCoins, LoaderCircle, RefreshCw, Sigma, WalletCards } from 'lucide-react'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { navSeriesMeta, strategyColor } from '../../src/components/NavTimelineChart'
 import { integer, money, signedClass, strategyLabel } from '../../src/format'
@@ -6,11 +6,11 @@ import type { ActualNavSeriesKey } from '../../src/types'
 import { Chart, type Line } from './Chart'
 import { Header } from './Header'
 import type { Session } from './session'
-import { fromInput, get, percent, time, toInput, type Account, type Series, type Timeline, type Totals } from './data'
+import { fromInput, get, percent, time, toInput, type Account, type Point, type Series, type Timeline, type Totals } from './data'
 
 const ranges = [['1D', 1], ['7D', 7], ['30D', 30], ['60D', 60], ['90D', 90], ['ALL', null]] as const
 type RangeName = (typeof ranges)[number][0]
-type Mode = 'portfolio' | 'symbols' | 'strategies'
+type Mode = 'portfolio' | 'symbols' | 'strategies' | 'funding'
 type Fee = 'after' | 'before'
 const DAY_MS = 86_400_000
 
@@ -22,9 +22,15 @@ const portfolio: [ActualNavSeriesKey, 1 | 2 | 3 | 4 | 5][] = [
   ['floating_pnl_quote', 4],
   ['estimated_trading_fee_quote', 5],
 ]
+const FUNDING = 'funding_income_quote'
+const FUNDING_LABEL = '估算资金费（累计）'
+// The online colour is too close to realized PnL when both are shown.
+const FUNDING_COLOR = '#7c3aed'
+const signedMoney = (value: number) => value > 0 ? `+${money(value)}` : money(value)
 const defaultHidden = (fee: Fee) => new Set<string>([fee === 'after' ? 'nav_change_before_fee_quote' : 'nav_change_after_fee_quote'])
 
-const nav = (totals: Totals, fee: Fee) => fee === 'after' ? totals.nav_change_after_fee_quote : totals.nav_change_before_fee_quote
+const nav = ({ summary, funding }: Pick<Timeline, 'summary' | 'funding'>, fee: Fee) =>
+  (fee === 'after' ? summary.nav_change_after_fee_quote : summary.nav_change_before_fee_quote) + funding
 const realized = (totals: Totals, fee: Fee) =>
   totals.realized_pnl_before_fee_quote - (fee === 'after' ? totals.estimated_trading_fee_quote : 0)
 
@@ -82,10 +88,10 @@ function Breakdown({ id, eyebrow, title, column, rows, fee }: {
     <div className="table-wrap"><table className="strategy-table">
       <thead><tr>
         <th>{column}</th>
-        {['成交', 'Maker 笔 / 额', 'Taker 笔 / 额', '未判定 笔 / 额', '区间已实现', '区间浮动盈亏', '区间手续费', '区间净值变化']
+        {['成交', 'Maker 笔 / 额', 'Taker 笔 / 额', '未判定 笔 / 额', '区间已实现', '区间浮动盈亏', '区间手续费', '估算资金费', '区间净值变化']
           .map(text => <th key={text} className="numeric">{text}</th>)}
       </tr></thead>
-      <tbody>{rows.map(({ name, summary }) => <tr key={name}>
+      <tbody>{rows.map(({ name, summary, funding }) => <tr key={name}>
         <td className="strategy-cell" title={name}>
           <strong>{strategyLabel(name)}</strong>
           {strategyLabel(name) !== name && <code>{name}</code>}
@@ -97,7 +103,8 @@ function Breakdown({ id, eyebrow, title, column, rows, fee }: {
         <td className={`numeric mono ${signedClass(realized(summary, fee))}`}>{money(realized(summary, fee))}</td>
         <td className={`numeric mono ${signedClass(summary.floating_pnl_quote)}`}>{money(summary.floating_pnl_quote)}</td>
         <td className="numeric mono">{money(summary.estimated_trading_fee_quote)}</td>
-        <td className={`numeric mono nav-cell ${signedClass(nav(summary, fee))}`}>{money(nav(summary, fee))}</td>
+        <td className={`numeric mono ${signedClass(funding)}`}>{signedMoney(funding)}</td>
+        <td className={`numeric mono nav-cell ${signedClass(nav({ summary, funding }, fee))}`}>{money(nav({ summary, funding }, fee))}</td>
       </tr>)}</tbody>
     </table></div>
   </section>
@@ -169,26 +176,39 @@ export default function App({ session }: { session: Session }) {
   }
 
   const sorted = useMemo(() => {
-    const sort = (list: Series[] = []) => [...list].sort((a, b) => nav(b.summary, fee) - nav(a.summary, fee))
+    const sort = (list: Series[] = []) => [...list].sort((a, b) => nav(b, fee) - nav(a, fee))
     return { strategies: sort(data?.strategies), symbols: sort(data?.symbols) }
   }, [data, fee])
   const options = useMemo(() => {
-    if (mode === 'portfolio') return portfolio.map(([key]) => ({ key: key as string, label: navSeriesMeta[key].label, color: navSeriesMeta[key].color }))
+    if (mode === 'portfolio') return [
+      ...portfolio.map(([key]) => ({ key: key as string, label: navSeriesMeta[key].label, color: navSeriesMeta[key].color })),
+      { key: FUNDING, label: FUNDING_LABEL, color: FUNDING_COLOR },
+    ]
     // Colour follows the name, so sorting or hiding never recolours a curve.
-    return (data?.[mode] ?? []).map(row => row.name).sort()
+    const rows = (data?.[mode === 'funding' ? 'strategies' : mode] ?? []).map(row => row.name).sort()
       .map((name, index) => ({ key: name, label: strategyLabel(name), color: strategyColor(index) }))
+    return mode === 'funding' && data ? [{ key: FUNDING, label: '账户合计', color: FUNDING_COLOR }, ...rows] : rows
   }, [data, mode])
   const shown = useMemo(() => options.filter(option => !hidden.has(option.key)), [options, hidden])
   const lines = useMemo<Line[]>(() => {
     if (!data) return []
-    if (mode === 'portfolio') return portfolio.filter(([key]) => !hidden.has(key)).map(([key, column]) => ({
-      name: navSeriesMeta[key].label, color: navSeriesMeta[key].color, width: key === 'nav_change_after_fee_quote' ? 2.4 : 1.6,
-      dashed: navSeriesMeta[key].lineType === 'dashed', data: data.points.map(p => [p[0], p[column]]),
-    }))
-    const byName = new Map(data[mode].map(row => [row.name, row]))
-    return shown.map(({ key, label, color }) => ({
-      name: label, color, width: 1.7, data: byName.get(key)!.points.map(p => [p[0], p[fee === 'after' ? 2 : 1]]),
-    }))
+    // The two NAV columns include funding.
+    const value = (p: Point, column: 1 | 2 | 3 | 4 | 5 | 6) => p[column] + (column <= 2 ? p[6] : 0)
+    if (mode === 'portfolio') return [
+      ...portfolio.filter(([key]) => !hidden.has(key)).map(([key, column]): Line => ({
+        name: navSeriesMeta[key].label, color: navSeriesMeta[key].color, width: key === 'nav_change_after_fee_quote' ? 2.4 : 1.6,
+        dashed: navSeriesMeta[key].lineType === 'dashed', data: data.points.map(p => [p[0], value(p, column)]),
+      })),
+      ...(hidden.has(FUNDING) ? [] : [{
+        name: FUNDING_LABEL, color: FUNDING_COLOR, width: 1.6, data: data.points.map((p): [number, number] => [p[0], p[6]]),
+      }]),
+    ]
+    const byName = new Map(data[mode === 'funding' ? 'strategies' : mode].map(row => [row.name, row]))
+    const column = mode === 'funding' ? 6 : fee === 'after' ? 2 : 1
+    return shown.flatMap(({ key, label, color }) => {
+      const row = mode === 'funding' && key === FUNDING ? data : byName.get(key)
+      return row ? [{ name: label, color, width: key === FUNDING ? 2.4 : 1.7, data: row.points.map((p): [number, number] => [p[0], value(p, column)]) }] : []
+    })
   }, [data, mode, fee, hidden, shown])
 
   const toggle = (name: string) => setHidden(old => {
@@ -198,7 +218,7 @@ export default function App({ session }: { session: Session }) {
   })
   const totals = data?.summary
   const stale = end != null && Date.now() - end > 3 * DAY_MS
-  const chartTitle = mode === 'portfolio' ? '组合净值' : mode === 'symbols' ? '分合约净值' : '分策略 PnL'
+  const chartTitle = mode === 'portfolio' ? '组合净值' : mode === 'symbols' ? '分合约净值' : mode === 'funding' ? '资金费（累计估算）' : '分策略 PnL'
 
   return <div className="min-h-screen bg-canvas">
     <Header session={session}>
@@ -236,17 +256,20 @@ export default function App({ session }: { session: Session }) {
         <section className="overview" aria-labelledby="overview-title">
           <div className="section-heading">
             <div><p className="eyebrow">ACCOUNT</p><h2 id="overview-title">{account.account}</h2></div>
-            <div className="control-row"><Segmented label="费率口径" value={fee} options={[['after', '费后'], ['before', '费前']]} onChange={value => show(mode, value)} /></div>
+            <div className="control-row">
+              <Segmented label="费率口径" value={fee} options={[['after', '费后'], ['before', '费前']]} onChange={value => show(mode, value)} />
+            </div>
           </div>
           <div className="segmented segmented--accounts" role="group" aria-label="账户范围">
             {accounts!.map(row => <button key={row.source_id} type="button" className={row.source_id === id ? 'is-active' : ''} aria-pressed={row.source_id === id}
               onClick={() => { setSourceId(row.source_id); setCustom(null); setRange('30D'); show('portfolio', fee) }}>{row.account}</button>)}
           </div>
-          <div className="summary-strip">
-            <SummaryItem icon={<Sigma size={18} />} label="区间净值变化" value={totals && nav(totals, fee)} signed />
+          <div className="summary-strip summary-strip--funding">
+            <SummaryItem icon={<Sigma size={18} />} label="区间净值变化" value={data ? nav(data, fee) : undefined} signed />
             <SummaryItem icon={<WalletCards size={18} />} label="区间已实现" value={totals && realized(totals, fee)} signed />
             <SummaryItem icon={<Activity size={18} />} label="区间浮动盈亏" value={totals?.floating_pnl_quote} signed />
             <SummaryItem icon={<Coins size={18} />} label="区间估算手续费" value={totals?.estimated_trading_fee_quote} />
+            <SummaryItem icon={<HandCoins size={18} />} label="区间估算资金费" value={data?.funding} signed />
             <SummaryItem icon={<Database size={18} />} label="区间成交额" value={totals?.volume_quote} />
           </div>
         </section>
@@ -257,11 +280,18 @@ export default function App({ session }: { session: Session }) {
           <div className="panel-heading pnl-chart-header">
             <div><p className="eyebrow">NAV TIMELINE</p><h2 id="chart-title">{chartTitle}</h2></div>
             <div className="chart-controls">
-              <Segmented label="曲线视图" value={mode} options={[['portfolio', '组合'], ['symbols', '分合约'], ['strategies', '分策略 PnL']]} onChange={value => show(value, fee)} />
-              {mode !== 'portfolio' && <span className="symbol-series-count">{shown.length} 条{mode === 'symbols' ? '合约' : '策略'}曲线</span>}
+              <Segmented label="曲线视图" value={mode} options={[['portfolio', '组合'], ['symbols', '分合约'], ['strategies', '分策略 PnL'], ['funding', '资金费']]} onChange={value => show(value, fee)} />
+              {mode !== 'portfolio' && <span className="symbol-series-count">{shown.length} 条{mode === 'symbols' ? '合约' : mode === 'funding' ? '资金费' : '策略'}曲线</span>}
             </div>
           </div>
-          <p className="chart-notice">持仓按已完成的 1 分钟收盘价估值；成交价格、数量和交易费按真实成交计算，不含资金费。时间均为上海时间。</p>
+          <p className="chart-notice">持仓按已完成的 1 分钟收盘价估值；成交价格、数量和交易费按真实成交计算。时间均为上海时间。</p>
+          <p className="chart-notice">
+            资金费为估算：结算整点前的持仓 × 币安公开费率 × 结算标记价，正数为收入。
+            {mode !== 'funding' && '净值已计入，已实现和浮动盈亏不含。'}
+          </p>
+          {data && data.funding_missing.length > 0 && <p className="chart-notice">
+            {data.funding_missing.length} 个合约有部分结算费率尚未取得，资金费只含已知部分：{data.funding_missing.slice(0, 8).join('、')}{data.funding_missing.length > 8 && ' 等'}。
+          </p>}
           {data && account.history_end_ms != null && data.start_ms < account.history_end_ms && <p className="chart-notice">
             {time(account.history_end_ms)} 之前的成交来自币安官方导出，没有策略信息，在分策略中计入“未归属成交”。
           </p>}

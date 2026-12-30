@@ -19,6 +19,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
+mod funding;
 pub mod history;
 pub mod serve;
 mod session;

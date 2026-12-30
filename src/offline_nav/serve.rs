@@ -1,7 +1,7 @@
 //! Web server over imported accounts. Everything except the static page needs a
 //! login; the only writes are this system's own users and settings.
 use super::settings::{self, AccountSettings};
-use super::{Account, accounts_dir, current, history, load, session};
+use super::{Account, accounts_dir, current, funding, history, load, session};
 use crate::nav::{NavTimelineCache, NavTimelinePoint, NavTimelineRequest, NavTotals};
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -13,7 +13,7 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -23,15 +23,18 @@ const DAY_US: i64 = 86_400_000_000;
 const MINUTE_US: i64 = 60_000_000;
 const RELOAD_SECS: u64 = 60;
 
-/// Closed one-minute candle closes, one file per symbol and UTC day.
+/// Closed one-minute candle closes, one file per symbol and UTC day, and the
+/// funding rates next to them.
 pub struct Marks {
     root: PathBuf,
+    funding: PathBuf,
     days: Mutex<HashMap<(String, i64), Option<Arc<Vec<f64>>>>>,
 }
 
 impl Marks {
     pub fn new(root: PathBuf) -> Self {
         Self {
+            funding: root.with_file_name("funding"),
             root,
             days: Mutex::default(),
         }
@@ -279,14 +282,17 @@ struct TimelineQuery {
     end_ms: Option<i64>,
 }
 
-/// `[ts_ms, before fee, after fee, realized, floating, fee]`
-type Point = [f64; 6];
+/// `[ts_ms, before fee, after fee, realized, floating, fee, funding]`; NAV columns
+/// exclude funding.
+pub(super) type Point = [f64; 7];
 
 #[derive(Serialize)]
-struct Series {
-    name: String,
+pub(super) struct Series {
+    pub name: String,
     summary: NavTotals,
-    points: Vec<Point>,
+    /// Estimated funding received (negative: paid), not part of `summary`.
+    pub funding: f64,
+    pub points: Vec<Point>,
 }
 
 #[derive(Serialize)]
@@ -295,9 +301,12 @@ pub struct Timeline {
     start_ms: i64,
     end_ms: i64,
     summary: NavTotals,
-    points: Vec<Point>,
-    strategies: Vec<Series>,
-    symbols: Vec<Series>,
+    pub(super) funding: f64,
+    /// Symbols with settlements whose rate is not known yet.
+    pub(super) funding_missing: BTreeSet<String>,
+    pub(super) points: Vec<Point>,
+    pub(super) strategies: Vec<Series>,
+    pub(super) symbols: Vec<Series>,
 }
 
 fn points(points: &[NavTimelinePoint]) -> Vec<Point> {
@@ -311,6 +320,7 @@ fn points(points: &[NavTimelinePoint]) -> Vec<Point> {
                 p.totals.realized_pnl_before_fee_quote,
                 p.totals.floating_pnl_quote,
                 p.totals.estimated_trading_fee_quote,
+                0.0,
             ]
         })
         .collect()
@@ -338,7 +348,9 @@ pub fn timeline(
         .iter()
         .map(|row| (row.symbol.as_str(), row.totals))
         .collect();
-    Ok(Timeline {
+    let mut line = Timeline {
+        funding: 0.0,
+        funding_missing: BTreeSet::new(),
         valuation: report.valuation,
         start_ms: report.start_ts_us / 1000,
         end_ms: report.end_ts_us / 1000,
@@ -350,6 +362,7 @@ pub fn timeline(
             .map(|row| Series {
                 name: row.strategy.clone(),
                 summary: row.summary,
+                funding: 0.0,
                 points: points(&row.points),
             })
             .collect(),
@@ -361,10 +374,13 @@ pub fn timeline(
                 summary: symbol_totals
                     .remove(row.symbol.as_str())
                     .unwrap_or_default(),
+                funding: 0.0,
                 points: points(&row.points),
             })
             .collect(),
-    })
+    };
+    funding::add(&mut line, cache, &report, &marks.funding)?;
+    Ok(line)
 }
 
 /// Same density as the online page: 15 minutes up to a week, then hourly.
@@ -410,6 +426,7 @@ pub fn joined(
     before.strategies = vec![Series {
         name: "__unattributed__".into(),
         summary: before.summary,
+        funding: before.funding,
         points: before.points.clone(),
     }];
     Ok(match after? {
@@ -439,13 +456,15 @@ fn join_series(
         .into_iter()
         .map(|row| (row.name.clone(), row))
         .collect();
-    let flat = |from: f64, to: f64| vec![[from, 0., 0., 0., 0., 0.], [to, 0., 0., 0., 0., 0.]];
+    let flat =
+        |from: f64, to: f64| vec![[from, 0., 0., 0., 0., 0., 0.], [to, 0., 0., 0., 0., 0., 0.]];
     let mut rows: Vec<_> = before
         .into_iter()
         .map(|row| match after.remove(&row.name) {
             Some(next) => Series {
                 name: row.name,
                 summary: history::add_totals(&row.summary, &next.summary),
+                funding: row.funding + next.funding,
                 points: join_points(row.points, next.points),
             },
             None => Series {
@@ -472,6 +491,8 @@ fn join(before: Timeline, after: Timeline) -> Timeline {
         start_ms: before.start_ms,
         end_ms: after.end_ms,
         summary: history::add_totals(&before.summary, &after.summary),
+        funding: before.funding + after.funding,
+        funding_missing: &before.funding_missing | &after.funding_missing,
         points: join_points(before.points, after.points),
         strategies: join_series(before.strategies, after.strategies, span),
         symbols: join_series(before.symbols, after.symbols, span),

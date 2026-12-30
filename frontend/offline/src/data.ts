@@ -31,15 +31,19 @@ export interface Totals {
   nav_change_after_fee_quote: number
 }
 
-/** [时间, 费前, 费后, 已实现, 浮动, 手续费] */
-export type Point = [number, number, number, number, number, number]
+/** [时间, 费前, 费后, 已实现, 浮动, 手续费, 累计估算资金费]；净值各列不含资金费 */
+export type Point = [number, number, number, number, number, number, number]
 
-export interface Series { name: string; summary: Totals; points: Point[] }
+/** funding 为估算资金费，正数为收入，不在 summary 内 */
+export interface Series { name: string; summary: Totals; funding: number; points: Point[] }
 
 export interface Timeline {
   start_ms: number
   end_ms: number
   summary: Totals
+  funding: number
+  /** 部分结算费率还不知道的合约 */
+  funding_missing: string[]
   points: Point[]
   strategies: Series[]
   symbols: Series[]

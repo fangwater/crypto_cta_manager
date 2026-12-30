@@ -6,3 +6,8 @@
 /* Fewer columns than the online table, so every one fits the page width. */
 .strategy-table { min-width: 1080px; }
 .strategy-table th, .strategy-table td { padding-inline: 10px; }
+
+/* Six tiles: keep nine-digit amounts whole. */
+.summary-strip--funding .summary-item { padding-inline: 12px; gap: 9px; }
+.summary-strip--funding .summary-item strong { font-size: 15px; }
+.summary-strip--funding .summary-item small { display: none; }
