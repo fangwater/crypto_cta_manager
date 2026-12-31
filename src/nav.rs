@@ -25,6 +25,7 @@ pub(crate) mod attribution;
 pub mod daily;
 mod event_text;
 mod funding_estimate;
+mod holdings;
 pub mod minute_marks;
 pub mod paced;
 mod sampling;
@@ -7973,6 +7974,40 @@ mod tests {
         let anchored = &ledgers["anchored"];
         assert_close(anchored.accounts["BTCUSDT"].qty, 2.25);
         assert!(anchored.strategies.is_none());
+    }
+
+    #[test]
+    fn positions_at_an_instant_include_the_opening_and_only_earlier_fills() {
+        let config = app_config(vec![source("anchored", Some(0.0))]);
+        let snapshots = Arc::new(BTreeMap::from([(
+            "anchored".into(),
+            position_snapshot("anchored", 1, 1.0, Some(100.0)),
+        )]));
+        let history = NavSourceHistory {
+            events: vec![
+                strategy_event_at(2, 2, "BTCUSDT", 1, 1, 100.0, 0.1, "alpha"),
+                strategy_event_at(3, 3, "BTCUSDT", 1, 1, 110.0, 0.2, "beta"),
+                strategy_event_at(3, 4, "ETHUSDT", 1, 2, 10.0, 3.0, "alpha"),
+                strategy_event_at(5, 5, "BTCUSDT", 1, 2, 120.0, 1.3, "system_position_close"),
+            ]
+            .into_iter()
+            .map(Arc::<NavEvent>::from)
+            .collect(),
+            ..Default::default()
+        };
+        let histories = Arc::new(BTreeMap::from([("anchored".into(), history)]));
+        let cache =
+            NavTimelineCache::build(config, snapshots, Arc::new(BTreeMap::new()), histories)
+                .unwrap();
+        let at = |ts| cache.positions_at("anchored", ts).unwrap();
+        let key = |symbol: &str| (symbol.to_owned(), 1);
+        assert!(cache.positions_at("anchored", 0).is_err());
+        assert_eq!(at(1), BTreeMap::from([(key("BTCUSDT"), 1.0)]));
+        assert_eq!(at(2), BTreeMap::from([(key("BTCUSDT"), 1.1)]));
+        // A flat market is left out, without float dust.
+        assert_eq!(at(9), BTreeMap::from([(key("ETHUSDT"), -3.0)]));
+        let end = &cache.ledger_positions()["anchored"].accounts;
+        assert_close(end["ETHUSDT"].qty, at(9)[&key("ETHUSDT")]);
     }
 
     #[test]

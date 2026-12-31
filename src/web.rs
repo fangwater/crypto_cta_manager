@@ -54,6 +54,7 @@ mod cumulative_funding;
 mod equity_history;
 mod nav_monitor;
 mod nominal_leverage;
+mod position_report;
 mod publication;
 #[cfg(test)]
 mod publication_tests;
@@ -821,6 +822,14 @@ pub async fn serve(config: AppConfig, bind: SocketAddr, refresh_interval_secs: u
         .route(
             "/api/catalog/accounts/{source_id}/funding",
             get(get_account_funding).put(save_account_funding),
+        )
+        .route(
+            "/api/catalog/accounts/{source_id}/position-report",
+            get(position_report::settings).put(position_report::save),
+        )
+        .route(
+            "/api/catalog/accounts/{source_id}/position-report/export",
+            get(position_report::export),
         )
         .route(
             "/api/catalog/accounts/{source_id}/bnb-auto",
@@ -6251,6 +6260,7 @@ async fn refresh_loop(state: WebState) {
                 recent_day::spawn(state.clone());
                 spawn_funding_collectors(&state);
                 equity_history::spawn(state.clone());
+                position_report::spawn(state.clone());
                 cumulative_funding::spawn(state.clone());
                 nav_monitor::spawn(state.clone());
                 state.bnb.spawn(state.config.sources.clone());

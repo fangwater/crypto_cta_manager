@@ -4,6 +4,7 @@ import { accountScope } from '../lib/accountScope'
 import { accountVenueLabel } from '../lib/workspace'
 import { AccountFeeEditor, NativeAccountFeeReadout } from '../components/AccountFeeEditor'
 import { FundingSettingsPanel } from '../components/FundingSettingsPanel'
+import { PositionReportPanel } from '../components/PositionReportPanel'
 import { AccountStrategySharesHistory } from '../components/AccountStrategySharesHistory'
 import { FundingStatusBadge } from '../components/FundingStatusBadge'
 import {
@@ -238,6 +239,7 @@ export function AccountOverviewPage() {
               }}>{markets.map(m => <option key={m.source_id} value={m.source_id}>{accountVenueLabel(m.venue)}</option>)}</Select>
             </CardContent></Card>}
             {markets.length === 0 && !estimatedFundingOnly(sourceId) && marketAccount?.venue === 'binance-futures' && <FundingSettingsPanel key={sourceId} sourceId={sourceId} canConfigure={canConfigure} />}
+            {!native && sourceId && <PositionReportPanel key={`report-${sourceId}`} sourceId={sourceId} canConfigure={canConfigure} />}
             <Card id={native ? 'contract-fees' : undefined}>
               <CardHeader className="border-b border-border-soft/80">
                 <div>

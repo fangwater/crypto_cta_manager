@@ -28,6 +28,7 @@ pub mod nav;
 pub mod offline_nav;
 pub mod order_config;
 pub mod position_archive;
+pub mod position_report;
 pub mod postgres;
 pub mod reconcile;
 pub mod redis_runtime;

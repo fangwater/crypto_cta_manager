@@ -29,6 +29,7 @@ import {
   NativeContractRatesPanel,
 } from '../../components/ContractLeveragePanel'
 import { FundingSettingsPanel } from '../../components/FundingSettingsPanel'
+import { PositionReportPanel } from '../../components/PositionReportPanel'
 import { AccountFollowPanel } from '../../components/AccountFollowPanel'
 import { BindingTargetPreview } from '../../components/BindingTargetPreview'
 import { AccountStrategySharesHistory } from '../../components/AccountStrategySharesHistory'
@@ -356,6 +357,7 @@ export function AccountBindingsPage() {
             </CardContent>
           </Card>
           {!native && !selectedPublicAccount?.execution_sources?.length && !estimatedFundingOnly(sourceId) && <FundingSettingsPanel key={sourceId} sourceId={sourceId} />}
+          {!native && sourceId && <PositionReportPanel key={`report-${sourceId}`} sourceId={sourceId} />}
           <fieldset className="contents" disabled={native || saving} onSubmitCapture={native ? event => {
             event.preventDefault()
             event.stopPropagation()

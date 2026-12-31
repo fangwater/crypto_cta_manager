@@ -898,6 +898,30 @@ export function saveAccountFunding(sourceId: string, enabled: boolean, refreshSe
   })
 }
 
+export interface PositionReportSettings {
+  supported: boolean
+  enabled: boolean
+  next_report_ms: number | null
+  last_report_ms: number | null
+  last_position_count: number | null
+  last_error: string | null
+}
+
+export function getPositionReport(sourceId: string, signal?: AbortSignal) {
+  return requestJson<PositionReportSettings>(`/catalog/accounts/${encodeURIComponent(sourceId)}/position-report`, { signal })
+}
+
+export function savePositionReport(sourceId: string, enabled: boolean, signal?: AbortSignal) {
+  return requestJson<PositionReportSettings>(`/catalog/accounts/${encodeURIComponent(sourceId)}/position-report`, { method: 'PUT', body: { enabled }, signal })
+}
+
+export function positionReportUrl(sourceId: string, start: string, end: string) {
+  const params = new URLSearchParams()
+  if (start) params.set('start_date', start)
+  if (end) params.set('end_date', end)
+  return `${API_BASE}/catalog/accounts/${encodeURIComponent(sourceId)}/position-report/export?${params}`
+}
+
 export function getAccountOverview(date: string, signal?: AbortSignal) {
   return requestJson<AccountOverview>(`/account-overview${date ? `?date=${encodeURIComponent(date)}` : ''}`, { signal })
 }

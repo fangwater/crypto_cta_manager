@@ -1717,3 +1717,84 @@ async fn dynamic_paced_minutes_upgrade_and_roundtrip() -> Result<()> {
     );
     db.remove().await
 }
+
+#[tokio::test]
+#[ignore = "requires an isolated local PostgreSQL 16 test cluster"]
+async fn position_reports_are_opt_in_complete_and_never_repeated() -> Result<()> {
+    use crypto_cta_manager::position_report::{self as report, Position};
+    const DAY: i64 = 86_400_000;
+    let database = TestDatabase::create().await?;
+    let pool = &database.pool;
+    postgres::initialize(pool).await?;
+    let snapshot = seed_business_data(pool).await?;
+    sqlx::raw_sql("DROP TABLE cta_position_reports, cta_position_report_settings")
+        .execute(pool)
+        .await?;
+    sqlx::raw_sql(include_str!("../scripts/apply_position_report_schema.sql"))
+        .execute(pool)
+        .await?;
+    assert_business_data(pool, &snapshot).await?;
+    let user: i64 = sqlx::query_scalar("SELECT user_id FROM cta_users LIMIT 1")
+        .fetch_one(pool)
+        .await?;
+    let id = "test-source";
+    let eight = 1_798_675_200_000; // 2026-12-31 08:00 in Shanghai
+    let now = eight + 5 * 3_600_000;
+    let line = |symbol: &str, quantity| Position {
+        symbol: symbol.into(),
+        quantity,
+        price: 2.5,
+    };
+    let held = [line("ETHUSDT", -3.0), line("BTCUSDT", 0.1)];
+
+    assert_eq!(report::settings(pool, id).await?, Default::default());
+    assert!(!report::save(pool, id, "a", eight, &held).await?);
+    report::set_enabled(pool, id, true, user, now).await?;
+    assert_eq!(report::due(pool, now).await?, [(id.to_owned(), eight)]);
+    report::record_error(pool, id, "no price").await?;
+    // An invalid line stores nothing and leaves the report due.
+    assert!(
+        report::save(pool, id, "a", eight, &[line("BTCUSDT", f64::NAN)])
+            .await
+            .is_err()
+    );
+    assert_eq!(report::due(pool, now).await?.len(), 1);
+    assert!(report::save(pool, id, "a", eight, &held).await?);
+    assert!(!report::save(pool, id, "a", eight, &held).await?);
+    assert!(report::due(pool, now).await?.is_empty());
+    let saved = report::settings(pool, id).await?;
+    assert_eq!(saved.last_position_count, Some(2));
+    assert_eq!(saved.last_error, None);
+
+    // Off and on again on the same day waits for tomorrow; later it skips days.
+    report::set_enabled(pool, id, false, user, now).await?;
+    assert!(report::due(pool, now + 9 * DAY).await?.is_empty());
+    report::set_enabled(pool, id, true, user, now).await?;
+    assert_eq!(
+        report::settings(pool, id).await?.next_report_ms,
+        Some(eight + DAY)
+    );
+    report::set_enabled(pool, id, false, user, now).await?;
+    report::set_enabled(pool, id, true, user, now + 5 * DAY).await?;
+    let later = eight + 5 * DAY;
+    assert_eq!(report::due(pool, later).await?, [(id.to_owned(), later)]);
+    // Saving the switch again must not skip a report that is still due.
+    report::set_enabled(pool, id, true, user, later + DAY).await?;
+    assert_eq!(report::due(pool, later).await?, [(id.to_owned(), later)]);
+    assert!(report::save(pool, id, "a", later, &[]).await?);
+
+    let rows = report::rows(pool, id, Some("2026-12-31"), Some("2026-12-31")).await?;
+    let lines: Vec<_> = rows
+        .iter()
+        .map(|r| (r.symbol.as_str(), r.quantity))
+        .collect();
+    assert_eq!(lines, [("BTCUSDT", 0.1), ("ETHUSDT", -3.0)]);
+    assert_eq!(rows[0].report_time, "2026-12-31 08:00:00");
+    assert_eq!(report::rows(pool, id, None, None).await?, rows);
+    assert!(
+        report::rows(pool, id, Some("2027-01-01"), None)
+            .await?
+            .is_empty()
+    );
+    database.remove().await
+}
