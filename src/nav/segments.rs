@@ -119,19 +119,41 @@ impl NavTimelineCache {
         allocation: bool,
         rates: &BTreeMap<String, Arc<Vec<crate::funding_rates::FundingRate>>>,
     ) -> Result<crate::funding_rates::FundingEstimateRecords> {
-        let scope = |(from, to)| NavTimelineReport {
-            start_ts_us: from,
-            end_ts_us: to,
-            selected_source_ids: report.selected_source_ids.clone(),
-            selected_symbols: report.selected_symbols.clone(),
-            ..Default::default()
+        // Each piece looks only at its own settlements: scanning every rate for
+        // every piece costs far more than the estimate itself.
+        let ordered = rates
+            .values()
+            .all(|rows| rows.is_sorted_by_key(|r| r.ts_us));
+        ensure!(ordered, "funding rates are not in time order");
+        let estimate = |(from, to): (i64, i64)| {
+            // A regular settlement counts at its full hour, up to an hour earlier.
+            let own: BTreeMap<_, _> = rates
+                .iter()
+                .filter_map(|(symbol, rows)| {
+                    let first = rows.partition_point(|r| r.ts_us < from);
+                    let last = rows.partition_point(|r| r.ts_us <= to + 3_600_000_000);
+                    (first < last).then(|| (symbol.clone(), Arc::new(rows[first..last].to_vec())))
+                })
+                .collect();
+            let scope = NavTimelineReport {
+                start_ts_us: from,
+                end_ts_us: to,
+                selected_source_ids: report.selected_source_ids.clone(),
+                selected_symbols: own
+                    .keys()
+                    .filter(|symbol| report.selected_symbols.contains(symbol))
+                    .cloned()
+                    .collect(),
+                ..Default::default()
+            };
+            self.estimate_funding_records(&scope, allocation, &own)
         };
         let pieces = split(report.start_ts_us, report.end_ts_us, NAV_TICK_INTERVAL_US);
         let measured = crate::analysis::run(|| {
             pieces
                 .into_par_iter()
                 .with_max_len(1)
-                .map(|piece| self.estimate_funding_records(&scope(piece), allocation, rates))
+                .map(estimate)
                 .collect::<Result<Vec<_>>>()
         })?;
         let mut all = crate::funding_rates::FundingEstimateRecords::default();
@@ -143,6 +165,49 @@ impl NavTimelineCache {
             }
         }
         Ok(all)
+    }
+}
+
+/// One charged fill: its size is split between the strategies that own it.
+pub struct ChargedFill<'a> {
+    pub ts_us: i64,
+    pub symbol: &'a str,
+    pub maker: bool,
+    pub notional: f64,
+    pub owners: Vec<(String, f64)>,
+}
+
+impl NavTimelineCache {
+    /// Every fill that pays a fee, with the ownership the strategy curves use.
+    pub fn visit_charged_fills(
+        &self,
+        source_id: &str,
+        mut visit: impl FnMut(ChargedFill<'_>),
+    ) -> Result<()> {
+        let source = self
+            .sources
+            .get(&(source_id.to_owned(), true))
+            .context("NAV source unavailable")?;
+        for fill in &source.prepared.fill_events {
+            if matches!(fill.liquidity, LiquidityRole::InternalCross) {
+                continue;
+            }
+            let owners = fill
+                .allocations()?
+                .filter(|(name, _)| {
+                    !(source.prepared.strategy_allocation_active && is_system_position_close(name))
+                })
+                .map(|(name, quantity)| (name, fill.event.price * quantity))
+                .collect();
+            visit(ChargedFill {
+                ts_us: fill.fill_ts_us(),
+                symbol: &fill.event.symbol,
+                maker: matches!(fill.liquidity, LiquidityRole::Maker),
+                notional: fill.event.price * fill.event.amount_update,
+                owners,
+            });
+        }
+        Ok(())
     }
 }
 

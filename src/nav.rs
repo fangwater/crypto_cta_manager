@@ -407,7 +407,7 @@ const NAV_TICK_INTERVAL_US: i64 = 15 * 60 * 1_000_000;
 const BATCH_EXEC_FROM_KEY_PREFIX: &str = "batch_exec:";
 const CHASE_EXEC_FROM_KEY_PREFIX: &str = "chase_exec:";
 const INITIAL_POSITION_STRATEGY: &str = "__initial_position__";
-const UNALLOCATED_STRATEGY: &str = "__unallocated__";
+pub const UNALLOCATED_STRATEGY: &str = "__unallocated__";
 const UNATTRIBUTED_STRATEGY: &str = "__unattributed__";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]

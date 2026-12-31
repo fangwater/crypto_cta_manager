@@ -20,6 +20,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -27,12 +28,16 @@ BASE = "https://data.binance.vision/data/futures/um"
 DAY_US = 86_400_000_000
 HOUR_MS = 3_600_000
 EPOCH = dt.date(1970, 1, 1)
-SYMBOL = re.compile(r"[0-9A-Z]+")
+# Some contracts have Chinese names; never a path separator, dot or space.
+SYMBOL = re.compile(r"[^\W_a-z]+")
 MAX_BYTES = 64 << 20
+# A file still missing this long after its day or month will not appear anymore.
+LATE_DAYS = 10
 
 
 def download(url):
     """Body, or None when the file is not published."""
+    url = urllib.parse.quote(url, safe=":/")
     for attempt in range(8):
         try:
             with urllib.request.urlopen(url, timeout=15) as response:
@@ -87,11 +92,19 @@ def write(path, data):
 
 
 def fetch_symbol(root, symbol, first, last):
-    """Fill missing days in [first, last]; return days that are not published."""
+    """Fill missing days in [first, last]; return days that are not published.
+
+    Days known never to appear are kept in absent.json; delete it to ask again.
+    """
     if not SYMBOL.fullmatch(symbol):
         raise RuntimeError(f"unsupported symbol {symbol!r}")
     folder = root / symbol
-    missing = [d for d in range(first, last + 1) if not (folder / f"{d}.f64").is_file()]
+    record = folder / "absent.json"
+    known = set(json.loads(record.read_text())) if record.is_file() else set()
+    absent = {d for d in range(first, last + 1) if d in known}
+    missing = [d for d in range(first, last + 1)
+               if d not in known and not (folder / f"{d}.f64").is_file()]
+    old = int(time.time() // 86_400) - LATE_DAYS
     this_month = (EPOCH + dt.timedelta(last)).strftime("%Y-%m")
     months = {}
     for day in missing:
@@ -105,17 +118,22 @@ def fetch_symbol(root, symbol, first, last):
 
     for month, wanted in months.items():
         if month != this_month and len(wanted) > 3:
-            save(fetch(f"{BASE}/monthly/klines/{symbol}/1m/{symbol}-1m-{month}.zip"))
-    absent = []
+            days = fetch(f"{BASE}/monthly/klines/{symbol}/1m/{symbol}-1m-{month}.zip")
+            save(days)
+            if days is None and wanted[-1] < old:
+                absent.update(wanted)
     for day in missing:
-        if (folder / f"{day}.f64").is_file():
+        if day in absent or (folder / f"{day}.f64").is_file():
             continue
         date = EPOCH + dt.timedelta(day)
         days = fetch(f"{BASE}/daily/klines/{symbol}/1m/{symbol}-1m-{date}.zip")
         save(days)
         if days is None:
-            absent.append(day)
-    return absent
+            absent.add(day)
+    gone = known | {day for day in absent if day < old}
+    if gone != known:
+        write(record, json.dumps(sorted(gone)).encode())
+    return sorted(absent)
 
 
 def coverage_end(first, absent, last):
@@ -181,26 +199,41 @@ def fetch_funding(root, symbol, first_ms, end_ms):
     held = json.loads(path.read_text()) if path.is_file() else None
     first = dt.datetime.fromtimestamp(first_ms / 1000, dt.timezone.utc)
     begin = month_ms(first.year, first.month)
+    later = None  # already held, but older rates are needed first
     if held is None or held["from_ms"] > begin:
+        later = held
         held = {"from_ms": begin, "through_ms": begin - 1, "rows": []}
-    if any(row[2] is None for row in held["rows"]):
-        held["rows"] = fill_marks(symbol, held["rows"])
+    # Older days were asked for when their month was fetched, and late files are rare.
+    recent_ms = (time.time() - 31 * 86_400 - LATE_DAYS * 86_400) * 1000
+    if any(row[2] is None and row[0] > recent_ms for row in held["rows"]):
+        split = next(i for i, row in enumerate(held["rows"]) if row[0] > recent_ms)
+        held["rows"] = held["rows"][:split] + fill_marks(symbol, held["rows"][split:])
         write(path, json.dumps(held).encode())
     at = dt.datetime.fromtimestamp((held["through_ms"] + 1) / 1000, dt.timezone.utc)
     year, month = at.year, at.month
-    while held["through_ms"] < end_ms and month_ms(year, month + 1) <= end_ms:
+    now_ms = time.time() * 1000
+    while held["through_ms"] + 1 < end_ms and month_ms(year, month + 1) <= now_ms:
         name = f"{year}-{month:02}"
         rates = fetch(f"{BASE}/monthly/fundingRate/{symbol}/{symbol}-fundingRate-{name}.zip", numeric_rows)
         if rates is None:
-            break
-        candles = fetch(f"{BASE}/monthly/markPriceKlines/{symbol}/1h/{symbol}-1h-{name}.zip", numeric_rows)
+            if month_ms(year, month + 1) > now_ms - LATE_DAYS * 24 * HOUR_MS:
+                break
+            rates = []  # not listed that month
+        candles = rates and fetch(
+            f"{BASE}/monthly/markPriceKlines/{symbol}/1h/{symbol}-1h-{name}.zip", numeric_rows)
         marks = {int(row[0]) // HOUR_MS: float(row[1]) for row in candles or []}
         held["rows"] = merge_rates(held["rows"], fill_marks(symbol, [
             [int(row[0]), float(row[2]), marks.get(int(row[0]) // HOUR_MS)] for row in rates]))
         year, month = (year, month + 1) if month < 12 else (year + 1, 1)
         held["through_ms"] = month_ms(year, month) - 1
-        write(path, json.dumps(held).encode())
-    return held["through_ms"] + 1 if held["through_ms"] < end_ms else None
+        if later and later["from_ms"] <= held["through_ms"] + 1:
+            held["rows"] = merge_rates(held["rows"], later["rows"])
+            held["through_ms"] = max(held["through_ms"], later["through_ms"])
+            at = dt.datetime.fromtimestamp((held["through_ms"] + 1) / 1000, dt.timezone.utc)
+            year, month, later = at.year, at.month, None
+        if later is None:
+            write(path, json.dumps(held).encode())
+    return held["through_ms"] + 1 if held["through_ms"] + 1 < end_ms else None
 
 
 def merge_recent(root, recent):
@@ -243,9 +276,17 @@ def main():
     # Older exported trades need prices from their start up to the snapshot.
     history = args.data / "history" / args.source / "account.json"
     if history.is_file():
-        cut = account["meta"]["snapshot_ts_us"] // DAY_US
-        for s, day in start_days(json.loads(history.read_text())["totals"]["symbols"]).items():
-            ranges[s] = (min(day, ranges.get(s, (day, 0))[0]), last if s in first else cut)
+        # The later opening, or the first fill, is never before the real cut.
+        meta = account["meta"]
+        cut = max(meta["snapshot_ts_us"] or 0,
+                  (meta.get("strategy_opening") or {}).get("snapshot_ts_us", 0),
+                  0 if meta["snapshot_ts_us"] or meta.get("strategy_opening")
+                  else account["totals"]["first_fill_us"]) // DAY_US
+        old = json.loads(history.read_text())
+        closed = {s: ts // DAY_US for s, ts in old.get("closed", {}).items()}
+        for s, day in start_days(old["totals"]["symbols"]).items():
+            ranges[s] = (min(day, ranges.get(s, (day, 0))[0]),
+                         last if s in first else closed.get(s, cut))
     with ThreadPoolExecutor(args.jobs) as pool:
         jobs = {s: pool.submit(fetch_symbol, root, s, *days) for s, days in sorted(ranges.items())}
         absent = {s: job.result() for s, job in jobs.items()}
@@ -253,11 +294,12 @@ def main():
     write(root / "coverage" / args.source, str((end + 1) * DAY_US).encode())
     end_ms = (end + 1) * DAY_US // 1000
     with ThreadPoolExecutor(args.jobs) as pool:
-        jobs = {s: pool.submit(fetch_funding, funding, s, day * DAY_US // 1000, end_ms)
-                for s, (day, _) in sorted(ranges.items())}
+        jobs = {s: pool.submit(fetch_funding, funding, s, day * DAY_US // 1000,
+                               min(end_ms, (until + 1) * DAY_US // 1000))
+                for s, (day, until) in sorted(ranges.items())}
         since = {s: job.result() for s, job in jobs.items()}
     # What only the exchange has so far; offline_sync.sh asks the trading host.
-    pending = [f"{s}:{ms}" for s, ms in since.items() if ms is not None]
+    pending = [f"{urllib.parse.quote(s)}:{ms}" for s, ms in since.items() if ms is not None]
     write(funding / f"{args.source}.pending", " ".join(pending).encode())
     print(json.dumps({
         "symbols": len(ranges),

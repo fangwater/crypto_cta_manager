@@ -70,7 +70,9 @@ fn meta(exported_at_us: i64) -> Meta {
             quantity: 4.0,
             reference_price: Some(9.0),
         }],
+        strategy_opening: None,
         allocations: Vec::new(),
+        exact: String::new(),
     }
 }
 
@@ -92,6 +94,16 @@ fn write_rates(root: &Path, symbol: &str, through: i64, rows: &[(i64, f64, Optio
     let rows: Vec<_> = rows.iter().map(|r| (r.0 / 1000 + 3, r.1, r.2)).collect();
     let file = serde_json::json!({ "from_ms": from, "through_ms": through / 1000, "rows": rows });
     fs::write(root.join(format!("{symbol}.json")), file.to_string()).unwrap();
+}
+
+fn rows(collected: &Collected) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let lines = BufReader::new(MultiGzDecoder::new(collected.fills.as_slice())).lines();
+    lines
+        .map(|line| match serde_json::from_str(&line.unwrap()).unwrap() {
+            Line::Fill(key, value) => (B64.decode(key).unwrap(), B64.decode(value).unwrap()),
+            _ => panic!("not a fill"),
+        })
+        .collect()
 }
 
 fn exported(store: &Path, exported_at_us: i64) -> Vec<u8> {
@@ -125,7 +137,7 @@ fn fills_only_replica_reproduces_the_complete_store_exactly() {
     let view = |generation: &Path, start: Option<i64>| {
         let (_, cache) = load(generation).unwrap();
         let end = T0 + 99 * MINUTE;
-        serde_json::to_value(timeline(&cache, &marks, "acct_1", start, end, false).unwrap())
+        serde_json::to_value(timeline(&cache, &marks, &account, start, end, false).unwrap())
             .unwrap()
     };
     for start in [None, Some(T0 + 15 * MINUTE)] {
@@ -162,7 +174,13 @@ fn damaged_stale_or_shrunken_exports_never_replace_the_current_account() {
     assert!(import(&data, exported(&small, T0 + 300 * MINUTE).as_slice()).is_err());
     // Rows that do not match the recorded checksum.
     let mut collected = collect(&live, None).unwrap();
-    collected.rows[0].1 = payload((10, "BTCUSDC", 1, 100.0, 9.0, "a", false));
+    let mut altered = rows(&collected);
+    altered[0].1 = payload((10, "BTCUSDC", 1, 100.0, 9.0, "a", false));
+    let mut spool = Spool::new();
+    for (key, value) in &altered {
+        spool.add(key, value).unwrap();
+    }
+    collected.fills = spool.0.finish().unwrap();
     let mut altered = Vec::new();
     write_export(&meta(T0 + 400 * MINUTE), &collected, &mut altered).unwrap();
     assert!(import(&data, altered.as_slice()).is_err());
@@ -325,7 +343,7 @@ fn funding_uses_the_position_before_each_settlement_and_joins_across_the_snapsho
     ];
     write_rates(&root, "BTCUSDC", end, &btc);
     write_rates(&root, "ETHUSDC", end, &eth);
-    let line = timeline(&cache, &marks, "acct_1", None, end, false).unwrap();
+    let line = timeline(&cache, &marks, &account, None, end, false).unwrap();
     // Paid 2 × 100 × 0.001, received 1 × 200 × 0.002; ETH: the opening 4 pay 0.4.
     let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-12, "{a} {b}");
     near(line.funding, -0.2 + 0.4 - 0.4);
@@ -343,20 +361,24 @@ fn funding_uses_the_position_before_each_settlement_and_joins_across_the_snapsho
     // Unknown marks, a stale file and an absent file are reported, not guessed.
     write_rates(&root, "BTCUSDC", end, &[btc[0], (btc[1].0, 0.002, None)]);
     write_rates(&root, "ETHUSDC", end - HOUR, &eth);
-    let line = timeline(&cache, &marks, "acct_1", None, end, false).unwrap();
+    let line = timeline(&cache, &marks, &account, None, end, false).unwrap();
     near(line.funding, -0.6);
     assert_eq!(line.funding_missing.len(), 2);
     fs::remove_file(root.join("BTCUSDC.json")).unwrap();
-    let line = timeline(&cache, &marks, "acct_1", None, end, false).unwrap();
+    let line = timeline(&cache, &marks, &account, None, end, false).unwrap();
     near(line.funding, -0.4);
     // Exported history before the snapshot: 1 ETH held, 3 more bought.
     write_rates(&root, "BTCUSDC", end, &btc);
     write_rates(&root, "ETHUSDC", end, &eth);
     let trades = [(at(hour - HOUR) - 9, "ETHUSDC", true, 9.5, 3.0)];
     let start = T0 - 400 * MINUTE;
-    history::import(&data, "acct_1", start, csv(&trades).as_bytes(), |_, _| {
-        Ok(Some(8.0))
-    })
+    history::import(
+        &data,
+        "acct_1",
+        start,
+        vec![csv(&trades).as_bytes()],
+        |_, _| Ok(Some(8.0)),
+    )
     .unwrap();
     let (old, old_cache) = load(&history::dir(&data, "acct_1").unwrap()).unwrap();
     let old = Some((&old, &old_cache));
@@ -373,9 +395,9 @@ fn a_missing_candle_is_an_error_not_a_guess() {
     write_store(&live, &FILLS);
     let data = dir.path().join("data");
     import(&data, exported(&live, T0 + 100 * MINUTE).as_slice()).unwrap();
-    let (_, cache) = load(&current(&data, "acct_1").unwrap().unwrap()).unwrap();
+    let (account, cache) = load(&current(&data, "acct_1").unwrap().unwrap()).unwrap();
     let marks = Marks::new(dir.path().join("none"));
-    let error = timeline(&cache, &marks, "acct_1", None, T0 + 99 * MINUTE, false);
+    let error = timeline(&cache, &marks, &account, None, T0 + 99 * MINUTE, false);
     assert!(
         error
             .err()
@@ -397,7 +419,7 @@ fn an_incremental_export_equals_a_full_one_and_falls_back_when_history_changed()
     let live = dir.path().join("live");
     write_store(&live, &FILLS);
     let delta = collect(&live, Some(&known)).unwrap();
-    assert_eq!((delta.rows.len(), delta.base.as_ref()), (2, Some(&known)));
+    assert_eq!((rows(&delta).len(), delta.base.as_ref()), (2, Some(&known)));
     let bytes = exported_after(&live, T0 + 300 * MINUTE, Some(&known));
     let account = import(&data, bytes.as_slice()).unwrap();
     assert_eq!(
@@ -409,12 +431,12 @@ fn an_incremental_export_equals_a_full_one_and_falls_back_when_history_changed()
         .unwrap()
         .join("persist_manager");
     assert_eq!(
-        collect(&replica, None).unwrap().rows,
-        collect(&live, None).unwrap().rows
+        rows(&collect(&replica, None).unwrap()),
+        rows(&collect(&live, None).unwrap())
     );
     // Syncing again without new fills sends none and stores nothing twice.
     let known_now = held(&data, "acct_1").unwrap().unwrap();
-    assert!(collect(&live, Some(&known_now)).unwrap().rows.is_empty());
+    assert!(rows(&collect(&live, Some(&known_now)).unwrap()).is_empty());
     let bytes = exported_after(&live, T0 + 350 * MINUTE, Some(&known_now));
     let again = import(&data, bytes.as_slice()).unwrap();
     assert_eq!(again.totals, account.totals);
@@ -432,7 +454,7 @@ fn an_incremental_export_equals_a_full_one_and_falls_back_when_history_changed()
         ],
     );
     let full = collect(&changed, Some(&known)).unwrap();
-    assert_eq!((full.rows.len(), full.base), (3, None));
+    assert_eq!((rows(&full).len(), full.base), (3, None));
 }
 
 fn csv(rows: &[(i64, &str, bool, f64, f64)]) -> String {
@@ -452,6 +474,59 @@ fn csv(rows: &[(i64, &str, bool, f64, f64)]) -> String {
 }
 
 #[test]
+fn a_closed_contract_needs_no_later_prices() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live");
+    write_store(&live, &FILLS);
+    let data = dir.path().join("data");
+    let (account, cache) = synced(&data, &live, |_| ());
+    write_marks(&data.join("marks"));
+    // Prices end with the last trade; 0.1 + 0.2 - 0.3 leaves a residue.
+    let day = (T0 - 200 * MINUTE).div_euclid(1440 * MINUTE);
+    let folder = data.join("marks/BTCUSDC");
+    let path = folder.join(format!("{day}.f64"));
+    let last = (T0 - 200 * MINUTE).rem_euclid(1440 * MINUTE) / MINUTE;
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[(last as usize + 1) * 8..].fill(0xff);
+    fs::write(&path, bytes).unwrap();
+    let trades = csv(&[
+        (-300, "BTCUSDC", true, 100.0, 0.1),
+        (-290, "BTCUSDC", true, 100.0, 0.2),
+        (-200, "BTCUSDC", false, 103.0, 0.3),
+        (-100, "ETHUSDC", true, 9.5, 4.0),
+    ]);
+    let start = T0 - 400 * MINUTE;
+    history::import(&data, "acct_1", start, vec![trades.as_bytes()], |_, _| {
+        Ok(None)
+    })
+    .unwrap();
+    let (old, old_cache) = load(&history::dir(&data, "acct_1").unwrap()).unwrap();
+    let marks = Marks::new(data.join("marks"));
+    let line = |end| {
+        let old = Some((&old, &old_cache));
+        joined((&account, &cache), old, &marks, None, end)
+    };
+    let value = serde_json::to_value(line(T0).unwrap()).unwrap();
+    let rows = value["symbols"].as_array().unwrap();
+    let btc = rows.iter().find(|r| r["name"] == "BTCUSDC").unwrap();
+    let pnl = btc["summary"]["nav_change_before_fee_quote"]
+        .as_f64()
+        .unwrap();
+    assert!((pnl - 0.9).abs() < 1e-9);
+    // A suspended market keeps its last close, but not for longer than two days.
+    let view = |marks: &Marks| {
+        let old = Some((&old, &old_cache));
+        joined((&account, &cache), old, marks, None, T0)
+    };
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[(last as usize - 50) * 8..].fill(0xff);
+    fs::write(&path, bytes).unwrap();
+    assert!(view(&Marks::new(data.join("marks"))).is_ok());
+    fs::remove_dir_all(&folder).unwrap();
+    assert!(view(&Marks::new(data.join("marks"))).is_err());
+}
+
+#[test]
 fn exported_history_joins_at_the_snapshot_without_changing_the_synced_part() {
     let dir = tempfile::tempdir().unwrap();
     let live = dir.path().join("live");
@@ -467,11 +542,14 @@ fn exported_history_joins_at_the_snapshot_without_changing_the_synced_part() {
     ];
     let start = T0 - 400 * MINUTE;
     let load_csv = |text: String, price: Option<f64>| {
-        history::import(&data, "acct_1", start, text.as_bytes(), |_, _| Ok(price))
+        history::import(&data, "acct_1", start, vec![text.as_bytes()], |_, _| {
+            Ok(price)
+        })
     };
     assert!(load_csv(csv(&trades), None).is_err());
-    assert!(load_csv(csv(&[(0, "ETHUSDC", true, 9.5, 3.0)]), Some(8.0)).is_err());
+    let unquoted = load_csv(csv(&trades).replace('"', ""), Some(8.0)).unwrap();
     let review = load_csv(csv(&trades), Some(8.0)).unwrap();
+    assert_eq!(format!("{unquoted:?}"), format!("{review:?}"));
     assert_eq!((review.fills, review.ignored_after_snapshot), (3, 1));
     assert_eq!(
         review.opening,
@@ -494,12 +572,32 @@ fn exported_history_joins_at_the_snapshot_without_changing_the_synced_part() {
         .unwrap();
         serde_json::to_value(line).unwrap()
     };
+    // BTC is flat after its last old trade, so later rates are not needed.
+    let closed = T0 - 200 * MINUTE;
+    assert_eq!(old.closed, BTreeMap::from([("BTCUSDC".into(), closed)]));
+    let missing = |through| {
+        write_rates(
+            &dir.path().join("funding"),
+            "BTCUSDC",
+            through,
+            &[(start, 0.0, Some(100.0))],
+        );
+        view(None, T0)["funding_missing"].clone()
+    };
+    assert_eq!(
+        missing(closed - MINUTE),
+        serde_json::json!(["BTCUSDC", "ETHUSDC"])
+    );
+    fs::remove_dir_all(dir.path().join("funding")).unwrap();
+    assert_eq!(missing(closed), serde_json::json!(["ETHUSDC"]));
+    fs::remove_dir_all(dir.path().join("funding")).unwrap();
     let nav = |v: &serde_json::Value| v["summary"]["nav_change_after_fee_quote"].as_f64().unwrap();
     let (all, before, after) = (view(None, end), view(None, T0), view(Some(T0 + 1), end));
     assert!((nav(&all) - nav(&before) - nav(&after)).abs() < 1e-9);
-    // History alone: 6 on BTC, ETH valued by minute closes, fees at the maker rate.
+    // History alone: 6 on BTC, ETH valued by minute closes, and the 0.01 charged
+    // for each of the three trades instead of any configured rate.
     let close = |ts: i64| 10.0 + (ts / MINUTE - 1).rem_euclid(1440) as f64 / 1000.0;
-    let expected = 6.0 + 4.0 * close(T0) - close(start) - 28.5 - (406.0 + 28.5) * 0.0001;
+    let expected = 6.0 + 4.0 * close(T0) - close(start) - 28.5 - 0.03;
     assert!(
         (nav(&before) - expected).abs() < 1e-9,
         "{} {expected}",
@@ -532,6 +630,21 @@ fn exported_history_joins_at_the_snapshot_without_changing_the_synced_part() {
         let sum: f64 = all[group].as_array().unwrap().iter().map(nav).sum();
         assert!((sum - nav(&all)).abs() < 1e-9, "{group}");
     }
+    // Charged fees follow the window: a trade at its start is inside it.
+    let fee = |v: &serde_json::Value| {
+        v["summary"]["estimated_trading_fee_quote"]
+            .as_f64()
+            .unwrap()
+    };
+    for (from, trades) in [(-200, 2.0), (-199, 1.0), (-99, 0.0)] {
+        let part = view(Some(T0 + from * MINUTE), T0);
+        assert!((fee(&part) - 0.01 * trades).abs() < 1e-12, "{from}");
+        let rows = part["symbols"].as_array().unwrap();
+        assert!((rows.iter().map(fee).sum::<f64>() - fee(&part)).abs() < 1e-12);
+        let points = part["points"].as_array().unwrap();
+        assert_eq!(points[0][5], 0.0);
+        assert!((points.last().unwrap()[5].as_f64().unwrap() - fee(&part)).abs() < 1e-12);
+    }
     // A window after the snapshot is untouched by the history.
     let alone = joined(
         (&account, &cache),
@@ -545,6 +658,148 @@ fn exported_history_joins_at_the_snapshot_without_changing_the_synced_part() {
         view(Some(T0 + 15 * MINUTE), end),
         serde_json::to_value(alone).unwrap()
     );
+}
+
+/// The account as published by an export with these openings.
+fn synced(
+    data: &Path,
+    live: &Path,
+    change: impl Fn(&mut Meta),
+) -> (Account, nav::NavTimelineCache) {
+    let mut meta = meta(T0 + 100 * MINUTE);
+    change(&mut meta);
+    meta.seal().unwrap();
+    let mut bytes = Vec::new();
+    write_export(&meta, &collect(live, None).unwrap(), &mut bytes).unwrap();
+    import(data, bytes.as_slice()).unwrap();
+    load(&current(data, "acct_1").unwrap().unwrap()).unwrap()
+}
+
+#[test]
+fn restated_snapshots_keep_their_fingerprint() {
+    // Many quantities, as only some decimals are read back one bit off.
+    let positions = (1..2000)
+        .map(|n| crate::snapshot::StrategySnapshotPosition {
+            strategy_name: format!("s{n}"),
+            symbol: "BTCUSDC".into(),
+            venue_code: 1,
+            quantity: 1e4 / (n as f64).sqrt(),
+            reference_price: 100.0 / 3.0,
+        })
+        .collect();
+    let snapshot = StrategyPositionSnapshot {
+        source_id: "acct_1".into(),
+        snapshot_ts_us: T0,
+        positions,
+        opening_restatement: None,
+    };
+    let mut meta = meta(T0);
+    meta.strategy_opening = Some(snapshot.clone());
+    meta.seal().unwrap();
+    let mut read: Meta = serde_json::from_str(&serde_json::to_string(&meta).unwrap()).unwrap();
+    assert_ne!(read.strategy_opening, Some(snapshot.clone()));
+    read.restore().unwrap();
+    let restored = read.strategy_opening.unwrap();
+    assert_eq!(restored, snapshot);
+    assert_eq!(
+        restored.fingerprint().unwrap(),
+        snapshot.fingerprint().unwrap()
+    );
+}
+
+#[test]
+fn history_ends_where_each_kind_of_opening_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live");
+    write_store(&live, &FILLS);
+    let end = T0 + 99 * MINUTE;
+    let start = T0 - 400 * MINUTE;
+    let run = |name: &str, change: &dyn Fn(&mut Meta), files: &[&str]| {
+        let data = dir.path().join(name);
+        let (account, cache) = synced(&data, &live, change);
+        write_marks(&data.join("marks"));
+        let marks = Marks::new(data.join("marks"));
+        let inputs = files.iter().map(|text| text.as_bytes()).collect();
+        let review = history::import(&data, "acct_1", start, inputs, |_, _| Ok(Some(8.0))).unwrap();
+        let (old, old_cache) = load(&history::dir(&data, "acct_1").unwrap()).unwrap();
+        let old = Some((&old, &old_cache));
+        let line = joined((&account, &cache), old, &marks, None, end).unwrap();
+        (account, review, serde_json::to_value(line).unwrap())
+    };
+    let names = |line: &serde_json::Value| {
+        let rows = line["strategies"].as_array().unwrap().iter();
+        rows.map(|r| r["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    // A later strategy opening replaces the account snapshot: "a" holds 3 BTC
+    // against 1 of "b", so the account holds 2 after the fill at minute 10.
+    let older = csv(&[(-300, "BTCUSDC", true, 100.0, 2.0)]);
+    let newer = csv(&[(10, "ETHUSDC", true, 100.0, 1.0)]);
+    let newer = newer.replace("\"0\",\"1\"", "\"7\",\"1\"");
+    let position = |strategy: &str, quantity| crate::snapshot::StrategySnapshotPosition {
+        strategy_name: strategy.into(),
+        symbol: "BTCUSDC".into(),
+        venue_code: 1,
+        quantity,
+        reference_price: 100.0,
+    };
+    let strategies = |meta: &mut Meta| {
+        meta.strategy_opening = Some(StrategyPositionSnapshot {
+            source_id: "acct_1".into(),
+            snapshot_ts_us: T0 + 15 * MINUTE,
+            positions: vec![position("a", 3.0), position("b", -1.0)],
+            opening_restatement: None,
+        });
+    };
+    let (account, review, line) = run("strategies", &strategies, &[&older, &newer]);
+    assert_eq!(account.cut().unwrap().unwrap().0, T0 + 15 * MINUTE);
+    assert_eq!((review.fills, review.cut_us), (2, T0 + 15 * MINUTE));
+    // 2 BTC were bought in the file; the ETH bought must have closed a short.
+    assert_eq!(
+        review.opening,
+        BTreeMap::from([("ETHUSDC".to_string(), -1.0)])
+    );
+    assert!(names(&line).iter().any(|name| name == "a"));
+    // Online values it from the strategy opening alone; the join only adds.
+    let last = line["points"].as_array().unwrap().last().unwrap()[2].as_f64();
+    let total = line["summary"]["nav_change_after_fee_quote"].as_f64();
+    assert!((last.unwrap() - total.unwrap()).abs() < 1e-9);
+
+    // Trades in the cut's own second: the one synced after it is not repeated.
+    let on = |meta: &mut Meta| meta.snapshot_ts_us = Some(T0 + 20 * MINUTE);
+    let just_before = |meta: &mut Meta| meta.snapshot_ts_us = Some(T0 + 20 * MINUTE - 1);
+    let old = (-300, "BTCUSDC", true, 100.0, 2.0);
+    let trades = csv(&[old, (20, "BTCUSDC", false, 104.0, 3.0)]);
+    let (_, review, _) = run("on", &on, &[&trades]);
+    assert_eq!((review.fills, review.kept_in_shared_second), (2, 1));
+    let time = |us| {
+        let time = chrono::DateTime::from_timestamp_micros(us).unwrap();
+        time.format("%H:%M:%S").to_string()
+    };
+    let at = T0 + 20 * MINUTE;
+    let trades = trades.replace(&time(at), &time(at - 1_000_000));
+    let (_, review, _) = run("just_before", &just_before, &[&trades]);
+    assert_eq!((review.fills, review.ignored_after_snapshot), (1, 1));
+
+    // Without any snapshot the synced part starts flat, a second before its
+    // first fill; that fill in the export is not counted twice.
+    let bare = |meta: &mut Meta| {
+        meta.snapshot_ts_us = None;
+        meta.opening.clear();
+    };
+    let trades = csv(&[
+        (-300, "BTCUSDC", true, 100.0, 2.0),
+        (-200, "BTCUSDC", false, 101.0, 2.0),
+        (10, "BTCUSDC", true, 100.0, 2.0),
+    ]);
+    let (account, review, line) = run("bare", &bare, &[&trades]);
+    let cut = account.cut().unwrap().unwrap();
+    let second = 1_000_000;
+    assert_eq!(cut.0, ((T0 + 10 * MINUTE) / second - 1) * second);
+    assert!(cut.1.is_empty() && review.opening.is_empty());
+    assert_eq!((review.fills, review.ignored_after_snapshot), (2, 1));
+    assert_eq!(line["summary"]["fill_count"], 2 + 4);
 }
 
 #[test]
@@ -615,7 +870,7 @@ async fn login_guards_every_api_and_the_configured_hour_is_the_zero_point() {
     let text = fs::read_to_string(data.join("settings.json")).unwrap();
     assert!(!text.contains("secret"));
 
-    let app = serve::test_router(&data).unwrap();
+    let app = serve::test_router(&data, None).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -716,4 +971,134 @@ async fn login_guards_every_api_and_the_configured_hour_is_the_zero_point() {
     assert_eq!(web.call("DELETE", "/api/users/bob", json!({})).await.0, 204);
     assert_eq!(web.call("POST", "/api/logout", json!({})).await.0, 204);
     assert_eq!(web.call("GET", "/api/session", json!({})).await.0, 401);
+}
+
+/// Needs a database made by `deploy/offline_nav/pg.sh init`:
+/// `OFFLINE_LABELS_SOCKET=.../pg/run cargo test --lib labels_ -- --ignored`
+#[tokio::test]
+#[ignore = "needs a disposable PostgreSQL"]
+async fn labels_are_kept_per_account_and_checked() {
+    use serde_json::{Value, json};
+    let socket = std::env::var("OFFLINE_LABELS_SOCKET").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live");
+    write_store(&live, &FILLS);
+    let data = dir.path().join("data");
+    import(&data, exported(&live, T0 + 100 * MINUTE).as_slice()).unwrap();
+    settings::update(&data, |s| s.set_password("alice", "secret")).unwrap();
+    let app = serve::test_router(&data, Some(labels::connect(Path::new(&socket)))).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut web = Browser {
+        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        base: format!("http://{}", listener.local_addr().unwrap()),
+        cookie: String::new(),
+    };
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let all = "/api/labels?sourceId=acct_1";
+    assert_eq!(web.call("GET", all, json!({})).await.0, 401);
+    let user = json!({"username": "alice", "password": "secret"});
+    assert_eq!(web.call("POST", "/api/login", user).await.0, 200);
+    let draft = |source: &str, ts: i64, kind: &str, text: &str| json!({"source_id": source, "ts_ms": ts, "kind": kind, "text": text});
+    let ts = T0 / 1000;
+    for (bad, status) in [
+        (draft("nobody", ts, "fee", "x"), 404),
+        (draft("acct_1", ts, "fee", "  "), 400),
+        (draft("acct_1", ts, "else", "x"), 400),
+        (draft("acct_1", T0, "fee", "x"), 400),
+        (draft("acct_1", ts, "fee", &"长".repeat(201)), 400),
+    ] {
+        assert_eq!(web.call("POST", "/api/labels", bad).await.0, status);
+    }
+    let add = draft("acct_1", ts, "strategy", " 切换到 '策略' B ");
+    let added: Value = serde_json::from_str(&web.call("POST", "/api/labels", add).await.1).unwrap();
+    let id = added["id"].as_i64().unwrap();
+    let path = format!("/api/labels/{id}");
+    let change = draft("acct_1", ts + 1, "fee", "费率 1.2 → 1.0");
+    assert_eq!(web.call("PUT", &path, change.clone()).await.0, 204);
+    let rows: Value = serde_json::from_str(&web.call("GET", all, json!({})).await.1).unwrap();
+    let row = rows.as_array().unwrap().iter().find(|r| r["id"] == id);
+    let mut expected = change.clone();
+    expected["id"] = json!(id);
+    expected["created_by"] = json!("alice");
+    assert_eq!(row, Some(&expected));
+    assert_eq!(web.call("DELETE", &path, json!({})).await.0, 204);
+    assert_eq!(web.call("DELETE", &path, json!({})).await.0, 404);
+    assert_eq!(web.call("PUT", &path, change).await.0, 404);
+}
+
+#[test]
+fn a_fee_schedule_charges_each_fill_at_the_rate_of_its_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live");
+    write_store(&live, &FILLS);
+    let data = dir.path().join("data");
+    let (mut account, cache) = synced(&data, &live, |_| ());
+    write_marks(&data.join("marks"));
+    let marks = Marks::new(data.join("marks"));
+    let end = T0 + 99 * MINUTE;
+    let view = |account: &Account, from: i64| {
+        let line = timeline(
+            &cache,
+            &marks,
+            account,
+            Some(T0 + from * MINUTE),
+            end,
+            false,
+        );
+        serde_json::to_value(line.unwrap()).unwrap()
+    };
+    let before = view(&account, 1);
+    assert!(
+        fees::scheduled(&data, &account.meta, &cache)
+            .unwrap()
+            .is_none()
+    );
+    fs::create_dir_all(data.join("fee_rates")).unwrap();
+    let path = data.join("fee_rates/acct_1.json");
+    let write = |text: String| fs::write(&path, text).unwrap();
+    write(format!(
+        r#"[{{"from_ms":{},"maker":-0.00003,"taker":0.0003,"maker_by_symbol":{{"ETHUSDC":0.0}}}},{{"from_ms":{},"maker":0.0001,"taker":0.0005}}]"#,
+        (T0 - MINUTE) / 1000,
+        (T0 + 30 * MINUTE) / 1000,
+    ));
+    account.fees = fees::scheduled(&data, &account.meta, &cache)
+        .unwrap()
+        .map(std::sync::Arc::new);
+    let all = view(&account, 1);
+    let num = |v: &serde_json::Value, key: &str| v["summary"][key].as_f64().unwrap();
+    let fee = |v: &serde_json::Value| num(v, "estimated_trading_fee_quote");
+    // Minutes 10 maker, 20 taker, 30 ETH taker at the new rate, 90 taker.
+    let expected = 200.0 * -0.00003 + 312.0 * 0.0003 + (44.0 + 99.0) * 0.0005;
+    assert!(
+        (fee(&all) - expected).abs() < 1e-12,
+        "{} {expected}",
+        fee(&all)
+    );
+    for group in ["symbols", "strategies"] {
+        let rows = all[group].as_array().unwrap();
+        assert!(
+            (rows.iter().map(fee).sum::<f64>() - expected).abs() < 1e-12,
+            "{group}"
+        );
+        for row in rows.iter().chain([&all]) {
+            let last = row["points"].as_array().unwrap().last().unwrap();
+            assert!((last[5].as_f64().unwrap() - fee(row)).abs() < 1e-12);
+            assert_eq!(row["points"][0][5], 0.0);
+            let after = num(row, "nav_change_before_fee_quote") - fee(row);
+            assert!((num(row, "nav_change_after_fee_quote") - after).abs() < 1e-12);
+        }
+    }
+    for key in [
+        "nav_change_before_fee_quote",
+        "volume_quote",
+        "floating_pnl_quote",
+    ] {
+        assert_eq!(num(&all, key), num(&before, key));
+    }
+    // Only the last fill is inside this window.
+    assert!((fee(&view(&account, 60)) - 99.0 * 0.0005).abs() < 1e-12);
+    for bad in [r#"[]"#, r#"[{"from_ms":1,"maker":1.2,"taker":3.2}]"#] {
+        write(bad.into());
+        assert!(fees::scheduled(&data, &account.meta, &cache).is_err());
+    }
 }

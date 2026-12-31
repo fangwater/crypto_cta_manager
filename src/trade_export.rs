@@ -413,6 +413,19 @@ struct Link {
     is_expired: serde_json::Value,
 }
 
+/// Fields of an unknown response without its text: the link in it is signed.
+fn shape(body: &str) -> String {
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(body) else {
+        return format!("{} bytes that are not an object", body.len());
+    };
+    let fields = fields.iter().map(|(name, value)| match value {
+        serde_json::Value::String(text) if name == "status" => format!("{name}={text:.40}"),
+        serde_json::Value::String(text) => format!("{name}: text of {}", text.len()),
+        other => format!("{name}={other:.40}"),
+    });
+    fields.collect::<Vec<_>>().join(", ")
+}
+
 /// Look up one submitted job once and save its file when ready.
 pub async fn fetch(
     client: &Client,
@@ -438,7 +451,7 @@ async fn fetch_with(
     let (status, body) = read_limited(response).await?;
     ensure!(status == 200, "Binance link: {}", api_error(status, &body));
     let link: Link = serde_json::from_str(&body)
-        .map_err(|_| anyhow::anyhow!("Binance link response has an unexpected format"))?;
+        .map_err(|_| anyhow::anyhow!("unexpected Binance link response: {}", shape(&body)))?;
     ensure!(
         link.download_id == id,
         "Binance returned another download id"

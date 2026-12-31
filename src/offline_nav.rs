@@ -6,11 +6,11 @@
 use crate::config::{AppConfig, QuoteFeeRates};
 use crate::model::{UNIFORM_ORDERS_CF, decode_uniform_order};
 use crate::nav::allocation::AllocationSnapshot;
-use crate::snapshot::{PositionSnapshot, SnapshotPosition};
+use crate::snapshot::{PositionSnapshot, SnapshotPosition, StrategyPositionSnapshot};
 use crate::{nav, postgres, rocks_source};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use rocksdb::{DB, Options, WriteBatch};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,8 +19,10 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
+mod fees;
 mod funding;
 pub mod history;
+pub mod labels;
 pub mod serve;
 mod session;
 pub mod settings;
@@ -54,7 +56,55 @@ pub struct Meta {
     pub quote_fee_rates: BTreeMap<String, QuoteFeeRates>,
     pub snapshot_ts_us: Option<i64>,
     pub opening: Vec<Opening>,
+    /// Per-strategy opening positions; online starts here when it has them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy_opening: Option<StrategyPositionSnapshot>,
     pub allocations: Vec<AllocationSnapshot>,
+    /// The three fields above in a lossless encoding. Reading JSON numbers can be
+    /// off by one bit here, and restated snapshots are bound to exact fingerprints.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub exact: String,
+}
+
+impl Meta {
+    fn seal(&mut self) -> Result<()> {
+        let fields = (&self.opening, &self.strategy_opening, &self.allocations);
+        self.exact = B64.encode(rmp_serde::to_vec_named(&fields)?);
+        Ok(())
+    }
+
+    fn restore(&mut self) -> Result<()> {
+        if !self.exact.is_empty() {
+            (self.opening, self.strategy_opening, self.allocations) =
+                rmp_serde::from_slice(&B64.decode(&self.exact)?)?;
+        }
+        Ok(())
+    }
+
+    fn strategy_opening(&self) -> Option<&StrategyPositionSnapshot> {
+        self.strategy_opening
+            .as_ref()
+            .filter(|s| self.snapshot_ts_us.is_none_or(|ts| s.snapshot_ts_us >= ts))
+    }
+
+    /// The opening the synced calculation starts from, chosen as online does.
+    pub fn anchor(&self) -> Result<Option<(i64, Vec<Opening>)>> {
+        if let Some(strategy) = self.strategy_opening() {
+            let account = strategy.account_snapshot()?;
+            let positions = account.positions.into_iter().map(opening).collect();
+            return Ok(Some((account.snapshot_ts_us, positions)));
+        }
+        Ok(self.snapshot_ts_us.map(|ts| (ts, self.opening.clone())))
+    }
+}
+
+fn opening(p: SnapshotPosition) -> Opening {
+    Opening {
+        symbol: p.symbol,
+        venue_code: p.venue_code,
+        quantity: p.quantity,
+        reference_price: p.reference_price,
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -95,6 +145,26 @@ enum Line {
 pub struct Account {
     pub meta: Meta,
     pub totals: Totals,
+    /// Exported history only: last trade of the symbols that are flat at its end,
+    /// which need no prices or funding rates afterwards.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub closed: BTreeMap<String, i64>,
+    /// Exported history only: what Binance charged, from its own file.
+    #[serde(skip)]
+    pub fees: Option<std::sync::Arc<fees::Fees>>,
+}
+
+impl Account {
+    /// Where exported history ends and synced fills begin, with the positions
+    /// held there. Without a snapshot the synced part starts flat at its first
+    /// fill; the cut is the second before it, as exports have whole seconds.
+    pub fn cut(&self) -> Result<Option<(i64, Vec<Opening>)>> {
+        const SECOND_US: i64 = 1_000_000;
+        Ok(self.meta.anchor()?.or_else(|| {
+            let first = self.totals.first_fill_us?;
+            Some(((first.div_euclid(SECOND_US) - 1) * SECOND_US, Vec::new()))
+        }))
+    }
 }
 
 fn hash_row(hash: &mut Sha256, key: &[u8], value: &[u8]) {
@@ -125,11 +195,23 @@ fn observe(totals: &mut Totals, key: &[u8], value: &[u8]) -> Result<bool> {
     Ok(true)
 }
 
-type Row = (Vec<u8>, Vec<u8>);
+/// Fill lines as one gzip member. A large account has millions of fills and the
+/// trading host has little spare memory, so they are never held uncompressed.
+struct Spool(GzEncoder<Vec<u8>>);
+
+impl Spool {
+    fn new() -> Self {
+        Self(GzEncoder::new(Vec::new(), Compression::fast()))
+    }
+
+    fn add(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        write_line(&mut self.0, &Line::Fill(B64.encode(key), B64.encode(value)))
+    }
+}
 
 struct Collected {
-    rows: Vec<Row>,
-    /// Set when the receiver's fills are an unchanged prefix, omitted from `rows`.
+    fills: Vec<u8>,
+    /// Set when the receiver's fills are an unchanged prefix, omitted from `fills`.
     base: Option<Held>,
     totals: Totals,
     revision: u64,
@@ -137,7 +219,7 @@ struct Collected {
 
 /// Every row that enters FIFO, in key order, from one frozen source view.
 fn collect(store: &Path, held: Option<&Held>) -> Result<Collected> {
-    let mut rows = Vec::new();
+    let mut spool = Spool::new();
     let mut base = None;
     let mut totals = Totals::default();
     let mut hash = Sha256::new();
@@ -148,12 +230,12 @@ fn collect(store: &Path, held: Option<&Held>) -> Result<Collected> {
         |_, key, value| {
             if observe(&mut totals, key, value)? {
                 hash_row(&mut hash, key, value);
-                rows.push((key.to_vec(), value.to_vec()));
+                spool.add(key, value)?;
                 if let Some(held) = held.filter(|held| held.fills == totals.fills)
                     && hex::encode(hash.clone().finalize()) == held.sha256
                 {
                     base = Some(held.clone());
-                    rows.clear();
+                    spool = Spool::new();
                 }
             }
             Ok(false)
@@ -162,7 +244,7 @@ fn collect(store: &Path, held: Option<&Held>) -> Result<Collected> {
     .context("uniform history changed during export")?;
     totals.sha256 = hex::encode(hash.finalize());
     Ok(Collected {
-        rows,
+        fills: spool.0.finish()?,
         base,
         totals,
         revision: scan.revision,
@@ -189,12 +271,8 @@ pub async fn export(
         source.venue == "binance-futures" && !source.is_paper(),
         "offline NAV currently supports Binance USD-M accounts only"
     );
-    ensure!(
-        postgres::load_latest_strategy_position_snapshot(&pool, source_id)
-            .await?
-            .is_none(),
-        "accounts with a strategy opening snapshot are not supported yet"
-    );
+    let strategy_opening =
+        postgres::load_latest_strategy_position_snapshot(&pool, source_id).await?;
     let snapshot = postgres::load_latest_position_snapshot(&pool, source_id).await?;
     let allocations = nav::allocation::load(&pool)
         .await?
@@ -220,15 +298,13 @@ pub async fn export(
         opening: snapshot
             .into_iter()
             .flat_map(|s| s.positions)
-            .map(|p| Opening {
-                symbol: p.symbol,
-                venue_code: p.venue_code,
-                quantity: p.quantity,
-                reference_price: p.reference_price,
-            })
+            .map(opening)
             .collect(),
+        strategy_opening,
         allocations,
+        exact: String::new(),
     };
+    meta.seal()?;
     let mut collected = {
         // Dropping the session removes the secondary's scratch directory.
         let protected: Vec<_> = config
@@ -241,35 +317,40 @@ pub async fn export(
         collect(&source.rocksdb_path, held)?
     };
     meta.uniform_revision = collected.revision;
-    for p in &meta.opening {
-        let ts = meta.snapshot_ts_us.unwrap_or_default();
-        let first = collected
-            .totals
-            .symbols
-            .entry(p.symbol.clone())
-            .or_insert(ts);
+    let account = meta.opening.iter().map(|p| &p.symbol);
+    let account = account.zip(std::iter::repeat(meta.snapshot_ts_us.unwrap_or_default()));
+    // Offsetting strategies hold positions the account does not.
+    let strategies = meta
+        .strategy_opening()
+        .into_iter()
+        .flat_map(|s| s.positions.iter().map(|p| (&p.symbol, s.snapshot_ts_us)));
+    for (symbol, ts) in account.chain(strategies) {
+        let first = collected.totals.symbols.entry(symbol.clone()).or_insert(ts);
         *first = (*first).min(ts);
     }
     write_export(&meta, &collected, output)?;
     Ok(collected.totals)
 }
 
-fn write_export(meta: &Meta, collected: &Collected, output: impl Write) -> Result<()> {
-    let mut output = GzEncoder::new(output, Compression::fast());
-    let mut line = |line: &Line| -> Result<()> {
-        serde_json::to_writer(&mut output, line)?;
-        output.write_all(b"\n")?;
-        Ok(())
-    };
-    line(&Line::Meta(Box::new(meta.clone())))?;
+fn write_line(output: &mut impl Write, line: &Line) -> Result<()> {
+    serde_json::to_writer(&mut *output, line)?;
+    output.write_all(b"\n")?;
+    Ok(())
+}
+
+/// Three gzip members: what precedes the fills, the fills, and the totals.
+fn write_export(meta: &Meta, collected: &Collected, mut output: impl Write) -> Result<()> {
+    let mut head = GzEncoder::new(&mut output, Compression::fast());
+    write_line(&mut head, &Line::Meta(Box::new(meta.clone())))?;
     if let Some(base) = &collected.base {
-        line(&Line::Base(base.clone()))?;
+        write_line(&mut head, &Line::Base(base.clone()))?;
     }
-    for (key, value) in &collected.rows {
-        line(&Line::Fill(B64.encode(key), B64.encode(value)))?;
-    }
-    line(&Line::End(collected.totals.clone()))?;
-    output.finish()?.flush()?;
+    head.finish()?;
+    output.write_all(&collected.fills)?;
+    let mut tail = GzEncoder::new(&mut output, Compression::fast());
+    write_line(&mut tail, &Line::End(collected.totals.clone()))?;
+    tail.finish()?;
+    output.flush()?;
     Ok(())
 }
 
@@ -299,8 +380,13 @@ pub fn current(data: &Path, source_id: &str) -> Result<Option<PathBuf>> {
 }
 
 pub fn read_account(generation: &Path) -> Result<Account> {
-    serde_json::from_slice(&fs::read(generation.join("account.json"))?)
-        .with_context(|| format!("invalid account record in {}", generation.display()))
+    let mut account: Account = serde_json::from_slice(&fs::read(generation.join("account.json"))?)
+        .with_context(|| format!("invalid account record in {}", generation.display()))?;
+    account.meta.restore()?;
+    if account.meta.db_identity == history::IDENTITY {
+        account.fees = Some(std::sync::Arc::new(fees::read(generation)?));
+    }
+    Ok(account)
 }
 
 /// A fills-only store being written in key order.
@@ -399,11 +485,12 @@ pub fn held(data: &Path, source_id: &str) -> Result<Option<Held>> {
 /// A truncated or altered file never replaces the current one.
 pub fn import(data: &Path, input: impl Read) -> Result<Account> {
     ensure!(data.is_absolute(), "data directory must be absolute");
-    let mut lines = BufReader::new(GzDecoder::new(input)).lines();
+    let mut lines = BufReader::new(MultiGzDecoder::new(input)).lines();
     let first = lines.next().context("export is empty")??;
-    let Line::Meta(meta) = serde_json::from_str(&first)? else {
+    let Line::Meta(mut meta) = serde_json::from_str(&first)? else {
         bail!("export has no header")
     };
+    meta.restore()?;
     ensure!(meta.format == FORMAT, "unknown export format");
     let root = accounts_dir(data).join(safe_id(&meta.source_id)?);
     fs::create_dir_all(&root)?;
@@ -450,6 +537,8 @@ pub fn import(data: &Path, input: impl Read) -> Result<Account> {
     let account = Account {
         meta: *meta,
         totals: end,
+        closed: BTreeMap::new(),
+        fees: None,
     };
     if let Some(current) = current(data, &account.meta.source_id)? {
         let old = read_account(&current)?;
@@ -537,10 +626,15 @@ pub fn load(generation: &Path) -> Result<(Account, nav::NavTimelineCache)> {
         snapshot.validate()?;
         snapshots.insert(meta.source_id.clone(), snapshot);
     }
+    let strategies = meta
+        .strategy_opening
+        .iter()
+        .map(|s| (meta.source_id.clone(), s.clone()))
+        .collect::<nav::SourceStrategyPositionSnapshots>();
     let cache = nav::NavTimelineCache::build(
         config,
         std::sync::Arc::new(snapshots),
-        Default::default(),
+        std::sync::Arc::new(strategies),
         std::sync::Arc::new(histories),
     )?;
     Ok((account, cache))

@@ -5,7 +5,9 @@ use super::*;
 use crate::nav::NavTotals;
 use std::collections::BTreeSet;
 
-const HEADER: &str = "\u{feff}\"Uid\",\"Time(UTC)\",\"Symbol\",\"Side\",\"Position Side\",\"Price\",\"Quantity\",\"Amount\",\"Fee\",\"Realized Profit\",\"Buyer\",\"Maker\",\"Trade Id\",\"Order Id\"";
+/// Marks an account record as made from an official export.
+pub const IDENTITY: &str = "binance-trade-export";
+const HEADER: &str = "\u{feff}Uid,Time(UTC),Symbol,Side,Position Side,Price,Quantity,Amount,Fee,Realized Profit,Buyer,Maker,Trade Id,Order Id";
 const SECOND_US: i64 = 1_000_000;
 
 struct Trade {
@@ -16,6 +18,8 @@ struct Trade {
     maker: bool,
     price: f64,
     quantity: f64,
+    fee: f64,
+    fee_asset: String,
 }
 
 /// What the import found, for review before trusting the extended curve.
@@ -23,11 +27,13 @@ struct Trade {
 pub struct Review {
     pub fills: u64,
     pub ignored_after_snapshot: u64,
+    /// Trades in the very second of the cut that the synced account lacks.
+    pub kept_in_shared_second: u64,
     pub start_us: i64,
     pub cut_us: i64,
     /// Position held at `start_us`: snapshot quantity minus the exported fills.
     pub opening: BTreeMap<String, f64>,
-    /// Fees Binance charged, by fee asset; the page shows the configured rates.
+    /// Fees Binance charged, by fee asset.
     pub charged_fees: BTreeMap<String, f64>,
 }
 
@@ -35,12 +41,16 @@ pub fn dir(data: &Path, source_id: &str) -> Result<PathBuf> {
     Ok(data.join("history").join(safe_id(source_id)?))
 }
 
-fn parse(line: &str) -> Result<(String, Trade, f64, String)> {
+fn parse(line: &str) -> Result<(String, Trade)> {
+    // No value holds a comma or a quote, and some exports leave the quotes out.
     let fields: Vec<_> = line
-        .strip_prefix('"')
-        .and_then(|line| line.strip_suffix('"'))
-        .context("unquoted row")?
-        .split("\",\"")
+        .split(',')
+        .map(|field| {
+            field
+                .strip_prefix('"')
+                .and_then(|field| field.strip_suffix('"'))
+                .unwrap_or(field)
+        })
         .collect();
     let [
         uid,
@@ -66,6 +76,7 @@ fn parse(line: &str) -> Result<(String, Trade, f64, String)> {
         "false" => Ok(false),
         _ => bail!("unexpected flag {text:?}"),
     };
+    let (fee, fee_asset) = fee.split_once(' ').context("fee has no asset")?;
     let trade = Trade {
         second_us: chrono::NaiveDateTime::parse_from_str(time, "%Y-%m-%d %H:%M:%S")?
             .and_utc()
@@ -76,6 +87,8 @@ fn parse(line: &str) -> Result<(String, Trade, f64, String)> {
         maker: flag(maker)?,
         price: price.parse()?,
         quantity: quantity.parse()?,
+        fee: fee.parse()?,
+        fee_asset: fee_asset.into(),
     };
     ensure!(position == "BOTH", "hedge-mode trades are not supported");
     ensure!(
@@ -84,9 +97,10 @@ fn parse(line: &str) -> Result<(String, Trade, f64, String)> {
     );
     ensure!(
         !symbol.is_empty()
+            // Some contracts have Chinese names, never separators or dots.
             && symbol
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()),
+                .chars()
+                .all(|c| c.is_alphanumeric() && !c.is_ascii_lowercase()),
         "unexpected symbol"
     );
     ensure!(
@@ -101,8 +115,12 @@ fn parse(line: &str) -> Result<(String, Trade, f64, String)> {
         (trade.price * trade.quantity - amount).abs() <= 1e-6 * amount.max(1.0),
         "amount is not price times quantity"
     );
-    let (fee, asset) = fee.split_once(' ').context("fee has no asset")?;
-    Ok((uid.into(), trade, fee.parse()?, asset.into()))
+    // Otherwise the fee would need a price before it could be added up.
+    ensure!(
+        trade.fee.is_finite() && ["USDT", "USDC", "BUSD"].contains(&fee_asset),
+        "fee is not in a quote currency"
+    );
+    Ok((uid.into(), trade))
 }
 
 /// Uniform row with an empty strategy: the exchange does not know the strategy.
@@ -125,72 +143,118 @@ fn payload(trade: &Trade, ts: i64) -> Vec<u8> {
     row
 }
 
-/// Replace the account's history with `[start_us, opening snapshot)` of a CSV.
+/// Synced fills just after the cut: symbol, buy, price and quantity.
+fn fills_after(generation: &Path, cut_us: i64) -> Result<Vec<(String, bool, f64, f64)>> {
+    let families = ["default", UNIFORM_ORDERS_CF];
+    let store = generation.join("persist_manager");
+    let db = DB::open_cf_for_read_only(&Options::default(), store, families, false)?;
+    let cf = db.cf_handle(UNIFORM_ORDERS_CF).context("no fills")?;
+    let mut fills = Vec::new();
+    for row in db.iterator_cf(cf, rocksdb::IteratorMode::Start) {
+        let (key, value) = row?;
+        let event = decode_uniform_order(&key, &value)?;
+        if event.update_ts_us > cut_us && event.update_ts_us <= cut_us + 2 * SECOND_US {
+            let buy = event.side_code == 1;
+            fills.push((event.symbol, buy, event.price, event.amount_update));
+        }
+    }
+    Ok(fills)
+}
+
+/// Replace the account's history with `[start_us, cut)` of consecutive CSVs.
 /// `opening_price` supplies the price at `start_us` for positions already held.
 pub fn import(
     data: &Path,
     source_id: &str,
     start_us: i64,
-    input: impl Read,
+    inputs: Vec<impl Read>,
     opening_price: impl Fn(&str, i64) -> Result<Option<f64>>,
 ) -> Result<Review> {
     let generation = current(data, source_id)?.context("sync the account first")?;
-    let mut meta = read_account(&generation)?.meta;
-    let cut_us = meta
-        .snapshot_ts_us
-        .context("account has no opening snapshot")?;
+    let account = read_account(&generation)?;
+    let (cut_us, held_at_cut) = account.cut()?.context("account has no fills yet")?;
+    let mut meta = account.meta;
     ensure!(start_us < cut_us, "history must start before the snapshot");
-    let mut lines = BufReader::new(input).lines();
-    ensure!(
-        lines.next().context("file is empty")??.trim_end() == HEADER,
-        "unexpected CSV header"
-    );
+    let cut_second = cut_us.div_euclid(SECOND_US) * SECOND_US;
+    let mut shared = Vec::new();
     let (mut uids, mut ids, mut trades) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
     let mut review = Review {
         fills: 0,
         ignored_after_snapshot: 0,
+        kept_in_shared_second: 0,
         start_us,
         cut_us,
         opening: BTreeMap::new(),
         charged_fees: BTreeMap::new(),
     };
-    for (index, line) in lines.enumerate() {
-        let (uid, trade, fee, asset) =
-            parse(line?.trim_end()).with_context(|| format!("CSV row {}", index + 2))?;
-        uids.insert(uid);
-        ensure!(uids.len() == 1, "file holds more than one account");
+    for input in inputs {
+        let mut lines = BufReader::new(input).lines();
         ensure!(
-            ids.insert((trade.symbol.clone(), trade.id)),
-            "duplicate trade id in row {}",
-            index + 2
+            lines
+                .next()
+                .context("file is empty")??
+                .trim_end()
+                .replace('"', "")
+                == HEADER,
+            "unexpected CSV header"
         );
-        ensure!(trade.second_us >= start_us, "trade precedes the start");
-        // Times have one-second precision, so this second could be either side.
-        ensure!(
-            trade.second_us != cut_us.div_euclid(SECOND_US) * SECOND_US,
-            "a trade shares the snapshot's second"
-        );
-        if trade.second_us > cut_us {
-            review.ignored_after_snapshot += 1;
-            continue;
+        for (index, line) in lines.enumerate() {
+            let (uid, trade) =
+                parse(line?.trim_end()).with_context(|| format!("CSV row {}", index + 2))?;
+            uids.insert(uid);
+            ensure!(uids.len() == 1, "file holds more than one account");
+            ensure!(
+                ids.insert((trade.symbol.clone(), trade.id)),
+                "duplicate trade id in row {}",
+                index + 2
+            );
+            ensure!(trade.second_us >= start_us, "trade precedes the start");
+            if trade.second_us == cut_second {
+                shared.push(trade);
+            } else if trade.second_us > cut_us {
+                review.ignored_after_snapshot += 1;
+            } else {
+                trades.push(trade);
+            }
         }
-        *review.charged_fees.entry(asset).or_default() += fee;
-        trades.push(trade);
+    }
+    // Times have one-second precision, so this second could be either side: what
+    // the synced account has after the cut is there already, the rest is older.
+    if !shared.is_empty() {
+        let mut synced = fills_after(&generation, cut_us)?;
+        for trade in shared {
+            let same = synced.iter().position(|(symbol, buy, price, quantity)| {
+                *symbol == trade.symbol
+                    && *buy == trade.buy
+                    && (price - trade.price).abs() <= 1e-9 * trade.price
+                    && (quantity - trade.quantity).abs() <= 1e-9 * trade.quantity
+            });
+            if let Some(index) = same {
+                synced.swap_remove(index);
+                review.ignored_after_snapshot += 1;
+            } else {
+                review.kept_in_shared_second += 1;
+                trades.push(trade);
+            }
+        }
     }
     ensure!(!trades.is_empty(), "no trades before the snapshot");
     trades.sort_by(|a, b| (a.second_us, &a.symbol, a.id).cmp(&(b.second_us, &b.symbol, b.id)));
 
+    let mut closed: BTreeMap<String, i64> = trades.iter().map(|t| (t.symbol.clone(), 0)).collect();
     let mut held: BTreeMap<String, f64> = BTreeMap::new();
     let mut traded: BTreeMap<String, f64> = BTreeMap::new();
-    for p in &meta.opening {
+    for p in &held_at_cut {
         ensure!(p.venue_code == 1, "only USD-M positions are supported");
         *held.entry(p.symbol.clone()).or_default() += p.quantity;
+        closed.remove(&p.symbol);
     }
     for t in &trades {
         *held.entry(t.symbol.clone()).or_default() -= if t.buy { t.quantity } else { -t.quantity };
         *traded.entry(t.symbol.clone()).or_default() += t.quantity;
     }
     meta.opening.clear();
+    let mut unpriced = Vec::new();
     for (symbol, quantity) in held {
         // Summing decimal lots leaves float dust, far below any real position.
         let quantity = (quantity * 1e8).round() / 1e8;
@@ -199,8 +263,10 @@ pub fn import(
         {
             continue;
         }
-        let price = opening_price(&symbol, start_us)?
-            .with_context(|| format!("{symbol} was held at the start but has no price"))?;
+        let Some(price) = opening_price(&symbol, start_us)? else {
+            unpriced.push(symbol);
+            continue;
+        };
         review.opening.insert(symbol.clone(), quantity);
         meta.opening.push(Opening {
             symbol,
@@ -209,10 +275,17 @@ pub fn import(
             reference_price: Some(price),
         });
     }
-    meta.db_identity = "binance-trade-export".into();
+    ensure!(
+        unpriced.is_empty(),
+        "held at the start but without a price: {}",
+        unpriced.join(" ")
+    );
+    meta.db_identity = IDENTITY.into();
     meta.uniform_revision = 0;
     meta.snapshot_ts_us = Some(start_us);
+    meta.strategy_opening = None;
     meta.allocations.clear();
+    meta.seal()?;
 
     let root = data.join("history");
     fs::create_dir_all(&root)?;
@@ -221,6 +294,7 @@ pub fn import(
         .tempdir_in(&root)?;
     let mut writer = Replica::create(staging.path(), 0)?;
     let (mut second, mut offset) = (0, 0);
+    let mut charged = BTreeMap::<String, Vec<(i64, f64)>>::new();
     for trade in &trades {
         offset = if trade.second_us == second {
             offset + 1
@@ -231,13 +305,29 @@ pub fn import(
         second = trade.second_us;
         let ts = second + offset;
         writer.add(format!("{ts:020}").as_bytes(), &payload(trade, ts))?;
+        let asset = trade.fee_asset.clone();
+        *review.charged_fees.entry(asset).or_default() += trade.fee;
+        let own = charged.entry(trade.symbol.clone()).or_default();
+        own.push((ts, trade.fee));
+        if let Some(last) = closed.get_mut(&trade.symbol) {
+            *last = (*last).max(ts);
+        }
     }
+    fees::write(staging.path(), &charged)?;
     let mut totals = writer.finish()?;
     for p in &meta.opening {
         totals.symbols.insert(p.symbol.clone(), start_us);
     }
     review.fills = totals.fills;
-    write_account(staging.path(), &Account { meta, totals })?;
+    write_account(
+        staging.path(),
+        &Account {
+            meta,
+            totals,
+            closed,
+            fees: None,
+        },
+    )?;
     // Verify that the page can load it before replacing the previous history.
     load(staging.path())?;
     let target = dir(data, source_id)?;

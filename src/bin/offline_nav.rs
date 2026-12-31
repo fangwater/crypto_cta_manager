@@ -48,7 +48,9 @@ enum Command {
         /// `SYMBOL=PRICE` at the start, for positions already held then.
         #[arg(long)]
         opening_price: Vec<String>,
-        file: PathBuf,
+        /// Export files covering consecutive ranges.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
     },
     /// Verify an export file and publish it as the account's current data.
     Import {
@@ -92,6 +94,9 @@ enum Command {
         web: PathBuf,
         #[arg(long, default_value = "127.0.0.1:18301")]
         bind: SocketAddr,
+        /// Socket directory of the PostgreSQL that keeps the page's labels.
+        #[arg(long)]
+        labels: Option<PathBuf>,
     },
 }
 
@@ -147,7 +152,7 @@ async fn main() -> Result<()> {
             source,
             start,
             opening_price,
-            file,
+            files,
         } => {
             let prices = opening_price
                 .iter()
@@ -160,10 +165,13 @@ async fn main() -> Result<()> {
                 .and_time(chrono::NaiveTime::MIN)
                 .and_utc()
                 .timestamp_micros();
-            let review =
-                history::import(&data, &source, start_us, File::open(file)?, |symbol, _| {
-                    Ok(prices.get(symbol).copied())
-                })?;
+            let inputs = files
+                .iter()
+                .map(File::open)
+                .collect::<Result<Vec<_>, _>>()?;
+            let review = history::import(&data, &source, start_us, inputs, |symbol, _| {
+                Ok(prices.get(symbol).copied())
+            })?;
             println!("{}", serde_json::to_string(&review)?);
         }
         Command::Import { data, file } => {
@@ -201,7 +209,12 @@ async fn main() -> Result<()> {
             })?;
             println!("password saved for {user}");
         }
-        Command::Serve { data, web, bind } => offline_nav::serve::run(&data, &web, bind).await?,
+        Command::Serve {
+            data,
+            web,
+            bind,
+            labels,
+        } => offline_nav::serve::run(&data, &web, bind, labels.as_deref()).await?,
     }
     Ok(())
 }

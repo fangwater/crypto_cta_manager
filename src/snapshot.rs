@@ -23,12 +23,12 @@ pub struct SnapshotPosition {
 
 /// An immutable per-strategy allocation anchor. Unlike an account position
 /// snapshot, every entry has an explicit strategy owner and valuation basis.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StrategyPositionSnapshot {
     pub source_id: String,
     pub snapshot_ts_us: i64,
     pub positions: Vec<StrategySnapshotPosition>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opening_restatement: Option<StrategyOpeningRestatement>,
 }
 
@@ -50,7 +50,7 @@ pub struct OpeningAccountPosition {
     pub reference_price: f64,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StrategySnapshotPosition {
     pub strategy_name: String,
     pub symbol: String,

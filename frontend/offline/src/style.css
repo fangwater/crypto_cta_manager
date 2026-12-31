@@ -11,3 +11,7 @@
 .summary-strip--funding .summary-item { padding-inline: 12px; gap: 9px; }
 .summary-strip--funding .summary-item strong { font-size: 15px; }
 .summary-strip--funding .summary-item small { display: none; }
+
+.label-table { min-width: 680px; }
+.label-table .label-kind { font-weight: 600; white-space: nowrap; }
+.label-table .label-text { white-space: normal; overflow-wrap: anywhere; }

@@ -13,6 +13,8 @@ export interface Account {
   last_fill_ms: number | null
   end_ms: number | null
   fills: number
+  /** 同步成交按各时段费率计费 */
+  fee_schedule: boolean
 }
 
 export interface Totals {
@@ -47,6 +49,14 @@ export interface Timeline {
   points: Point[]
   strategies: Series[]
   symbols: Series[]
+}
+
+export type LabelKind = 'strategy' | 'fee' | 'other'
+export interface NavLabel { id: number; source_id: string; ts_ms: number; kind: LabelKind; text: string; created_by: string }
+export const labelKinds: Record<LabelKind, { name: string; color: string }> = {
+  strategy: { name: '策略切换', color: '#2563a7' },
+  fee: { name: '手续费切换', color: '#b45309' },
+  other: { name: '其他', color: '#64748b' },
 }
 
 let signedOut = () => {}

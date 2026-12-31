@@ -5,9 +5,10 @@ use crate::funding_rates::{FundingEstimateRecord, FundingRate, supported_symbol}
 use crate::nav::{NavTimelineCache, NavTimelineReport};
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 /// Column of the cumulative funding in a [`Point`].
 const FUNDING: usize = 6;
@@ -21,13 +22,77 @@ struct RateFile {
     rows: Vec<(i64, f64, Option<f64>)>,
 }
 
+struct Known {
+    from_ms: i64,
+    through_ms: i64,
+    rows: Arc<Vec<FundingRate>>,
+}
+
+/// Rate files, read again only after they were replaced.
+pub struct Rates {
+    root: PathBuf,
+    known: Mutex<HashMap<String, (SystemTime, Arc<Known>)>>,
+}
+
+impl Rates {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            known: Mutex::default(),
+        }
+    }
+
+    /// Changes whenever a file is added or replaced.
+    pub fn version(&self) -> Option<SystemTime> {
+        std::fs::metadata(&self.root).ok()?.modified().ok()
+    }
+
+    fn get(&self, symbol: &str) -> Result<Option<Arc<Known>>> {
+        let path = self.root.join(format!("{symbol}.json"));
+        let version = match std::fs::metadata(&path) {
+            Ok(file) => file.modified()?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let lock = || self.known.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((held, known)) = lock().get(symbol)
+            && *held == version
+        {
+            return Ok(Some(known.clone()));
+        }
+        let file: RateFile = serde_json::from_slice(&std::fs::read(&path)?)
+            .with_context(|| format!("invalid {}", path.display()))?;
+        let rows = file
+            .rows
+            .into_iter()
+            .map(|(ts_ms, rate, mark_price)| FundingRate {
+                venue_code: 1,
+                symbol: symbol.into(),
+                ts_us: ts_ms * 1000,
+                rate,
+                mark_price,
+                rate_type: "Regular".into(),
+            })
+            .collect();
+        let known = Arc::new(Known {
+            from_ms: file.from_ms,
+            through_ms: file.through_ms,
+            rows: Arc::new(rows),
+        });
+        lock().insert(symbol.into(), (version, known.clone()));
+        Ok(Some(known))
+    }
+}
+
 /// Add estimated funding to every series. Symbols whose settlements are not all
 /// known are listed; what is known of them is still counted, never guessed.
+/// `closed` symbols are flat after the given time, so later rates are irrelevant.
 pub fn add(
     timeline: &mut Timeline,
     cache: &NavTimelineCache,
     report: &NavTimelineReport,
-    root: &Path,
+    known: &Rates,
+    closed: &BTreeMap<String, i64>,
 ) -> Result<()> {
     let mut missing = BTreeSet::new();
     let mut rates = BTreeMap::new();
@@ -36,32 +101,17 @@ pub fn add(
             missing.insert(symbol.clone());
             continue;
         }
-        let path = root.join(format!("{symbol}.json"));
-        let file: RateFile = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("invalid {}", path.display()))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                missing.insert(symbol.clone());
-                continue;
-            }
-            Err(error) => return Err(error.into()),
+        let Some(file) = known.get(symbol)? else {
+            missing.insert(symbol.clone());
+            continue;
         };
-        if file.from_ms > file.through_ms || file.through_ms < report.end_ts_us / 1000 {
+        let end_us = closed
+            .get(symbol)
+            .map_or(report.end_ts_us, |last| report.end_ts_us.min(*last));
+        if file.from_ms > file.through_ms || file.through_ms < end_us / 1000 {
             missing.insert(symbol.clone());
         }
-        let rows: Vec<_> = file
-            .rows
-            .into_iter()
-            .map(|(ts_ms, rate, mark_price)| FundingRate {
-                venue_code: 1,
-                symbol: symbol.clone(),
-                ts_us: ts_ms * 1000,
-                rate,
-                mark_price,
-                rate_type: "Regular".into(),
-            })
-            .collect();
-        rates.insert(symbol.clone(), Arc::new(rows));
+        rates.insert(symbol.clone(), file.rows.clone());
     }
     let measured = cache.estimate_funding_parallel(report, true, &rates)?;
     missing.extend(measured.skipped_by_symbol.into_keys());

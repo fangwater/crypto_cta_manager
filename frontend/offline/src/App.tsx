@@ -1,12 +1,13 @@
 import { Activity, CalendarRange, Coins, Database, HandCoins, LoaderCircle, RefreshCw, Sigma, WalletCards } from 'lucide-react'
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { navSeriesMeta, strategyColor } from '../../src/components/NavTimelineChart'
 import { integer, money, signedClass, strategyLabel } from '../../src/format'
 import type { ActualNavSeriesKey } from '../../src/types'
 import { Chart, type Line } from './Chart'
 import { Header } from './Header'
+import { Labels } from './Labels'
 import type { Session } from './session'
-import { fromInput, get, percent, time, toInput, type Account, type Point, type Series, type Timeline, type Totals } from './data'
+import { fromInput, get, percent, time, toInput, type Account, type NavLabel, type Point, type Series, type Timeline, type Totals } from './data'
 
 const ranges = [['1D', 1], ['7D', 7], ['30D', 30], ['60D', 60], ['90D', 90], ['ALL', null]] as const
 type RangeName = (typeof ranges)[number][0]
@@ -22,6 +23,8 @@ const portfolio: [ActualNavSeriesKey, 1 | 2 | 3 | 4 | 5][] = [
   ['floating_pnl_quote', 4],
   ['estimated_trading_fee_quote', 5],
 ]
+/** Older trades carry the fee actually charged, so the shared name would be wrong. */
+const seriesLabel = (key: ActualNavSeriesKey) => key === 'estimated_trading_fee_quote' ? '手续费' : navSeriesMeta[key].label
 const FUNDING = 'funding_income_quote'
 const FUNDING_LABEL = '估算资金费（累计）'
 // The online colour is too close to realized PnL when both are shown.
@@ -123,6 +126,9 @@ export default function App({ session }: { session: Session }) {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [revision, setRevision] = useState(0)
+  const [labels, setLabels] = useState<NavLabel[]>([])
+  const [labelError, setLabelError] = useState<string | null>(null)
+  const [showLabels, setShowLabels] = useState(true)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -141,7 +147,24 @@ export default function App({ session }: { session: Session }) {
     url.searchParams.set('source', id)
     history.replaceState(null, '', url)
     setData(null)
+    setLabels([])
   }, [id])
+
+  // Labels are apart from the curve: neither failure hides the other.
+  const loadLabels = useCallback(async (signal?: AbortSignal) => {
+    if (!id) return
+    try {
+      const rows = await get<NavLabel[]>(`/api/labels?sourceId=${encodeURIComponent(id)}`, signal)
+      if (!signal?.aborted) { setLabels(rows); setLabelError(null) }
+    } catch (e) {
+      if (!signal?.aborted) setLabelError((e as Error).message)
+    }
+  }, [id])
+  useEffect(() => {
+    const controller = new AbortController()
+    void loadLabels(controller.signal)
+    return () => controller.abort()
+  }, [loadLabels, revision])
 
   useEffect(() => {
     if (!id || end == null) return
@@ -181,7 +204,7 @@ export default function App({ session }: { session: Session }) {
   }, [data, fee])
   const options = useMemo(() => {
     if (mode === 'portfolio') return [
-      ...portfolio.map(([key]) => ({ key: key as string, label: navSeriesMeta[key].label, color: navSeriesMeta[key].color })),
+      ...portfolio.map(([key]) => ({ key: key as string, label: seriesLabel(key), color: navSeriesMeta[key].color })),
       { key: FUNDING, label: FUNDING_LABEL, color: FUNDING_COLOR },
     ]
     // Colour follows the name, so sorting or hiding never recolours a curve.
@@ -196,7 +219,7 @@ export default function App({ session }: { session: Session }) {
     const value = (p: Point, column: 1 | 2 | 3 | 4 | 5 | 6) => p[column] + (column <= 2 ? p[6] : 0)
     if (mode === 'portfolio') return [
       ...portfolio.filter(([key]) => !hidden.has(key)).map(([key, column]): Line => ({
-        name: navSeriesMeta[key].label, color: navSeriesMeta[key].color, width: key === 'nav_change_after_fee_quote' ? 2.4 : 1.6,
+        name: seriesLabel(key), color: navSeriesMeta[key].color, width: key === 'nav_change_after_fee_quote' ? 2.4 : 1.6,
         dashed: navSeriesMeta[key].lineType === 'dashed', data: data.points.map(p => [p[0], value(p, column)]),
       })),
       ...(hidden.has(FUNDING) ? [] : [{
@@ -210,6 +233,9 @@ export default function App({ session }: { session: Session }) {
       return row ? [{ name: label, color, width: key === FUNDING ? 2.4 : 1.7, data: row.points.map((p): [number, number] => [p[0], value(p, column)]) }] : []
     })
   }, [data, mode, fee, hidden, shown])
+
+  const markers = useMemo(() => !data || !showLabels ? []
+    : labels.filter(label => label.ts_ms >= data.start_ms && label.ts_ms <= data.end_ms), [data, labels, showLabels])
 
   const toggle = (name: string) => setHidden(old => {
     const next = new Set(old)
@@ -268,7 +294,7 @@ export default function App({ session }: { session: Session }) {
             <SummaryItem icon={<Sigma size={18} />} label="区间净值变化" value={data ? nav(data, fee) : undefined} signed />
             <SummaryItem icon={<WalletCards size={18} />} label="区间已实现" value={totals && realized(totals, fee)} signed />
             <SummaryItem icon={<Activity size={18} />} label="区间浮动盈亏" value={totals?.floating_pnl_quote} signed />
-            <SummaryItem icon={<Coins size={18} />} label="区间估算手续费" value={totals?.estimated_trading_fee_quote} />
+            <SummaryItem icon={<Coins size={18} />} label="区间手续费" value={totals?.estimated_trading_fee_quote} />
             <SummaryItem icon={<HandCoins size={18} />} label="区间估算资金费" value={data?.funding} signed />
             <SummaryItem icon={<Database size={18} />} label="区间成交额" value={totals?.volume_quote} />
           </div>
@@ -284,7 +310,7 @@ export default function App({ session }: { session: Session }) {
               {mode !== 'portfolio' && <span className="symbol-series-count">{shown.length} 条{mode === 'symbols' ? '合约' : mode === 'funding' ? '资金费' : '策略'}曲线</span>}
             </div>
           </div>
-          <p className="chart-notice">持仓按已完成的 1 分钟收盘价估值；成交价格、数量和交易费按真实成交计算。时间均为上海时间。</p>
+          <p className="chart-notice">持仓按已完成的 1 分钟收盘价估值；成交价格和数量为真实成交。时间均为上海时间。</p>
           <p className="chart-notice">
             资金费为估算：结算整点前的持仓 × 币安公开费率 × 结算标记价，正数为收入。
             {mode !== 'funding' && '净值已计入，已实现和浮动盈亏不含。'}
@@ -293,11 +319,11 @@ export default function App({ session }: { session: Session }) {
             {data.funding_missing.length} 个合约有部分结算费率尚未取得，资金费只含已知部分：{data.funding_missing.slice(0, 8).join('、')}{data.funding_missing.length > 8 && ' 等'}。
           </p>}
           {data && account.history_end_ms != null && data.start_ms < account.history_end_ms && <p className="chart-notice">
-            {time(account.history_end_ms)} 之前的成交来自币安官方导出，没有策略信息，在分策略中计入“未归属成交”。
+            {time(account.history_end_ms)} 之前的成交来自币安官方导出，没有策略信息，在分策略中计入“未归属成交”；手续费为币安实际收取，此后按 Maker/Taker 和{account.fee_schedule ? '各时段' : '当前'}费率计算。
           </p>}
           <div className="chart-body has-picker">
             <div className="chart-stage">
-              <Chart lines={lines} label={`${chartTitle}时间曲线`} />
+              <Chart lines={lines} labels={markers} label={`${chartTitle}时间曲线`} />
               {data && !loading && !shown.length && <div className="chart-empty">当前未选择曲线</div>}
               {!data && !loading && <div className="chart-empty">暂无净值时间线</div>}
               {loading && <div className="chart-loading"><LoaderCircle size={20} /><span role="status">计算中</span></div>}
@@ -325,6 +351,8 @@ export default function App({ session }: { session: Session }) {
             <span>{time(data.start_ms)} 至 {time(data.end_ms)}</span>
           </div>}
         </section>
+
+        <Labels key={id} sourceId={account.source_id} labels={labels} error={labelError} visible={showLabels} onVisible={setShowLabels} reload={loadLabels} />
 
         {data && <>
           <Breakdown id="strategies-title" eyebrow="STRATEGY ATTRIBUTION" title="策略盈亏" column="策略" rows={sorted.strategies} fee={fee} />
