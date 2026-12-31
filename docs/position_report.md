@@ -34,6 +34,6 @@ GET /api/catalog/accounts/{source_id}/position-report/export   ?start_date=YYYY-
 Deployed on 2026-12-31 as release `20261231T045923Z`, enabled only for
 `binance_exec_trade09`. The first report (08:00 that day, 41 symbols) was stored
 right after the restarted Manager finished its first ledger refresh, about
-15 minutes after the restart. That release can show float tails on very large
-quantities (`-3156027.99999999` for `-3156028`); the source is fixed since, not
-yet deployed.
+15 minutes after the restart. Release `20261231T052607Z` then removed float
+tails from large quantities; the first stored report predates it, so its
+1000PEPEUSDT row reads `-3156027.99999999` for `-3156028`.
