@@ -23,6 +23,7 @@ mod fees;
 mod funding;
 pub mod history;
 pub mod labels;
+pub mod roles;
 pub mod serve;
 mod session;
 pub mod settings;
@@ -584,6 +585,14 @@ fn prune(root: &Path) -> Result<()> {
 
 /// Rebuild the online calculation's inputs from an imported generation.
 pub fn load(generation: &Path) -> Result<(Account, nav::NavTimelineCache)> {
+    load_with_roles(generation, None)
+}
+
+/// `roles` is a file made by [`roles::import`]; it need not exist.
+fn load_with_roles(
+    generation: &Path,
+    roles: Option<&Path>,
+) -> Result<(Account, nav::NavTimelineCache)> {
     let account = read_account(generation)?;
     let meta = &account.meta;
     let mut config: AppConfig = toml::from_str(&toml::to_string(&serde_json::json!({
@@ -600,6 +609,9 @@ pub fn load(generation: &Path) -> Result<(Account, nav::NavTimelineCache)> {
     source.taker_fee_rate = Some(meta.taker_fee_rate);
     source.quote_fee_rates = meta.quote_fee_rates.clone();
     let mut histories = nav::load_nav_source_histories(&config, &[])?;
+    if let Some(path) = roles {
+        nav::set_missing_roles(&mut histories, &roles::read(path, meta)?);
+    }
     nav::allocation::attach(
         &mut histories,
         &BTreeMap::from([(

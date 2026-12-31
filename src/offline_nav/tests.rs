@@ -1102,3 +1102,52 @@ fn a_fee_schedule_charges_each_fill_at_the_rate_of_its_time() {
         assert!(fees::scheduled(&data, &account.meta, &cache).is_err());
     }
 }
+
+#[test]
+fn missing_roles_come_from_the_exported_trades() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live");
+    write_store(&live, &FILLS);
+    {
+        // The taker fills at 20 and 90 are stored with an unknown role.
+        let options = Options::default();
+        let db = DB::open_cf(&options, &live, ["default", UNIFORM_ORDERS_CF]).unwrap();
+        let cf = db.cf_handle(UNIFORM_ORDERS_CF).unwrap();
+        for index in [2, 5] {
+            let key = format!("{:020}", T0 + FILLS[index].0 * MINUTE);
+            let mut row = payload(FILLS[index]);
+            *row.last_mut().unwrap() = 0;
+            db.put_cf(cf, key, row).unwrap();
+        }
+    }
+    let data = dir.path().join("data");
+    synced(&data, &live, |_| ());
+    let generation = current(&data, "acct_1").unwrap().unwrap();
+    let path = roles::path(&data, "acct_1").unwrap();
+    let volumes = || {
+        let (_, cache) = load_with_roles(&generation, Some(&path)).unwrap();
+        let totals = cache.dashboard_report().aggregate.totals.clone();
+        (
+            totals.maker_volume_quote,
+            totals.taker_volume_quote,
+            totals.unknown_liquidity_volume_quote,
+        )
+    };
+    let (maker, taker, unknown) = volumes();
+    // At 91 the price differs, so the fill at 90 has no trade of its own.
+    let text = csv(&[
+        (10, "BTCUSDC", true, 100.0, 2.0),
+        (20, "BTCUSDC", false, 104.0, 3.0),
+        (30, "ETHUSDC", false, 11.0, 4.0),
+        (90, "BTCUSDC", false, 98.0, 1.0),
+    ]);
+    let review = roles::import(&data, "acct_1", vec![text.as_bytes()]).unwrap();
+    assert_eq!((review.unmarked, review.found), (2, 1));
+    assert_eq!((review.marked, review.marked_found), (2, 2));
+    // The export calls every trade a maker; the stored roles are not replaced.
+    assert_eq!((review.marked_agree, review.trades_left), (1, 1));
+    let after = volumes();
+    assert_eq!(after.0 - maker, 312.0);
+    assert_eq!(after.0 + after.1 + after.2, maker + taker + unknown);
+    assert!(after.1 >= 44.0);
+}

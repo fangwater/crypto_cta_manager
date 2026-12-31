@@ -10,14 +10,14 @@ pub const IDENTITY: &str = "binance-trade-export";
 const HEADER: &str = "\u{feff}Uid,Time(UTC),Symbol,Side,Position Side,Price,Quantity,Amount,Fee,Realized Profit,Buyer,Maker,Trade Id,Order Id";
 const SECOND_US: i64 = 1_000_000;
 
-struct Trade {
-    second_us: i64,
+pub(super) struct Trade {
+    pub second_us: i64,
     id: u64,
-    symbol: String,
-    buy: bool,
-    maker: bool,
-    price: f64,
-    quantity: f64,
+    pub symbol: String,
+    pub buy: bool,
+    pub maker: bool,
+    pub price: f64,
+    pub quantity: f64,
     fee: f64,
     fee_asset: String,
 }
@@ -123,6 +123,39 @@ fn parse(line: &str) -> Result<(String, Trade)> {
     Ok((uid.into(), trade))
 }
 
+/// Every trade of one account's export files, checked and without duplicates.
+pub(super) fn visit_trades(
+    inputs: Vec<impl Read>,
+    mut visit: impl FnMut(Trade) -> Result<()>,
+) -> Result<()> {
+    let (mut uids, mut ids) = (BTreeSet::new(), BTreeSet::new());
+    for input in inputs {
+        let mut lines = BufReader::new(input).lines();
+        ensure!(
+            lines
+                .next()
+                .context("file is empty")??
+                .trim_end()
+                .replace('"', "")
+                == HEADER,
+            "unexpected CSV header"
+        );
+        for (index, line) in lines.enumerate() {
+            let (uid, trade) =
+                parse(line?.trim_end()).with_context(|| format!("CSV row {}", index + 2))?;
+            uids.insert(uid);
+            ensure!(uids.len() == 1, "file holds more than one account");
+            ensure!(
+                ids.insert((trade.symbol.clone(), trade.id)),
+                "duplicate trade id in row {}",
+                index + 2
+            );
+            visit(trade)?;
+        }
+    }
+    Ok(())
+}
+
 /// Uniform row with an empty strategy: the exchange does not know the strategy.
 fn payload(trade: &Trade, ts: i64) -> Vec<u8> {
     let mut row = ts.to_le_bytes().to_vec();
@@ -177,7 +210,7 @@ pub fn import(
     ensure!(start_us < cut_us, "history must start before the snapshot");
     let cut_second = cut_us.div_euclid(SECOND_US) * SECOND_US;
     let mut shared = Vec::new();
-    let (mut uids, mut ids, mut trades) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+    let mut trades = Vec::new();
     let mut review = Review {
         fills: 0,
         ignored_after_snapshot: 0,
@@ -187,37 +220,17 @@ pub fn import(
         opening: BTreeMap::new(),
         charged_fees: BTreeMap::new(),
     };
-    for input in inputs {
-        let mut lines = BufReader::new(input).lines();
-        ensure!(
-            lines
-                .next()
-                .context("file is empty")??
-                .trim_end()
-                .replace('"', "")
-                == HEADER,
-            "unexpected CSV header"
-        );
-        for (index, line) in lines.enumerate() {
-            let (uid, trade) =
-                parse(line?.trim_end()).with_context(|| format!("CSV row {}", index + 2))?;
-            uids.insert(uid);
-            ensure!(uids.len() == 1, "file holds more than one account");
-            ensure!(
-                ids.insert((trade.symbol.clone(), trade.id)),
-                "duplicate trade id in row {}",
-                index + 2
-            );
-            ensure!(trade.second_us >= start_us, "trade precedes the start");
-            if trade.second_us == cut_second {
-                shared.push(trade);
-            } else if trade.second_us > cut_us {
-                review.ignored_after_snapshot += 1;
-            } else {
-                trades.push(trade);
-            }
+    visit_trades(inputs, |trade| {
+        ensure!(trade.second_us >= start_us, "trade precedes the start");
+        if trade.second_us == cut_second {
+            shared.push(trade);
+        } else if trade.second_us > cut_us {
+            review.ignored_after_snapshot += 1;
+        } else {
+            trades.push(trade);
         }
-    }
+        Ok(())
+    })?;
     // Times have one-second precision, so this second could be either side: what
     // the synced account has after the cut is there already, the rest is older.
     if !shared.is_empty() {

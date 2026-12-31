@@ -117,7 +117,7 @@ struct Loaded {
     cache: NavTimelineCache,
     /// Exported trades before the opening snapshot.
     history: Option<(Account, NavTimelineCache)>,
-    files_version: [Option<std::time::SystemTime>; 2],
+    files_version: [Option<std::time::SystemTime>; 3],
 }
 
 impl Loaded {
@@ -133,8 +133,8 @@ impl Loaded {
     }
 }
 
-/// Changes whenever the account's history or fee schedule is replaced.
-fn files_version(data: &Path, id: &str) -> Result<[Option<std::time::SystemTime>; 2]> {
+/// Changes whenever the account's history, fee schedule or roles are replaced.
+fn files_version(data: &Path, id: &str) -> Result<[Option<std::time::SystemTime>; 3]> {
     let modified = |path: PathBuf| match fs::metadata(path) {
         Ok(file) => Ok(Some(file.modified()?)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -143,6 +143,7 @@ fn files_version(data: &Path, id: &str) -> Result<[Option<std::time::SystemTime>
     Ok([
         modified(history::dir(data, id)?.join("account.json"))?,
         modified(fees::schedule_path(data, id)?)?,
+        modified(super::roles::path(data, id)?)?,
     ])
 }
 
@@ -170,7 +171,7 @@ const LOADERS: usize = 8;
 type Shown = (
     String,
     PathBuf,
-    [Option<std::time::SystemTime>; 2],
+    [Option<std::time::SystemTime>; 3],
     Option<std::time::SystemTime>,
     Option<i64>,
     i64,
@@ -285,7 +286,8 @@ impl Offline {
         }) {
             return Ok(());
         }
-        let (mut account, cache) = load(&generation)?;
+        let roles = super::roles::path(&self.data, id)?;
+        let (mut account, cache) = super::load_with_roles(&generation, Some(&roles))?;
         account.fees = fees::scheduled(&self.data, &account.meta, &cache)?.map(Arc::new);
         let history = load_history(&self.data, id, &account)?;
         tracing::info!(

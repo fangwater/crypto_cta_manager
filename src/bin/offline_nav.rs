@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use crypto_cta_manager::{
     config::AppConfig,
-    offline_nav::{self, Held, history, settings},
+    offline_nav::{self, Held, history, roles, settings},
 };
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -49,6 +49,15 @@ enum Command {
         #[arg(long)]
         opening_price: Vec<String>,
         /// Export files covering consecutive ranges.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Take the Maker/Taker that synced fills lack from Binance's exported CSV.
+    ImportRoles {
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long)]
+        source: String,
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
@@ -172,6 +181,18 @@ async fn main() -> Result<()> {
             let review = history::import(&data, &source, start_us, inputs, |symbol, _| {
                 Ok(prices.get(symbol).copied())
             })?;
+            println!("{}", serde_json::to_string(&review)?);
+        }
+        Command::ImportRoles {
+            data,
+            source,
+            files,
+        } => {
+            let inputs = files
+                .iter()
+                .map(File::open)
+                .collect::<Result<Vec<_>, _>>()?;
+            let review = roles::import(&data, &source, inputs)?;
             println!("{}", serde_json::to_string(&review)?);
         }
         Command::Import { data, file } => {

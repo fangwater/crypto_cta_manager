@@ -2714,6 +2714,21 @@ impl NavHistoryStore {
     }
 }
 
+/// Fill in Maker/Taker, by record key, where a stored fill does not say.
+pub fn set_missing_roles(histories: &mut NavSourceHistories, makers: &BTreeMap<i64, bool>) {
+    use crate::model::FillLiquidity::{Maker, Taker, Unknown};
+    for history in histories.values_mut().filter(|_| !makers.is_empty()) {
+        for event in history.events.iter_mut() {
+            if matches!(event.fill_liquidity, None | Some(Unknown))
+                && let Some(maker) = makers.get(&event.event_ts_us)
+            {
+                let role = if *maker { Maker } else { Taker };
+                Arc::make_mut(event).fill_liquidity = Some(role);
+            }
+        }
+    }
+}
+
 impl IncrementalSourceHistory {
     fn refresh_source(&mut self, source: &SourceConfig) -> Result<()> {
         self.refresh_source_inner(source, true)
