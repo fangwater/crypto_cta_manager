@@ -13,6 +13,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Account position no named strategy explains; Exec's implicit remainder.
 pub const UNALLOCATED: &str = "__unallocated__";
+/// Strategy lots closed by hand ahead of the signal: Manager's view of the part
+/// of Exec's [`UNALLOCATED`] records that such closes explain. Never stored.
+pub const MANUAL_CLOSE: &str = "__manual_close__";
 
 pub type Quantities = BTreeMap<String, i64>;
 pub type Strategies = BTreeMap<String, Quantities>;

@@ -1,7 +1,9 @@
 use super::*;
 use crate::{
-    native_futures::nav::comparison,
+    execution_slippage::ExecutionSlippage,
+    native_futures::{nav::comparison, netting},
     nav::{NavTimelinePoint, NavTotals},
+    theoretical_nav::TheoreticalNavPoint,
     web::timeline_proto::{self, CurveKind, View},
 };
 
@@ -230,11 +232,26 @@ pub(super) async fn strategy(
         super::super::settlement::account_income(&mut result.report, &receipts, false)?;
     }
     let references = if query.wants_comparison(view) {
-        comparisons(&s, &result.report, revision, !symbols.is_empty()).await
+        comparisons(
+            &s,
+            &result.report,
+            &result.manual_closed,
+            revision,
+            !symbols.is_empty(),
+        )
+        .await
     } else {
         vec![]
     };
-    project(result.report, result.strategies, references, end, view)
+    let slippage = slippage(&result, &references);
+    project(
+        result.report,
+        result.strategies,
+        references,
+        slippage,
+        end,
+        view,
+    )
 }
 
 /// A paper account's account and strategy NAV: Manager-simulated moves of
@@ -339,7 +356,7 @@ async fn paper_view(
     } else {
         vec![]
     };
-    project(result.report, strategy_rows, vec![], end, view)
+    project(result.report, strategy_rows, vec![], vec![], end, view)
 }
 
 async fn can_view_targets(
@@ -362,6 +379,7 @@ async fn can_view_targets(
 async fn comparisons(
     s: &Service,
     report: &nav::Report,
+    manual_closed: &BTreeMap<nav::Market, i64>,
     revision: i64,
     filtered: bool,
 ) -> Vec<comparison::Reference> {
@@ -377,6 +395,7 @@ async fn comparisons(
         &s.pool,
         s.market_data.as_deref(),
         report,
+        manual_closed,
         revision,
         filtered,
     )
@@ -439,7 +458,16 @@ async fn account_view(
                 comparison::unavailable("所选起点早于策略目标账本")
             }
             Ok(Some(ledger)) => match can_view_targets(s, user, &ledger).await {
-                Ok(true) => comparisons(s, &report, ledger.revision, !symbols.is_empty()).await,
+                Ok(true) => {
+                    comparisons(
+                        s,
+                        &report,
+                        &BTreeMap::new(),
+                        ledger.revision,
+                        !symbols.is_empty(),
+                    )
+                    .await
+                }
                 _ => comparison::unavailable("查看参考曲线需要该账户的策略目标查看权限"),
             },
             Ok(None) => comparison::unavailable("该账户尚无原生策略目标账本"),
@@ -451,7 +479,7 @@ async fn account_view(
     } else {
         vec![]
     };
-    project(report, vec![], references, requested_end, view)
+    project(report, vec![], references, vec![], requested_end, view)
 }
 
 fn only_source(sources: &[String]) -> Result<&str, ApiError> {
@@ -511,7 +539,66 @@ fn unavailable(message: impl ToString) -> ApiError {
     ApiError(StatusCode::UNPROCESSABLE_ENTITY, message.to_string())
 }
 
-fn metadata(report: &nav::Report, references: &[comparison::Reference]) -> Value {
+/// Reference minus strategy NAV per reference at the window end. Closes by hand
+/// and unallocated lots belong to no signal and stay out, as do their fees.
+fn slippage(
+    result: &nav::attribution::StrategyReport,
+    references: &[comparison::Reference],
+) -> Vec<ExecutionSlippage> {
+    let (start, end) = (result.report.start_us, result.report.end_us);
+    let mut actual = NavTotals::default();
+    let mut missing_fee = false;
+    for row in &result.strategies {
+        if matches!(
+            row.name.as_str(),
+            netting::UNALLOCATED | netting::MANUAL_CLOSE
+        ) {
+            continue;
+        }
+        actual.volume_quote += row.fees.volume_cny;
+        actual.nav_change_before_fee_quote += row.summary.nav_before_fees_cny;
+        match (row.summary.nav_after_fees_cny, row.summary.fees_cny) {
+            (Some(after), Some(fee)) => {
+                actual.nav_change_after_fee_quote += after;
+                actual.estimated_trading_fee_quote += fee;
+            }
+            _ => missing_fee = true,
+        }
+    }
+    references
+        .iter()
+        .map(|reference| {
+            let reason = if let Some(reason) = &reference.unavailable {
+                reason.as_str()
+            } else if result.unallocated_inventory {
+                "区间起点存在未分配仓位，无法只按策略比较"
+            } else if missing_fee {
+                "部分策略成交缺少手续费依据"
+            } else {
+                match reference.points.last().filter(|point| point.ts_us == end) {
+                    Some(point) => {
+                        let gross = point.nav_change_before_fee_quote;
+                        let fee = actual.estimated_trading_fee_quote;
+                        let theory = TheoreticalNavPoint {
+                            nav_change_after_fee_quote: gross - fee,
+                            estimated_trading_fee_quote: fee,
+                            ..*point
+                        };
+                        return ExecutionSlippage::calculate(start, actual, theory);
+                    }
+                    None => "参考净值尚未覆盖区间终点",
+                }
+            };
+            ExecutionSlippage::unavailable(start, reason)
+        })
+        .collect()
+}
+
+fn metadata(
+    report: &nav::Report,
+    references: &[comparison::Reference],
+    slippage: &[ExecutionSlippage],
+) -> Value {
     let fee_basis = if report.fees.estimated_count > 0 {
         "reported_and_estimated_total_cny"
     } else {
@@ -528,7 +615,7 @@ fn metadata(report: &nav::Report, references: &[comparison::Reference]) -> Value
             "unavailable_reason": row.unavailable, "sampled": report.sampled,
             "points": [],
         })).collect::<Vec<_>>(),
-        "execution_slippage": [],
+        "execution_slippage": slippage,
     })
 }
 
@@ -584,10 +671,11 @@ fn project(
     report: nav::Report,
     strategy: Vec<nav::attribution::StrategySummary>,
     references: Vec<comparison::Reference>,
+    slippage: Vec<ExecutionSlippage>,
     requested_end: i64,
     view: View,
 ) -> Result<Response, ApiError> {
-    let mut metadata = metadata(&report, &references);
+    let mut metadata = metadata(&report, &references, &slippage);
     if view == View::Theoretical {
         return encode(metadata, vec![], &references);
     }

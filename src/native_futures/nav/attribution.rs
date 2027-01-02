@@ -38,6 +38,95 @@ struct Move {
     fill: Option<Fill>,
 }
 
+impl Move {
+    /// Moves `lots` (signed, within this move) to `name`, each part with its
+    /// share of the commission.
+    fn split(mut self, lots: i64, name: &str) -> impl Iterator<Item = Move> {
+        let share = |fill: &Option<Fill>, part: i64| {
+            fill.clone().map(|mut fill| {
+                let ratio = part.unsigned_abs() as f64 / fill.lots as f64;
+                fill.lots = part.abs();
+                fill.commission_cny = fill.commission_cny.map(|fee| fee * ratio);
+                fill
+            })
+        };
+        let taken = (lots != 0).then(|| Move {
+            at: self.at,
+            market: self.market.clone(),
+            strategy: name.to_owned(),
+            lots,
+            price: self.price,
+            fill: share(&self.fill, lots),
+        });
+        let rest = self.lots - lots;
+        if lots != 0 {
+            self.fill = share(&self.fill, rest);
+            self.lots = rest;
+        }
+        taken.into_iter().chain((rest != 0).then_some(self))
+    }
+}
+
+/// Finds strategy lots closed by hand in Exec's records. Exec writes such a
+/// close to [`netting::UNALLOCATED`] and leaves the strategies their lots until
+/// their own signal closes them, which then settles against it.
+struct ManualCloses {
+    /// Orders Exec placed; any other order came from another terminal.
+    own: BTreeSet<i64>,
+    /// Named strategies' net lots per contract.
+    held: BTreeMap<Market, i64>,
+    /// Lots closed by hand and not yet closed by a strategy, signed.
+    open: BTreeMap<Market, i64>,
+}
+
+impl ManualCloses {
+    fn new(positions: &BTreeMap<PositionKey, netting::Position>) -> Self {
+        let mut held = BTreeMap::<Market, i64>::new();
+        for ((name, market), position) in positions {
+            if name != netting::UNALLOCATED {
+                *held.entry(market.clone()).or_default() += position.quantity();
+            }
+        }
+        Self {
+            own: BTreeSet::new(),
+            held,
+            open: BTreeMap::new(),
+        }
+    }
+
+    fn order(&mut self, order: &records::Order) {
+        if order.from_key == "exec" || order.from_key.starts_with("exec:") {
+            self.own.insert(order.client_order_id);
+        }
+    }
+
+    /// Signed lots of this record that belong to manual closes.
+    fn split(&mut self, market: &Market, fill: &records::StrategyFill) -> i64 {
+        let lots = fill.signed_lots();
+        let held = self.held.entry(market.clone()).or_default();
+        if fill.strategy != netting::UNALLOCATED {
+            *held += lots;
+            return 0;
+        }
+        let open = self.open.entry(market.clone()).or_default();
+        // A close by hand takes what the strategies still hold in the account;
+        // later opposite records settle it.
+        let by_hand = !fill.internal_cross
+            && fill.offset.is_some_and(|offset| offset != Offset::Open)
+            && !self.own.contains(&fill.client_order_id);
+        let limit = if by_hand && lots.signum() == -held.signum() {
+            (*held + *open).abs()
+        } else if lots.signum() == -open.signum() {
+            open.abs()
+        } else {
+            0
+        };
+        let part = lots.signum() * lots.abs().min(limit);
+        *open += part;
+        part
+    }
+}
+
 pub(crate) struct Replay {
     anchor: netting::Anchor,
     /// Contracts with a recorded multiplier and attribution cut. Every other
@@ -55,6 +144,10 @@ pub(crate) struct Replay {
 pub(crate) struct StrategyReport {
     pub report: Report,
     pub strategies: Vec<StrategySummary>,
+    /// Lots closed by hand that the strategies still held at the window start.
+    pub manual_closed: BTreeMap<Market, i64>,
+    /// Whether inventory no strategy explains was open at the window start.
+    pub unallocated_inventory: bool,
 }
 
 pub(crate) struct StrategySummary {
@@ -127,7 +220,7 @@ impl Replay {
                 .targets
                 .into_keys()
                 .chain(portfolio.retired)
-                .chain([netting::UNALLOCATED.to_owned()])
+                .chain([netting::UNALLOCATED, netting::MANUAL_CLOSE].map(str::to_owned))
                 .collect(),
         };
         replay.add_scope(&replay.anchor.clone(), initial.contracts)?;
@@ -225,14 +318,19 @@ impl Replay {
         }
         let mut moves = Vec::new();
         let mut traded = BTreeMap::new();
+        let mut closes = ManualCloses::new(&self.positions);
         let global = self.anchor.orders_key;
         records::scan(db, ORDERS, self.anchor.orders_key, |key, value| {
             let at = records::key_us(key)?;
             if at > end {
                 return Ok(false);
             }
-            let Uniform::Fill(fill) = records::decode_uniform(key, value)? else {
-                return Ok(true);
+            let fill = match records::decode_uniform(key, value)? {
+                Uniform::Fill(fill) => fill,
+                Uniform::Order(order) => {
+                    closes.order(&order);
+                    return Ok(true);
+                }
             };
             let market = market_key(&fill.market())?;
             let cut = self
@@ -272,14 +370,16 @@ impl Replay {
                     })
                 })
                 .transpose()?;
-            moves.push(Move {
+            let by_hand = closes.split(&market, &fill);
+            let mv = Move {
                 at,
                 market,
                 strategy: fill.strategy,
                 lots,
                 price: fill.price,
                 fill: share,
-            });
+            };
+            moves.extend(mv.split(by_hand, netting::MANUAL_CLOSE));
             Ok(true)
         })?;
         ensure!(start >= self.anchor.snapshot_us, "所选起点早于策略归因快照");
@@ -682,6 +782,15 @@ impl Replay {
             "strategy NAV window not covered"
         );
         let baseline = frame(&self.positions, prices, start)?;
+        let opening = |name: &str| -> BTreeMap<Market, i64> {
+            self.positions
+                .iter()
+                .filter(|((owner, _), position)| owner == name && position.quantity() != 0)
+                .map(|((_, market), position)| (market.clone(), position.quantity()))
+                .collect()
+        };
+        let manual_closed = opening(netting::MANUAL_CLOSE);
+        let unallocated_inventory = !opening(netting::UNALLOCATED).is_empty();
         let mut activity: BTreeMap<String, BTreeSet<Market>> = BTreeMap::new();
         for ((name, market), position) in &self.positions {
             if position.quantity() != 0 {
@@ -852,6 +961,8 @@ impl Replay {
                 trading_segments_us: super::trading_segments(prices, start, end),
             },
             strategies,
+            manual_closed,
+            unallocated_inventory,
         })
     }
 }
@@ -1008,6 +1119,105 @@ mod tests {
                 (BASE + 22, netting::UNALLOCATED, 1, 101.0, Some(Some(1.5))),
             ]
         );
+    }
+
+    /// Strategy, signed lots, price and commission of every replayed move.
+    fn rows(replay: &Replay) -> Vec<(&str, i64, f64, Option<f64>)> {
+        replay
+            .moves
+            .iter()
+            .map(|mv| {
+                let fee = mv.fill.as_ref().and_then(|f| f.commission_cny);
+                (mv.strategy.as_str(), mv.lots, mv.price, fee)
+            })
+            .collect()
+    }
+
+    fn placed(reference: &str, side: Side, offset: Offset, lots: i64) -> fixture::Order {
+        fixture::Order::new(M, DAY, "ctp:1:2", reference, side, offset, lots, 101.0)
+    }
+
+    #[test]
+    fn a_close_by_hand_is_split_out_and_settles_when_the_strategy_closes() {
+        use netting::{MANUAL_CLOSE, UNALLOCATED};
+        let temp = tempfile::tempdir().unwrap();
+        let (db, source, mut replay) = fixture(temp.path(), |_| {});
+        let share = |at, order: &fixture::Order, id: &str, lots, price, name: &str, part| {
+            let fill = fixture::Fill {
+                lots,
+                price,
+                ..fill(id)
+            };
+            let fee = Some(part as f64);
+            fixture::put_order(
+                &db,
+                BASE + at,
+                &order.share(&fill, name, part, fee, fixture::FILLED, BASE + at),
+            );
+        };
+        let exec = |at, order: &fixture::Order| {
+            let record = order.lifecycle(fixture::NEW, "exec:b", BASE + at, BASE + at);
+            fixture::put_order(&db, BASE + at, &record);
+        };
+        let buy = placed("1", Side::Buy, Offset::Open, 2);
+        exec(10, &buy);
+        share(11, &buy, "t1", 2, 100.0, "alpha", 2);
+        // Another terminal sells 3: 2 close alpha's lots, 1 closes nothing of ours.
+        let hand = placed("9", Side::Sell, Offset::Close, 3);
+        let observed = hand.lifecycle(fixture::NEW, "observed", BASE + 12, BASE + 12);
+        fixture::put_order(&db, BASE + 12, &observed);
+        share(13, &hand, "t2", 3, 110.0, UNALLOCATED, 3);
+        // Exec buys the excess back, then alpha's signal closes one lot.
+        let back = placed("2", Side::Buy, Offset::Close, 1);
+        exec(14, &back);
+        share(15, &back, "t3", 1, 109.0, UNALLOCATED, 1);
+        for (leg, (side, name)) in [(Side::Buy, UNALLOCATED), (Side::Sell, "alpha")]
+            .into_iter()
+            .enumerate()
+        {
+            let at = BASE + 16 + leg as i64;
+            let leg = fixture::cross_leg(M, DAY, at, 0, side, name, 1, 105.0, at);
+            fixture::put_order(&db, at, &leg);
+        }
+        replay
+            .read_records(&source, &db, BASE, BASE + 100, &[])
+            .unwrap();
+        assert_eq!(
+            rows(&replay),
+            [
+                ("alpha", 2, 100.0, Some(2.0)),
+                (MANUAL_CLOSE, -2, 110.0, Some(2.0)),
+                (UNALLOCATED, -1, 110.0, Some(1.0)),
+                (MANUAL_CLOSE, 1, 109.0, Some(1.0)),
+                (MANUAL_CLOSE, 1, 105.0, None),
+                ("alpha", -1, 105.0, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn manual_opens_and_exec_orders_stay_unallocated() {
+        use netting::UNALLOCATED;
+        let temp = tempfile::tempdir().unwrap();
+        let (db, source, mut replay) = fixture(temp.path(), |_| {});
+        let held = placed("1", Side::Buy, Offset::Open, 1);
+        let open = placed("8", Side::Sell, Offset::Open, 1);
+        let own = placed("2", Side::Sell, Offset::Close, 1);
+        let life = own.lifecycle(fixture::NEW, "exec:b", BASE + 12, BASE + 12);
+        fixture::put_order(&db, BASE + 12, &life);
+        for (at, order, id, name) in [
+            (10, &held, "t1", "alpha"),
+            (11, &open, "t2", UNALLOCATED),
+            (13, &own, "t3", UNALLOCATED),
+        ] {
+            let record = order.share(&fill(id), name, 1, None, fixture::FILLED, BASE + at);
+            fixture::put_order(&db, BASE + at, &record);
+        }
+        replay
+            .read_records(&source, &db, BASE, BASE + 100, &[])
+            .unwrap();
+        let names: Vec<_> = rows(&replay).into_iter().map(|row| row.0).collect();
+        assert_eq!(names, ["alpha", UNALLOCATED, UNALLOCATED]);
     }
 
     #[test]

@@ -69,6 +69,7 @@ pub(crate) async fn timeline(
     pool: &PgPool,
     market: Option<&market_data::Feed>,
     report: &Report,
+    manual_closed: &BTreeMap<Market, i64>,
     revision: i64,
     filtered: bool,
 ) -> Result<Vec<Reference>> {
@@ -88,16 +89,16 @@ pub(crate) async fn timeline(
     .bind(report.end_us)
     .fetch_all(pool)
     .await?;
+    // Lots closed by hand are still the signal's position.
     let initial: BTreeMap<_, _> = report
         .markets
         .iter()
-        .filter(|row| row.initial_net_lots != 0)
         .map(|row| {
-            (
-                (row.venue.clone(), row.symbol.clone()),
-                row.initial_net_lots,
-            )
+            let market = (row.venue.clone(), row.symbol.clone());
+            let closed = manual_closed.get(&market).copied().unwrap_or_default();
+            (market, row.initial_net_lots - closed)
         })
+        .filter(|(_, lots)| *lots != 0)
         .collect();
     let selected: BTreeSet<_> = report.selected_symbols.iter().map(String::as_str).collect();
     let intents = target_changes(

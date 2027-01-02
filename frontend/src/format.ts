@@ -129,6 +129,7 @@ export function strategyLabel(strategy: string) {
   if (strategy === 'SYSTEM_BNB_RESERVE') return 'BNB 储备对冲'
   if (strategy === '__initial_position__') return '初始仓位（未归属）'
   if (strategy === '__unallocated__') return '未分配仓位'
+  if (strategy === '__manual_close__') return '手工平仓'
   if (strategy === '__unattributed__') return '未归属成交'
   if (strategy.toLowerCase() === 'system_position_close') return '系统平仓'
   return strategy
