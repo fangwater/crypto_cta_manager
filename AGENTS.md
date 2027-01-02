@@ -32,6 +32,11 @@ repository and follow its own `AGENTS.md`. Keep the projects operationally
 independent: do not add relative-path or shared-runtime coupling from Manager
 to `mkt_signal`.
 
+When a CTA host's disk fills, check Exec `persist_manager` WAL files first;
+Manager's hot/cold archive does not manage Exec stores. Follow
+`docs/exec_persist_manager_restart.md` in the `mkt_signal` repository for the
+cancel, stop and restart procedure.
+
 For crypto Exec deployments, set `EXEC_STRATEGY_CLOCK_MS=20` in each Exec
 environment's `env.sh` on jp-meta (`jp-meta-elvpn`) and
 `EXEC_STRATEGY_CLOCK_MS=200` on el01 (`cta_exec`). Verify the effective
